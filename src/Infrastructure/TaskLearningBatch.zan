@@ -1,0 +1,578 @@
+using System.Collections.Generic;
+using System.Json;
+using Growth.Application;
+using Growth.Core;
+using Growth.Models;
+
+namespace Growth.Infrastructure;
+
+internal class TaskLearningExprView {
+    public string[] terms;
+    public int[] refMasks;
+    public int[] prevRef;
+    public int[] nextRef;
+    public int[] spanStarts;
+    public int[] spanEnds;
+    public int[] spanMasks;
+}
+
+internal class TaskLearningBatch {
+    private TaskLearningGoal[] goals;
+    private TaskTextPlan[] baselines;
+    private string[] retention;
+    private int[] matches;
+    private int[] votes;
+    private string[] inferredPatterns;
+    private int[] inferredTypeMasks;
+
+    public TaskLearningBatch(JsonValue document) {
+        RequirementFile.Fields(document, "|schemaVersion|requests|", 2);
+        JsonFields.Integer(document, "schemaVersion", 1, 1);
+        this.goals = TaskLearningGoal.ReadBatch(JsonFields.Field(document, "requests"));
+        this.baselines = new TaskTextPlan[this.goals.Length];
+        this.retention = new string[this.goals.Length];
+        this.matches = new int[this.goals.Length];
+    }
+
+    private static bool Unresolved(TaskTextPlan plan) {
+        return plan.status == 1 && plan.clarification == "unresolved";
+    }
+
+    private static int ModeFor(int type, int[] slots) {
+        if (slots.Length == 2) { return 3; }
+        if (slots[0] == 0) { return 2; }
+        return type == 1 ? 1 : 0;
+    }
+
+    private static int ModeType(int mode) { return mode == 1 ? 1 : 0; }
+
+    private static int[] ModeSlots(int mode) {
+        if (mode == 3) { return new int[]{ 0, 0 }; }
+        if (mode == 2) { return new int[]{ 0 }; }
+        return new int[]{ 1 };
+    }
+
+    private static GrammarRule ProvisionalRule(string pattern, int mode) {
+        if (mode == 0) { return new GrammarRule(pattern, 13, 0, new int[]{ 1 }, 0, -1); }
+        if (mode == 1) { return new GrammarRule(pattern, 8, 1, new int[]{ 1 }, 0, -1); }
+        if (mode == 2) { return new GrammarRule(pattern, 0, 0, new int[]{ 0 }, 0, -1); }
+        return new GrammarRule(pattern, 3, 0, new int[]{ 0, 0 }, 0, 1);
+    }
+
+    private static void CollectArm(TaskTextArm arm, List<string> expressions) {
+        if (arm == null) { return; }
+        if (arm.block != null) {
+            for (int i = 0; i < arm.block.Count; i = i + 1) {
+                TaskLearningBatch.CollectArm(arm.block[i], expressions);
+            }
+            return;
+        }
+        if (arm.conditional != null) {
+            TaskLearningBatch.CollectConditional(arm.conditional, expressions);
+            return;
+        }
+        if (arm.expression != null && arm.expression != "") { expressions.Add(arm.expression); }
+    }
+
+    private static void CollectConditional(TaskTextConditional conditional, List<string> expressions) {
+        if (conditional == null) { return; }
+        if (conditional.condition != null && conditional.condition != "") { expressions.Add(conditional.condition); }
+        TaskLearningBatch.CollectArm(conditional.whenTrue, expressions);
+        TaskLearningBatch.CollectArm(conditional.whenFalse, expressions);
+    }
+
+    private static void CollectExpressions(TaskTextStage stage, List<string> expressions) {
+        if (stage == null || stage.error != "") { return; }
+        if (stage.conditional != null) {
+            TaskLearningBatch.CollectConditional(stage.conditional, expressions);
+            return;
+        }
+        if (stage.repeat != null) {
+            if (stage.repeat.seed != null && stage.repeat.seed != "") { expressions.Add(stage.repeat.seed); }
+            if (stage.repeat.body != null && stage.repeat.body != "") { expressions.Add(stage.repeat.body); }
+            return;
+        }
+        if (stage.expression != null && stage.expression != "") { expressions.Add(stage.expression); }
+    }
+
+    private static int SubSpanMask(GrammarRule[] baseRules, string[] terms, int[] refMasks, string[] refKeys,
+    int a, int b, int[] refIndices, int refCount) {
+        if (baseRules.Length == 0) { return 0; }
+        int len = b - a;
+        string[] subwords = new string[len];
+        for (int k = 0; k < len; k = k + 1) { subwords[k] = terms[a + k]; }
+        int[] subports = new int[len];
+        int opMask = 0;
+        int combos = 1 << refCount;
+        for (int assignment = 0; assignment < combos && opMask != 3; assignment = assignment + 1) {
+            for (int k = 0; k < len; k = k + 1) { subports[k] = -1; }
+            bool valid = true;
+            bool listUsed = false;
+            int scalarCount = 0;
+            for (int r = 0; r < refCount; r = r + 1) {
+                int idx = refIndices[r];
+                int t = (assignment >> r) & 1;
+                if ((refMasks[idx] & (1 << t)) == 0) { valid = false; break; }
+                int port = -1;
+                for (int q = 0; q < r; q = q + 1) {
+                    if (refKeys[refIndices[q]] == refKeys[idx]) {
+                        if (((assignment >> q) & 1) != t) { valid = false; break; }
+                        port = subports[refIndices[q] - a];
+                        break;
+                    }
+                }
+                if (!valid) { break; }
+                if (port < 0) {
+                    if (t == 1) {
+                        if (listUsed) { valid = false; break; }
+                        listUsed = true;
+                        port = 2;
+                    } else {
+                        if (scalarCount >= 2) { valid = false; break; }
+                        port = scalarCount;
+                        scalarCount = scalarCount + 1;
+                    }
+                }
+                subports[idx - a] = port;
+            }
+            if (!valid) { continue; }
+            RequirementAlternatives parsed = CompositionalStudent.PredictBoundRules(baseRules, subwords, subports);
+            if (parsed.exhausted) { continue; }
+            for (int e = 0; e < parsed.expressions.Length; e = e + 1) {
+                opMask = opMask | (1 << parsed.expressions[e].type);
+            }
+        }
+        return opMask;
+    }
+
+    private static TaskLearningExprView BuildExprView(RequirementIndexReader reader, string expression) {
+        string[] words = RequirementTokens.Split(expression);
+        List<string> termList = new List<string>();
+        List<int> maskList = new List<int>();
+        List<string> keyList = new List<string>();
+        List<string> literalList = new List<string>();
+        HashSet<string> literalSet = new HashSet<string>();
+        int w = 0;
+        while (w < words.Length) {
+            if (words[w] == "values") {
+                termList.Add("");
+                maskList.Add(2);
+                keyList.Add("values");
+                w = w + 1;
+            } else if (words[w] == "result" && w + 1 < words.Length) {
+                termList.Add("");
+                maskList.Add(3);
+                keyList.Add("result:" + words[w + 1]);
+                w = w + 2;
+            } else if (w + 2 < words.Length && words[w] == "the" && words[w + 1] == "supplied" && words[w + 2] == "list") {
+                termList.Add("");
+                maskList.Add(2);
+                keyList.Add("values");
+                w = w + 3;
+            } else if (w + 2 < words.Length && words[w] == "the" && words[w + 1] == "loop" && words[w + 2] == "result") {
+                termList.Add("");
+                maskList.Add(3);
+                keyList.Add("carry");
+                w = w + 3;
+            } else if (w + 2 < words.Length && words[w] == "the" && words[w + 1] == "previous" && words[w + 2] == "result") {
+                termList.Add("");
+                maskList.Add(3);
+                keyList.Add("prev");
+                w = w + 3;
+            } else if (w + 1 < words.Length && words[w] == "the" && words[w + 1] == "result") {
+                termList.Add("");
+                maskList.Add(3);
+                keyList.Add("implicit");
+                w = w + 2;
+            } else {
+                string word = words[w];
+                termList.Add(word);
+                maskList.Add(0);
+                keyList.Add("");
+                if (RequirementIndexFormat.IsLiteral(word) && !literalSet.Contains(word)) {
+                    literalSet.Add(word);
+                    literalList.Add(word);
+                }
+                w = w + 1;
+            }
+        }
+        int n = termList.Count;
+        string[] terms = termList.ToArray();
+        int[] refMasks = maskList.ToArray();
+        string[] refKeys = keyList.ToArray();
+        int[] prevRef = new int[n + 1];
+        int lastRef = -1;
+        for (int i = 0; i <= n; i = i + 1) {
+            prevRef[i] = lastRef;
+            if (i < n && refMasks[i] != 0) { lastRef = i; }
+        }
+        int[] nextRef = new int[n + 1];
+        int next = n;
+        for (int i = n; i >= 0; i = i - 1) {
+            if (i < n && refMasks[i] != 0) { next = i; }
+            nextRef[i] = next;
+        }
+        GrammarRule[] baseRules = new GrammarRule[0];
+        if (literalList.Count > 0 && literalList.Count <= RequirementIndexFormat.MaximumQueryWords) {
+            RequirementIndexSelection selection = reader.Read(literalList.ToArray());
+            if (!selection.exhausted) { baseRules = selection.rules; }
+        }
+        List<int> spanStarts = new List<int>();
+        List<int> spanEnds = new List<int>();
+        List<int> spanMasks = new List<int>();
+        int[] refIndices = new int[4];
+        for (int a = 0; a < n; a = a + 1) {
+            int refCount = 0;
+            if (refMasks[a] != 0) {
+                spanStarts.Add(a);
+                spanEnds.Add(a + 1);
+                spanMasks.Add(refMasks[a]);
+                refIndices[0] = a;
+                refCount = 1;
+            }
+            int maxB = n < a + 16 ? n : a + 16;
+            for (int b = a + 2; b <= maxB; b = b + 1) {
+                if (refMasks[b - 1] != 0) {
+                    if (refCount == 3) { break; }
+                    refIndices[refCount] = b - 1;
+                    refCount = refCount + 1;
+                }
+                if (refCount == 0) { continue; }
+                int opMask = TaskLearningBatch.SubSpanMask(baseRules, terms, refMasks, refKeys, a, b, refIndices, refCount);
+                if (opMask != 0) {
+                    spanStarts.Add(a);
+                    spanEnds.Add(b);
+                    spanMasks.Add(opMask);
+                }
+            }
+        }
+        TaskLearningExprView view = new TaskLearningExprView();
+        view.terms = terms;
+        view.refMasks = refMasks;
+        view.prevRef = prevRef;
+        view.nextRef = nextRef;
+        view.spanStarts = spanStarts.ToArray();
+        view.spanEnds = spanEnds.ToArray();
+        view.spanMasks = spanMasks.ToArray();
+        return view;
+    }
+
+    private static string JoinSlice(string[] terms, int start, int end) {
+        string text = "";
+        for (int i = start; i < end; i = i + 1) {
+            text = text == "" ? terms[i] : text + " " + terms[i];
+        }
+        return text;
+    }
+
+    private static void AddCandidate(List<string> patterns, Dictionary<string, int> masks, string pattern, int modeMask) {
+        if (modeMask == 0) { return; }
+        int existing = 0;
+        if (masks.TryGetValue(pattern, out existing)) {
+            masks[pattern] = existing | modeMask;
+        } else {
+            masks[pattern] = modeMask;
+            patterns.Add(pattern);
+        }
+    }
+
+    private static void CollectViewCandidates(TaskTextStage stage, TaskLearningExprView view, int length,
+    List<string> patterns, Dictionary<string, int> masks) {
+        string[] terms = view.terms;
+        int n = terms.Length;
+        int[] refMasks = view.refMasks;
+        int[] prevRef = view.prevRef;
+        int[] nextRef = view.nextRef;
+        int spanCount = view.spanStarts.Length;
+        for (int i = 0; i < spanCount; i = i + 1) {
+            int opStart = view.spanStarts[i];
+            int opEnd = view.spanEnds[i];
+            int opMask = view.spanMasks[i];
+            int slotMask = ((opMask & 2) != 0 ? 3 : 0) | ((opMask & 1) != 0 ? 4 : 0);
+            if (slotMask != 0) {
+                for (int leftLen = 0; leftLen < length; leftLen = leftLen + 1) {
+                    int start = opStart - leftLen;
+                    if (start <= prevRef[opStart]) { break; }
+                    int rightLen = length - 1 - leftLen;
+                    int end = opEnd + rightLen;
+                    if (end > nextRef[opEnd]) { continue; }
+                    string left = TaskLearningBatch.JoinSlice(terms, start, opStart);
+                    string right = TaskLearningBatch.JoinSlice(terms, opEnd, end);
+                    string pattern = (left == "" ? "{0}" : left + " {0}") + (right == "" ? "" : " " + right);
+                    TaskLearningBatch.AddCandidate(patterns, masks, pattern, slotMask);
+                }
+            }
+            if (length < 3 || (opMask & 1) == 0) { continue; }
+            for (int j = 0; j < spanCount; j = j + 1) {
+                if ((view.spanMasks[j] & 1) == 0) { continue; }
+                int s2 = view.spanStarts[j];
+                int e2 = view.spanEnds[j];
+                if (opEnd > s2 || s2 > nextRef[opEnd]) { continue; }
+                int midLen = s2 - opEnd;
+                if (midLen + 2 > length) { continue; }
+                int rem = length - 2 - midLen;
+                for (int leftLen = 0; leftLen <= rem; leftLen = leftLen + 1) {
+                    int start = opStart - leftLen;
+                    if (start <= prevRef[opStart]) { break; }
+                    int rightLen = rem - leftLen;
+                    int end = e2 + rightLen;
+                    if (end > nextRef[e2]) { continue; }
+                    string left = TaskLearningBatch.JoinSlice(terms, start, opStart);
+                    string mid = TaskLearningBatch.JoinSlice(terms, opEnd, s2);
+                    string right = TaskLearningBatch.JoinSlice(terms, e2, end);
+                    string pattern = (left == "" ? "{0}" : left + " {0}")
+                    + (mid == "" ? " {1}" : " " + mid + " {1}")
+                    + (right == "" ? "" : " " + right);
+                    TaskLearningBatch.AddCandidate(patterns, masks, pattern, 8);
+                }
+            }
+        }
+
+        bool allowTrailing = stage.continuation || stage.conditional != null || stage.repeat != null;
+        bool allowInterior = stage.continuation;
+        if (!allowTrailing && !allowInterior) { return; }
+        for (int start = 0; start < n; start = start + 1) {
+            if (refMasks[start] != 0) { continue; }
+            int limit = nextRef[start];
+            for (int end = start + 1; end <= limit; end = end + 1) {
+                int span = end - start;
+                if (span + 1 > length) { break; }
+                string lastWord = terms[end - 1];
+                bool prepositional = lastWord == "of" || lastWord == "in";
+                bool trailing = end == n && allowTrailing && lastWord != "and" && lastWord != "from";
+                bool interior = end < n && allowInterior && (terms[end] == "and" || terms[end] == "from");
+                if (trailing || interior) {
+                    if (prepositional && span + 1 == length) {
+                        TaskLearningBatch.AddCandidate(patterns, masks, TaskLearningBatch.JoinSlice(terms, start, end) + " {0}", 7);
+                    }
+                    if (!prepositional && span + 2 == length) {
+                        TaskLearningBatch.AddCandidate(patterns, masks, TaskLearningBatch.JoinSlice(terms, start, end) + " of {0}", 7);
+                    }
+                }
+                if (trailing && allowInterior && length >= 3) {
+                    string prefix = TaskLearningBatch.JoinSlice(terms, start, end);
+                    if (span + 3 == length) {
+                        TaskLearningBatch.AddCandidate(patterns, masks, prefix + " {0} and {1}", 8);
+                        TaskLearningBatch.AddCandidate(patterns, masks, prefix + " {0} from {1}", 8);
+                    }
+                    if (!prepositional && span + 4 == length) {
+                        TaskLearningBatch.AddCandidate(patterns, masks, prefix + " of {0} and {1}", 8);
+                    }
+                }
+                if (interior && length >= 3) {
+                    string sep = terms[end];
+                    string left = TaskLearningBatch.JoinSlice(terms, start, end);
+                    for (int second = end + 1; second <= limit; second = second + 1) {
+                        bool secondBound = second == n || terms[second] == "and" || terms[second] == "from";
+                        if (!secondBound) { continue; }
+                        int midLen = second - (end + 1);
+                        int baseTokens = span + 1 + midLen + 2;
+                        if (baseTokens > length) { break; }
+                        string mid = TaskLearningBatch.JoinSlice(terms, end + 1, second);
+                        string midTail = mid == "" ? "" : " " + mid;
+                        if (baseTokens == length) {
+                            TaskLearningBatch.AddCandidate(patterns, masks, left + " {0} " + sep + midTail + " {1}", 8);
+                        }
+                        if (!prepositional && baseTokens + 1 == length) {
+                            TaskLearningBatch.AddCandidate(patterns, masks, left + " of {0} " + sep + midTail + " {1}", 8);
+                        }
+                        if (midLen > 0 && terms[second - 1] != "of" && baseTokens + 1 == length) {
+                            TaskLearningBatch.AddCandidate(patterns, masks, left + " {0} " + sep + " " + mid + " of {1}", 8);
+                        }
+                        if (!prepositional && midLen > 0 && terms[second - 1] != "of" && baseTokens + 2 == length) {
+                            TaskLearningBatch.AddCandidate(patterns, masks, left + " of {0} " + sep + " " + mid + " of {1}", 8);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static string AbduceGap(RequirementIndexReader reader, TaskLearningGoal goal, TaskTextPlan plan, int[] modeMask) {
+        modeMask[0] = 0;
+        if (reader == null || !TaskLearningBatch.Unresolved(plan)) { return ""; }
+        TaskTextStage stage = goal.stages[plan.stage];
+        if (stage.error != "") { return ""; }
+        List<string> expressions = new List<string>();
+        TaskLearningBatch.CollectExpressions(stage, expressions);
+        TaskLearningExprView[] views = new TaskLearningExprView[expressions.Count];
+        for (int e = 0; e < expressions.Count; e = e + 1) {
+            views[e] = TaskLearningBatch.BuildExprView(reader, expressions[e]);
+        }
+        for (int length = 2; length <= 24; length = length + 1) {
+            List<string> patterns = new List<string>();
+            Dictionary<string, int> masks = new Dictionary<string, int>();
+            for (int e = 0; e < views.Length; e = e + 1) {
+                TaskLearningBatch.CollectViewCandidates(stage, views[e], length, patterns, masks);
+            }
+            string foundPattern = "";
+            int foundMask = 0;
+            int matches = 0;
+            for (int i = 0; i < patterns.Count; i = i + 1) {
+                string pattern = patterns[i];
+                int allowed = masks[pattern];
+                int mask = 0;
+                for (int mode = 0; mode < 4; mode = mode + 1) {
+                    if ((allowed & (1 << mode)) == 0) { continue; }
+                    GrammarRule provisional = TaskLearningBatch.ProvisionalRule(pattern, mode);
+                    TaskTextPlan trial = goal.Plan(new RequirementIndexPredictor(reader, provisional));
+                    if (trial.status == 0) { mask = mask | (1 << mode); }
+                }
+                if (mask != 0) {
+                    foundPattern = pattern;
+                    foundMask = mask;
+                    matches = matches + 1;
+                    if (matches > 1) { return ""; }
+                }
+            }
+            if (matches == 1) {
+                modeMask[0] = foundMask;
+                return foundPattern;
+            }
+        }
+        return "";
+    }
+
+    private static int HoldoutTypeMask(RequirementIndexReader reader, RequirementPredictor baseline, TaskLearningTopic topic, string pattern, int allowedMask) {
+        for (int g = 0; g < topic.holdout.Length; g = g + 1) {
+            if (!TaskLearningBatch.Unresolved(topic.holdout[g].Plan(baseline))) { return 0; }
+        }
+        int mask = 0;
+        for (int mode = 0; mode < 4; mode = mode + 1) {
+            if ((allowedMask & (1 << mode)) == 0) { continue; }
+            RequirementPredictor augmented = new RequirementIndexPredictor(reader, TaskLearningBatch.ProvisionalRule(pattern, mode));
+            bool ok = true;
+            for (int g = 0; g < topic.holdout.Length; g = g + 1) {
+                if (topic.holdout[g].Plan(augmented).status != 0) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) { mask = mask | (1 << mode); }
+        }
+        return mask;
+    }
+
+    private int Match(RequirementIndexReader reader, RequirementPredictor baseline, TaskLearningGoal goal, TaskTextPlan plan, TaskLearningTopic[] topics) {
+        int[] modeMask = new int[1];
+        string pattern = TaskLearningBatch.AbduceGap(reader, goal, plan, modeMask);
+        if (pattern == "") { return -1; }
+        int match = -1;
+        int matchedMask = 0;
+        for (int i = 0; i < topics.Length; i = i + 1) {
+            TaskLearningTopic topic = topics[i];
+            int candidateMask = 0;
+            if (!topic.autonomous) {
+                if (topic.pattern != pattern) { continue; }
+                candidateMask = modeMask[0] & (1 << TaskLearningBatch.ModeFor(topic.type, topic.slots));
+            } else {
+                if (this.inferredPatterns[i] != "" && this.inferredPatterns[i] != pattern) { continue; }
+                int allowed = this.inferredTypeMasks[i] & modeMask[0];
+                if (allowed == 0) { continue; }
+                int holdoutMask = TaskLearningBatch.HoldoutTypeMask(reader, baseline, topic, pattern, allowed);
+                candidateMask = allowed & holdoutMask;
+            }
+            if (candidateMask == 0) { continue; }
+            if (match != -1) { return -1; }
+            match = i;
+            matchedMask = candidateMask;
+        }
+        if (match >= 0 && topics[match].autonomous) {
+            this.inferredPatterns[match] = pattern;
+            this.inferredTypeMasks[match] = matchedMask;
+        }
+        return match;
+    }
+
+    public int Discover(RequirementIndexReader reader, RequirementPredictor predictor, TaskLearningTopic[] topics, JsonValue decision) {
+        this.votes = new int[topics.Length];
+        this.inferredPatterns = new string[topics.Length];
+        this.inferredTypeMasks = new int[topics.Length];
+        for (int i = 0; i < topics.Length; i = i + 1) {
+            this.inferredPatterns[i] = topics[i].autonomous ? "" : topics[i].pattern;
+            this.inferredTypeMasks[i] = topics[i].autonomous ? 15 : (1 << TaskLearningBatch.ModeFor(topics[i].type, topics[i].slots));
+        }
+        HashSet<string> seen = new HashSet<string>();
+        JsonValue rows = JsonValue.NewArray();
+        for (int i = 0; i < this.goals.Length; i = i + 1) {
+            TaskLearningGoal goal = this.goals[i];
+            TaskTextPlan plan = goal.Plan(predictor);
+            this.baselines[i] = plan;
+            int match = this.Match(reader, predictor, goal, plan, topics);
+            bool counted = match >= 0 && !seen.Contains(goal.contract.text);
+            if (counted) {
+                seen.Add(goal.contract.text);
+                this.votes[match] = this.votes[match] + 1;
+            }
+            this.matches[i] = match;
+            JsonValue row = JsonValue.NewObject();
+            row.PutInt("status", plan.status);
+            row.PutInt("stage", plan.stage);
+            row.PutInt("topicIndex", match);
+            row.PutBool("counted", counted);
+            if (plan.status != 0) { row.PutStr("clarification", plan.clarification); }
+            rows.Append(row);
+        }
+        decision.Put("baseline", rows);
+        decision.Put("topicVotes", RequirementFile.Integers(this.votes));
+        int winner = -1;
+        int support = 1;
+        for (int i = 0; i < topics.Length; i = i + 1) {
+            int mask = this.inferredTypeMasks[i];
+            if (mask == 0 || (mask & (mask - 1)) != 0) { continue; }
+            if (this.votes[i] > support) {
+                winner = i;
+                support = this.votes[i];
+            } else if (support >= 2 && this.votes[i] == support) { winner = -2; }
+        }
+        if (winner >= 0) {
+            if (topics[winner].autonomous) {
+                int mode = 0;
+                while ((this.inferredTypeMasks[winner] & (1 << mode)) == 0) { mode = mode + 1; }
+                topics[winner].Bind(this.inferredPatterns[winner], TaskLearningBatch.ModeType(mode), TaskLearningBatch.ModeSlots(mode));
+            }
+            decision.PutStr("topic", topics[winner].pattern);
+            decision.PutInt("support", support);
+        }
+        return winner;
+    }
+
+    public void Freeze(RequirementPredictor predictor, TaskModules modules, TaskLearningTopic topic, JsonValue decision) {
+        HashSet<string> known = new HashSet<string>();
+        int retained = 0;
+        for (int i = 0; i < this.goals.Length; i = i + 1) {
+            TaskLearningGoal goal = this.goals[i];
+            known.Add(goal.contract.text);
+            if (this.baselines[i].status != 0) { continue; }
+            this.retention[i] = goal.Solve(this.baselines[i], modules).ToJson();
+            retained = retained + 1;
+        }
+        Numeric.Require(retained > 0, "Learning requires a supported task for retention verification");
+        foreach (TaskLearningGoal goal in topic.holdout) {
+            Numeric.Require(!known.Contains(goal.contract.text), "Learning holdout must contain separate goals");
+            known.Add(goal.contract.text);
+            Numeric.Require(TaskLearningBatch.Unresolved(goal.Plan(predictor)), "Learning holdout must be unresolved on the parent");
+        }
+        decision.PutInt("retentionCases", retained);
+        decision.PutInt("holdoutCases", topic.holdout.Length);
+    }
+
+    public void RequireBindings(RequirementPredictor predictor, int selected) {
+        for (int i = 0; i < this.goals.Length; i = i + 1) {
+            if (this.matches[i] != selected) { continue; }
+            Numeric.Require(this.goals[i].Plan(predictor).status == 0, "Learned method did not repair a matching task binding");
+        }
+    }
+
+    public void Verify(RequirementPredictor predictor, TaskModules modules, int selected, TaskLearningTopic topic) {
+        for (int i = 0; i < this.goals.Length; i = i + 1) {
+            TaskLearningGoal goal = this.goals[i];
+            if (this.matches[i] == selected) { goal.Solve(goal.Plan(predictor), modules); }
+            if (this.baselines[i].status == 0) {
+                string actual = goal.Solve(goal.Plan(predictor), modules).ToJson();
+                Numeric.Require(actual == this.retention[i], "Learning changed a supported task result or export");
+            }
+        }
+        foreach (TaskLearningGoal goal in topic.holdout) { goal.Solve(goal.Plan(predictor), modules); }
+    }
+}

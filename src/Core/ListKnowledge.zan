@@ -1,0 +1,46 @@
+namespace Growth.Core;
+
+public sealed class ListKnowledge {
+    public const int BucketCount = 3;
+    public const int MaximumVersion = 1000000;
+
+    private readonly int version;
+    private readonly int[] choices;
+
+    public ListKnowledge(int version, int[] choices) {
+        Numeric.Require(version >= 0 && version <= ListKnowledge.MaximumVersion, "Invalid list knowledge version");
+        Numeric.Require(choices != null && choices.Length == ListKnowledge.BucketCount, "List knowledge requires three choices");
+        this.version = version;
+        this.choices = new int[ListKnowledge.BucketCount];
+        for (int bucket = 0; bucket < ListKnowledge.BucketCount; bucket = bucket + 1) {
+            int choice = choices[bucket];
+            Numeric.Require(choice == 0 || (choice == 1 && version > 0) || (choice == 2 && version >= 2), "Invalid list knowledge choice");
+            this.choices[bucket] = choice;
+        }
+    }
+
+    public int Version() { return this.version; }
+
+    public int Choice(int bucket) {
+        Numeric.Require(bucket >= 0 && bucket < ListKnowledge.BucketCount, "Invalid list knowledge bucket");
+        return this.choices[bucket];
+    }
+
+    public int[] Choices() {
+        int[] copy = new int[ListKnowledge.BucketCount];
+        for (int bucket = 0; bucket < copy.Length; bucket = bucket + 1) {
+            copy[bucket] = this.choices[bucket];
+        }
+        return copy;
+    }
+
+    public static int Bucket(int maxItems) {
+        if (maxItems <= 16) { return 0; }
+        if (maxItems <= 128) { return 1; }
+        return 2;
+    }
+
+    public static ListKnowledge Initial() {
+        return new ListKnowledge(0, new int[ListKnowledge.BucketCount]);
+    }
+}

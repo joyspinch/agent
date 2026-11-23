@@ -1,0 +1,76 @@
+using Growth.Core;
+using System;
+using Ai.Tensor;
+
+namespace Growth.Models;
+
+public class LocalTransitionCell : NeuralModel {
+    private bool squareInput;
+    private int stride;
+    private int headOffset;
+
+    public LocalTransitionCell(int hiddenSize, int seed) : this(hiddenSize, seed, false) { }
+
+    public LocalTransitionCell(int hiddenSize, int seed, bool squareInput) : base(hiddenSize, TransitionSpace.OperationCount * ((squareInput ? 4 : 3) * hiddenSize + 1)) {
+        this.squareInput = squareInput;
+        this.stride = (squareInput ? 4 : 3) * this.hiddenSize + 1;
+        this.headOffset = (squareInput ? 3 : 2) * this.hiddenSize;
+        Random random = Random.Seeded(seed);
+        for (int operation = 0; operation < TransitionSpace.OperationCount; operation = operation + 1) {
+            int start = operation * this.stride;
+            for (int j = 0; j < this.hiddenSize; j = j + 1) {
+                this.weights[start + j] = (random.NextDouble() - 0.5) * 0.7;
+                this.weights[start + this.hiddenSize + j] = (random.NextDouble() - 0.5) * 0.7;
+                if (this.squareInput) {
+                    this.weights[start + 2 * this.hiddenSize + j] = (random.NextDouble() - 0.5) * 0.7;
+                }
+                this.weights[start + this.headOffset + j] = 0.0;
+            }
+            this.weights[start + this.stride - 1] = 0.0;
+        }
+    }
+
+    public override string Architecture() {
+        if (this.squareInput) {
+            return "square-local-residual-tanh-transition-v1";
+        }
+        return "local-residual-tanh-transition-v1";
+    }
+
+    public override double Predict(double input, int operation) {
+        TransitionSpace.CheckInput(input, operation);
+        int start = operation * this.stride;
+        double output = input + this.weights[start + this.stride - 1];
+        for (int j = 0; j < this.hiddenSize; j = j + 1) {
+            double value = this.weights[start + j] * input + this.weights[start + this.hiddenSize + j];
+            if (this.squareInput) {
+                value = value + this.weights[start + 2 * this.hiddenSize + j] * input * input;
+            }
+            this.hidden[j] = TensorMath.Tanh(value);
+            output = output + this.weights[start + this.headOffset + j] * this.hidden[j];
+        }
+        Numeric.Require(Numeric.IsFinite(output), "Non-finite local prediction");
+        return output;
+    }
+
+    public override double Accumulate(double input, int operation, double target) {
+        Numeric.Require(Numeric.IsFinite(target), "Training target must be finite");
+        double error = this.Predict(input, operation) - target;
+        double loss = error * error;
+        Numeric.Require(Numeric.IsFinite(loss), "Non-finite local loss");
+        double outputGradient = 2.0 * error;
+        int start = operation * this.stride;
+        for (int j = 0; j < this.hiddenSize; j = j + 1) {
+            double activation = this.hidden[j];
+            double local = outputGradient * this.weights[start + this.headOffset + j] * (1.0 - activation * activation);
+            this.gradient[start + j] = this.gradient[start + j] + local * input;
+            this.gradient[start + this.hiddenSize + j] = this.gradient[start + this.hiddenSize + j] + local;
+            if (this.squareInput) {
+                this.gradient[start + 2 * this.hiddenSize + j] = this.gradient[start + 2 * this.hiddenSize + j] + local * input * input;
+            }
+            this.gradient[start + this.headOffset + j] = this.gradient[start + this.headOffset + j] + outputGradient * activation;
+        }
+        this.gradient[start + this.stride - 1] = this.gradient[start + this.stride - 1] + outputGradient;
+        return loss;
+    }
+}

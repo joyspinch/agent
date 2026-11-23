@@ -1,0 +1,38 @@
+using Growth.Core;
+
+namespace Growth.Training;
+
+public class KnowledgeRevisionDecision {
+    public int operation;
+    public int attempt;
+    public int previousVersion;
+    public int version;
+    // 0 = kept, 1 = learned, 2 = revised, 3 = rejected.
+    public int outcome;
+    public bool hadIncumbent;
+    // Incumbent scores remain zero when hadIncumbent is false.
+    public double incumbentSelectionMse;
+    public double incumbentSelectionMaxError;
+    public double incumbentConfirmationMse;
+    public double incumbentConfirmationMaxError;
+    public FeatureExpansionEvidence candidate;
+    public int servingStatus;
+
+    public KnowledgeRevisionDecision Copy() {
+        Numeric.Require(this.candidate != null, "Missing knowledge revision candidate evidence");
+        KnowledgeRevisionDecision result = new KnowledgeRevisionDecision();
+        result.operation = this.operation;
+        result.attempt = this.attempt;
+        result.previousVersion = this.previousVersion;
+        result.version = this.version;
+        result.outcome = this.outcome;
+        result.hadIncumbent = this.hadIncumbent;
+        result.incumbentSelectionMse = this.incumbentSelectionMse;
+        result.incumbentSelectionMaxError = this.incumbentSelectionMaxError;
+        result.incumbentConfirmationMse = this.incumbentConfirmationMse;
+        result.incumbentConfirmationMaxError = this.incumbentConfirmationMaxError;
+        result.candidate = this.candidate.Copy();
+        result.servingStatus = this.servingStatus;
+        return result;
+    }
+}

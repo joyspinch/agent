@@ -1,0 +1,8 @@
+using Growth.Evaluation;
+
+namespace Growth.Application;
+
+public class SelectiveModelMeasurement {
+    public string mode;
+    public SelectiveEvaluationResult evaluation;
+}

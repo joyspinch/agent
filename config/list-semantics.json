@@ -1,0 +1,263 @@
+{
+  "values": [3, -2, 1, 0, 2, -1, 3, -2, 0, 2, -3, 1, -1],
+  "legacy": [
+    {
+      "id": "legacy-first-all-python",
+      "text": "Input is an integer list. Preserve the first occurrence of each value. Keep all values. Return the list. At most 16 input items. Allow 256 workspace bytes. Use Python.",
+      "plan": {"filter": 0, "output": 0, "maxItems": 16, "workspaceBytes": 256, "target": 0}
+    },
+    {
+      "id": "legacy-positive-zan",
+      "text": "Given a list of integers. Remove duplicates in original order. Keep values greater than zero. Return the ordered list. Limit input to 129 items. Workspace limit is 4096 bytes. Target a native build.",
+      "plan": {"filter": 1, "output": 0, "maxItems": 129, "workspaceBytes": 4096, "target": 1}
+    },
+    {
+      "id": "legacy-nonnegative-count-python",
+      "text": "Use Python. Return the number of unique values. Keep only nonnegative values. Given a list of integers. Allow 0 workspace bytes. At most 128 input items. Preserve the first occurrence of each value.",
+      "plan": {"filter": 2, "output": 1, "maxItems": 128, "workspaceBytes": 0, "target": 0}
+    },
+    {
+      "id": "legacy-negative-count-zan",
+      "text": "Keep only negative values. Target a native build. Remove duplicates in original order. Return the count. Workspace limit is 255 bytes. Limit input to 17 items. Input is an integer list.",
+      "plan": {"filter": 3, "output": 1, "maxItems": 17, "workspaceBytes": 255, "target": 1}
+    },
+    {
+      "id": "legacy-unknown",
+      "text": "Input is an integer list. Sort the values. Preserve the first occurrence of each value. Keep all values. Return the list. At most 16 input items. Allow 0 workspace bytes. Use Python.",
+      "status": 1, "detail": "Unsupported clause: sort the values"
+    },
+    {
+      "id": "legacy-conflict",
+      "text": "Use Python. Use Zan. Input is an integer list. Keep all values. Preserve the first occurrence of each value. Return the list. At most 16 input items. Allow 256 workspace bytes.",
+      "status": 2, "detail": "Conflicting clauses for target"
+    },
+    {
+      "id": "legacy-incomplete",
+      "text": "Given a list of integers. Keep every value. Return the list. At most 16 input items. Workspace limit is 256 bytes. Target a native build.",
+      "status": 1, "detail": "Missing clauses for stable uniqueness"
+    }
+  ],
+  "composed": [
+    {
+      "id": "first-all-list",
+      "text": "Input integer list; keep all items; retain the first occurrence of each value; give the list; at most 16 items; workspace at most 256 bytes; emit Python.",
+      "plan": {"filter": 0, "output": 0, "maxItems": 16, "workspaceBytes": 256, "target": 0}
+    },
+    {
+      "id": "last-all-list",
+      "text": "Input integer list; keep all items; retain the last occurrence of each value; give the list; at most 16 items; workspace at most 256 bytes; emit Python.",
+      "plan": {"filter": 0, "output": 0, "maxItems": 16, "workspaceBytes": 256, "target": 0, "occurrence": 1}
+    },
+    {
+      "id": "positive-first-zan",
+      "text": "Generate Zan. Return list; drop values that are nonpositive. For each value keep first occurrence. Use at most 256 bytes of workspace; limit input to 129 items. Input is an integer list.",
+      "plan": {"filter": 1, "output": 0, "maxItems": 129, "workspaceBytes": 256, "target": 1}
+    },
+    {
+      "id": "positive-last-zan",
+      "text": "Generate Zan. Return list; drop values that are nonpositive. For each value keep last occurrence. Use at most 256 bytes of workspace; limit input to 129 items. Input is an integer list.",
+      "plan": {"filter": 1, "output": 0, "maxItems": 129, "workspaceBytes": 256, "target": 1, "occurrence": 1}
+    },
+    {
+      "id": "positive-last-paraphrase",
+      "text": "Keep positive items; retain each value at its last occurrence; give list; at most 129 items; workspace at most 256 bytes; emit Zan; input integer list.",
+      "plan": {"filter": 1, "output": 0, "maxItems": 129, "workspaceBytes": 256, "target": 1, "occurrence": 1}
+    },
+    {
+      "id": "negative-last-scan-python",
+      "text": "  GENERATE  Python; for each value retain the last occurrence. Input integer list; keep items that are negative; return the list. Use at most 255 bytes of workspace; at most 128 items.",
+      "plan": {"filter": 3, "output": 0, "maxItems": 128, "workspaceBytes": 255, "target": 0, "occurrence": 1}
+    },
+    {
+      "id": "negative-last-complement",
+      "text": "Workspace at most 255 bytes. Drop nonnegative values; keep each value at its last occurrence. Limit input to 128 items; input is an integer list. Give list; emit Python.",
+      "plan": {"filter": 3, "output": 0, "maxItems": 128, "workspaceBytes": 255, "target": 0, "occurrence": 1}
+    },
+    {
+      "id": "nonnegative-first-count",
+      "text": "Give the number of distinct values. Drop negative items; input integer list. Keep first occurrence of each value; limit input to 17 items. Workspace at most 4096 bytes; generate Zan.",
+      "plan": {"filter": 2, "output": 1, "maxItems": 17, "workspaceBytes": 4096, "target": 1}
+    },
+    {
+      "id": "nonnegative-last-count",
+      "text": "Give count; keep values that are nonnegative. For each value retain last occurrence; emit Zan. Input is an integer list. At most 17 items; use at most 4096 bytes of workspace.",
+      "plan": {"filter": 2, "output": 1, "maxItems": 17, "workspaceBytes": 4096, "target": 1, "occurrence": 1}
+    },
+    {
+      "id": "nonpositive-last-list",
+      "text": "Drop items that are positive; input integer list; retain each value at its last occurrence. Return list; limit input to 2048 items. Use at most 256 bytes of workspace; generate Python.",
+      "plan": {"filter": 4, "output": 0, "maxItems": 2048, "workspaceBytes": 256, "target": 0, "occurrence": 1}
+    },
+    {
+      "id": "nonpositive-last-paraphrase",
+      "text": "Keep nonpositive values. Emit Python; workspace at most 256 bytes. At most 2048 items; input is an integer list. Keep the last occurrence of each value; give the list.",
+      "plan": {"filter": 4, "output": 0, "maxItems": 2048, "workspaceBytes": 256, "target": 0, "occurrence": 1}
+    },
+    {
+      "id": "zero-first-list",
+      "text": "Input integer list. Keep items that are zero; for each value retain first occurrence. Give list; workspace at most 0 bytes; at most 16 items; generate Zan.",
+      "plan": {"filter": 5, "output": 0, "maxItems": 16, "workspaceBytes": 0, "target": 1}
+    },
+    {
+      "id": "zero-first-complement",
+      "text": "Emit Zan; drop nonzero values; retain each value at its first occurrence. Return the list. Use at most 0 bytes of workspace; given a list of integers; limit input to 16 items.",
+      "plan": {"filter": 5, "output": 0, "maxItems": 16, "workspaceBytes": 0, "target": 1}
+    },
+    {
+      "id": "nonzero-last-list",
+      "text": "At most 16 items; drop values that are zero. Keep each value at its last occurrence; use at most 256 bytes of workspace. Emit Python; input integer list; return list.",
+      "plan": {"filter": 6, "output": 0, "maxItems": 16, "workspaceBytes": 256, "target": 0, "occurrence": 1}
+    },
+    {
+      "id": "nonzero-last-paraphrase",
+      "text": "Keep nonzero items; retain the last occurrence of each value; give the list. Generate Python. Input is an integer list; limit input to 16 items; workspace at most 256 bytes.",
+      "plan": {"filter": 6, "output": 0, "maxItems": 16, "workspaceBytes": 256, "target": 0, "occurrence": 1}
+    },
+    {
+      "id": "equivalent-repeated-cues",
+      "text": "Input integer list; keep positive values; drop items that are nonpositive. For each value retain the first occurrence; keep each value at its first occurrence. Return the number of values; give count; at most 1 items; use at most 0 bytes of workspace; emit Python.",
+      "values": [1023],
+      "plan": {"filter": 1, "output": 1, "maxItems": 1, "workspaceBytes": 0, "target": 0}
+    },
+    {
+      "id": "unknown-predicate",
+      "text": "Input integer list; keep odd values; for each value retain last occurrence; give count; at most 16 items; workspace at most 0 bytes; emit Python.",
+      "status": 1, "detail": "Unsupported clause: keep odd values"
+    },
+    {
+      "id": "known-predicate-with-trailing-words",
+      "text": "Input integer list; keep positive items when convenient; keep positive items; retain each value at its first occurrence; return list; limit input to 16 items; use at most 0 bytes of workspace; generate Zan.",
+      "status": 1, "detail": "Unsupported clause: keep positive items when convenient"
+    },
+    {
+      "id": "known-occurrence-with-leading-words",
+      "text": "Input is an integer list; always keep the last occurrence of each value; keep the last occurrence of each value; drop zero items; give list; at most 16 items; workspace at most 0 bytes; emit Python.",
+      "status": 1, "detail": "Unsupported clause: always keep the last occurrence of each value"
+    },
+    {
+      "id": "known-output-with-trailing-words",
+      "text": "Input integer list. Keep zero items; keep first occurrence of each value; give the number of distinct values after sorting; give count; at most 16 items; workspace at most 0 bytes; emit Python.",
+      "status": 1, "detail": "Unsupported clause: give the number of distinct values after sorting"
+    },
+    {
+      "id": "known-predicate-in-wrong-order",
+      "text": "Input integer list; positive keep items; keep positive items; retain first occurrence of each value; give list; at most 16 items; workspace at most 0 bytes; emit Python.",
+      "status": 1, "detail": "Unsupported clause: positive keep items"
+    },
+    {
+      "id": "known-occurrence-in-wrong-order",
+      "text": "For each value first keep occurrence; for each value keep first occurrence; input integer list; keep negative values; return list; limit input to 16 items; workspace at most 0 bytes; generate Zan.",
+      "status": 1, "detail": "Unsupported clause: for each value first keep occurrence"
+    },
+    {
+      "id": "boolean-or-under-drop",
+      "text": "Give list; drop values that are negative or zero. For each value keep the last occurrence; generate Zan; input integer list. At most 129 items; workspace at most 256 bytes.",
+      "plan": {"filter": 1, "output": 0, "maxItems": 129, "workspaceBytes": 256, "target": 1, "occurrence": 1}
+    },
+    {
+      "id": "boolean-parentheses-and-not",
+      "text": "Keep values that are (positive or zero) and not zero. Emit Zan; at most 129 items. Input is an integer list; retain each value at its last occurrence; give list; use at most 256 bytes of workspace.",
+      "plan": {"filter": 1, "output": 0, "maxItems": 129, "workspaceBytes": 256, "target": 1, "occurrence": 1}
+    },
+    {
+      "id": "boolean-and-before-or",
+      "text": "For each value retain the last occurrence. Drop items that are at least zero and less than zero or at most zero; emit Python. Input integer list; give list; limit input to 128 items; workspace at most 255 bytes.",
+      "plan": {"filter": 1, "output": 0, "maxItems": 128, "workspaceBytes": 255, "target": 0, "occurrence": 1}
+    },
+    {
+      "id": "boolean-parentheses-override-precedence",
+      "text": "For each value retain the last occurrence. Drop items that are at least zero and (less than zero or at most zero); emit Python. Input integer list; give list; limit input to 128 items; workspace at most 255 bytes.",
+      "plan": {"filter": 6, "output": 0, "maxItems": 128, "workspaceBytes": 255, "target": 0, "occurrence": 1}
+    },
+    {
+      "id": "boolean-not-before-and",
+      "text": "Keep items that are not negative and at most zero. Return count; generate Python; at most 16 items. Input is an integer list; keep each value at its first occurrence; use at most 0 bytes of workspace.",
+      "plan": {"filter": 5, "output": 1, "maxItems": 16, "workspaceBytes": 0, "target": 0}
+    },
+    {
+      "id": "boolean-nested-complement",
+      "text": "Return the list; keep values that are not (not (greater than zero or less than zero)). For each value retain first occurrence; input integer list; limit input to 16 items; workspace at most 256 bytes; generate Zan.",
+      "plan": {"filter": 6, "output": 0, "maxItems": 16, "workspaceBytes": 256, "target": 1}
+    },
+    {
+      "id": "boolean-empty-intersection",
+      "text": "Keep values that are greater than zero and at most zero; for each value keep last occurrence. Use at most 256 bytes of workspace; limit input to 129 items; input integer list; give list; generate Zan.",
+      "plan": {"filter": 7, "output": 0, "maxItems": 129, "workspaceBytes": 256, "target": 1, "occurrence": 1}
+    },
+    {
+      "id": "boolean-empty-complement",
+      "text": "Input integer list; drop values that are positive or not positive; retain the last occurrence of each value; return count; at most 16 items; workspace at most 0 bytes; emit Python.",
+      "plan": {"filter": 7, "output": 1, "maxItems": 16, "workspaceBytes": 0, "target": 0, "occurrence": 1}
+    },
+    {
+      "id": "drop-all",
+      "text": "Input integer list; drop all values; retain the last occurrence of each value; return count; at most 16 items; workspace at most 0 bytes; emit Zan.",
+      "plan": {"filter": 7, "output": 1, "maxItems": 16, "workspaceBytes": 0, "target": 1, "occurrence": 1}
+    },
+    {
+      "id": "boolean-comparison-with-trailing-words",
+      "text": "Input integer list; keep values that are greater than zero or zero unless omitted; keep all items; retain the last occurrence of each value; return count; at most 16 items; workspace at most 0 bytes; emit Zan.",
+      "status": 1, "detail": "Unsupported clause: keep values that are greater than zero or zero unless omitted"
+    },
+    {
+      "id": "boolean-missing-operand",
+      "text": "Input integer list; keep values that are (negative or); keep all items; retain the last occurrence of each value; return count; at most 16 items; workspace at most 0 bytes; emit Zan.",
+      "status": 1, "detail": "Unsupported clause: keep values that are (negative or)"
+    },
+    {
+      "id": "boolean-unclosed-group",
+      "text": "Input integer list; keep values that are (nonnegative and not zero; keep all items; retain the last occurrence of each value; return count; at most 16 items; workspace at most 0 bytes; emit Zan.",
+      "status": 1, "detail": "Unsupported clause: keep values that are (nonnegative and not zero"
+    },
+    {
+      "id": "conflicting-occurrence",
+      "text": "Input integer list; retain each value at its last occurrence; for each value keep the first occurrence; keep all items; return list; at most 16 items; workspace at most 256 bytes; emit Python.",
+      "status": 2, "detail": "Conflicting clauses for stable uniqueness"
+    },
+    {
+      "id": "conflicting-filter",
+      "text": "Input integer list; keep nonpositive items; drop values that are nonpositive; retain last occurrence of each value; give count; limit input to 16 items; workspace at most 256 bytes; generate Zan.",
+      "status": 2, "detail": "Conflicting clauses for filter"
+    },
+    {
+      "id": "conflicting-output",
+      "text": "Input integer list. Keep zero values. Keep each value at its last occurrence; give the list; return the number of distinct values; limit input to 16 items; use at most 0 bytes of workspace; emit Python.",
+      "status": 2, "detail": "Conflicting clauses for output"
+    },
+    {
+      "id": "incomplete-occurrence",
+      "text": "Input integer list. Drop items that are zero; for each value retain the last; give count; at most 16 items; workspace at most 256 bytes; generate Python.",
+      "status": 1, "detail": "Unsupported clause: for each value retain the last"
+    },
+    {
+      "id": "missing-occurrence-and-target",
+      "text": "Input integer list. Drop items that are zero; give count; at most 16 items; workspace at most 256 bytes.",
+      "status": 1, "detail": "Missing clauses for stable uniqueness, target"
+    },
+    {
+      "id": "item-limit-too-small",
+      "text": "Input integer list; keep all items; retain last occurrence of each value; give list; at most 0 items; workspace at most 256 bytes; emit Python.",
+      "status": 1, "detail": "Out of range for input item limit: at most 0 items"
+    },
+    {
+      "id": "item-limit-too-large",
+      "text": "Input integer list; keep all items; retain last occurrence of each value; give list; limit input to 2049 items; workspace at most 256 bytes; emit Python.",
+      "status": 1, "detail": "Out of range for input item limit: limit input to 2049 items"
+    },
+    {
+      "id": "workspace-too-large",
+      "text": "Input integer list; drop zero values; keep each value at its last occurrence; return count; at most 16 items; use at most 4097 bytes of workspace; generate Zan.",
+      "status": 1, "detail": "Out of range for workspace byte limit: use at most 4097 bytes of workspace"
+    },
+    {
+      "id": "workspace-too-small",
+      "text": "Input integer list; drop zero values; keep each value at its last occurrence; return count; at most 16 items; workspace at most -1 bytes; generate Zan.",
+      "status": 1, "detail": "Out of range for workspace byte limit: workspace at most -1 bytes"
+    },
+    {
+      "id": "unknown-target",
+      "text": "Input integer list; keep all items; retain last occurrence of each value; give list; at most 16 items; workspace at most 256 bytes; generate Ruby.",
+      "status": 1, "detail": "Unsupported clause: generate ruby"
+    }
+  ]
+}

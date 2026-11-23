@@ -1,0 +1,134 @@
+using Growth.Core;
+using System;
+
+namespace Growth.Models;
+
+public class QuadraticBaseline : ITransitionPredictor {
+    private int[] counts;
+    private double[] sumX;
+    private double[] sumXX;
+    private double[] sumXXX;
+    private double[] sumXXXX;
+    private double[] sumY;
+    private double[] sumXY;
+    private double[] sumXXY;
+
+    public QuadraticBaseline() {
+        this.counts = new int[TransitionSpace.OperationCount];
+        this.sumX = new double[TransitionSpace.OperationCount];
+        this.sumXX = new double[TransitionSpace.OperationCount];
+        this.sumXXX = new double[TransitionSpace.OperationCount];
+        this.sumXXXX = new double[TransitionSpace.OperationCount];
+        this.sumY = new double[TransitionSpace.OperationCount];
+        this.sumXY = new double[TransitionSpace.OperationCount];
+        this.sumXXY = new double[TransitionSpace.OperationCount];
+    }
+
+    public void Observe(double input, int operation, double target) {
+        TransitionSpace.CheckInput(input, operation);
+        Numeric.Require(Numeric.IsFinite(target), "Observation target must be finite");
+        Numeric.Require(this.counts[operation] < 2147483647, "Quadratic observation count overflow");
+        double square = input * input;
+        double nextX = this.sumX[operation] + input;
+        double nextXX = this.sumXX[operation] + square;
+        double nextXXX = this.sumXXX[operation] + square * input;
+        double nextXXXX = this.sumXXXX[operation] + square * square;
+        double nextY = this.sumY[operation] + target;
+        double nextXY = this.sumXY[operation] + input * target;
+        double nextXXY = this.sumXXY[operation] + square * target;
+        Numeric.Require(Numeric.IsFinite(nextX) && Numeric.IsFinite(nextXX)
+        && Numeric.IsFinite(nextXXX) && Numeric.IsFinite(nextXXXX)
+        && Numeric.IsFinite(nextY) && Numeric.IsFinite(nextXY)
+        && Numeric.IsFinite(nextXXY), "Non-finite quadratic sufficient statistics");
+        this.counts[operation] = this.counts[operation] + 1;
+        this.sumX[operation] = nextX;
+        this.sumXX[operation] = nextXX;
+        this.sumXXX[operation] = nextXXX;
+        this.sumXXXX[operation] = nextXXXX;
+        this.sumY[operation] = nextY;
+        this.sumXY[operation] = nextXY;
+        this.sumXXY[operation] = nextXXY;
+    }
+
+    public double Predict(double input, int operation) {
+        TransitionSpace.CheckInput(input, operation);
+        if (this.counts[operation] < 3) {
+            return input;
+        }
+        // Row-major [X'X | X'Y] for the fixed basis [1, x, x*x].
+        double[] matrix = new double[12];
+        matrix[0] = (double)this.counts[operation];
+        matrix[1] = this.sumX[operation];
+        matrix[2] = this.sumXX[operation];
+        matrix[3] = this.sumY[operation];
+        matrix[4] = this.sumX[operation];
+        matrix[5] = this.sumXX[operation];
+        matrix[6] = this.sumXXX[operation];
+        matrix[7] = this.sumXY[operation];
+        matrix[8] = this.sumXX[operation];
+        matrix[9] = this.sumXXX[operation];
+        matrix[10] = this.sumXXXX[operation];
+        matrix[11] = this.sumXXY[operation];
+        double scale = 0.0;
+        for (int row = 0; row < 3; row = row + 1) {
+            for (int column = 0; column < 4; column = column + 1) {
+                double value = matrix[row * 4 + column];
+                Numeric.Require(Numeric.IsFinite(value), "Non-finite quadratic normal equation");
+                if (column < 3 && Math.Abs(value) > scale) {
+                    scale = Math.Abs(value);
+                }
+            }
+        }
+        for (int pivot = 0; pivot < 3; pivot = pivot + 1) {
+            int pivotRow = pivot;
+            double magnitude = Math.Abs(matrix[pivot * 4 + pivot]);
+            for (int row = pivot + 1; row < 3; row = row + 1) {
+                double candidate = Math.Abs(matrix[row * 4 + pivot]);
+                if (candidate > magnitude) {
+                    magnitude = candidate;
+                    pivotRow = row;
+                }
+            }
+            // Rank-deficient (including numerically deficient) fits return identity, without regularization.
+            if (magnitude <= 1e-12 * scale) {
+                return input;
+            }
+            if (pivotRow != pivot) {
+                for (int column = 0; column < 4; column = column + 1) {
+                    double value = matrix[pivot * 4 + column];
+                    matrix[pivot * 4 + column] = matrix[pivotRow * 4 + column];
+                    matrix[pivotRow * 4 + column] = value;
+                }
+            }
+            for (int row = pivot + 1; row < 3; row = row + 1) {
+                double factor = matrix[row * 4 + pivot] / matrix[pivot * 4 + pivot];
+                Numeric.Require(Numeric.IsFinite(factor), "Non-finite quadratic elimination factor");
+                matrix[row * 4 + pivot] = 0.0;
+                for (int column = pivot + 1; column < 4; column = column + 1) {
+                    double value = matrix[row * 4 + column] - factor * matrix[pivot * 4 + column];
+                    Numeric.Require(Numeric.IsFinite(value), "Non-finite quadratic elimination");
+                    matrix[row * 4 + column] = value;
+                }
+            }
+        }
+        // Reuse the right-hand side as the three solved coefficients.
+        for (int row = 2; row >= 0; row = row - 1) {
+            double value = matrix[row * 4 + 3];
+            for (int column = row + 1; column < 3; column = column + 1) {
+                value = value - matrix[row * 4 + column] * matrix[column * 4 + 3];
+                Numeric.Require(Numeric.IsFinite(value), "Non-finite quadratic back substitution");
+            }
+            value = value / matrix[row * 4 + row];
+            Numeric.Require(Numeric.IsFinite(value), "Non-finite quadratic coefficient");
+            matrix[row * 4 + 3] = value;
+        }
+        double output = matrix[3] + input * (matrix[7] + input * matrix[11]);
+        Numeric.Require(Numeric.IsFinite(output), "Non-finite quadratic prediction");
+        return output;
+    }
+
+    public int NumericPayloadBytes() {
+        // Persistent numeric payload only; Predict uses a transient 12-double matrix (96 bytes).
+        return TransitionSpace.OperationCount * (4 + 7 * 8);
+    }
+}

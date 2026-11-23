@@ -1,0 +1,31 @@
+using System.Collections.Generic;
+using Growth.Core;
+
+namespace Growth.Evaluation;
+
+public class SelectiveEvaluationResult {
+    public int[] singleAccepted;
+    public int[] singleCount;
+    // Conditional metrics stay zero internally when their accepted denominator is zero.
+    public double[] singleMae;
+    public int compositionCount;
+    public int compositionAccepted;
+    public int compositionSuccesses;
+    public int trajectorySteps;
+    public int totalTrajectorySteps;
+    public int pendingRefusals;
+    public int modelRefusals;
+    public int domainRefusals;
+    public int outOfRange;
+    public double compositionMae;
+    public double compositionMaxError;
+    public double trajectoryMae;
+    public List<SelectivePredictionTrace> records;
+
+    public SelectiveEvaluationResult() {
+        this.singleAccepted = new int[TransitionSpace.OperationCount];
+        this.singleCount = new int[TransitionSpace.OperationCount];
+        this.singleMae = new double[TransitionSpace.OperationCount];
+        this.records = new List<SelectivePredictionTrace>();
+    }
+}

@@ -1,0 +1,175 @@
+using System;
+
+namespace Growth.Core;
+
+public class StructuredProgram {
+    private ProgramGraph graph;
+    private int[] actions;
+
+    public StructuredProgram(ProgramGraph graph, int[] actions) {
+        Numeric.Require(graph != null, "Program graph must not be null");
+        Numeric.Require(actions != null, "Program actions must not be null");
+        // Own both arrays and every mutable node; later caller edits cannot change this program.
+        this.graph = new ProgramGraph(graph.nodes);
+        Numeric.Require(actions.Length == this.graph.nodes.Length, "Program requires one action per node");
+        this.actions = new int[actions.Length];
+        for (int i = 0; i < actions.Length; i = i + 1) {
+            ProgramNode node = this.graph.nodes[i];
+            int action = actions[i];
+            if (node.kind < 4) {
+                Numeric.Require(action == -1, "Program leaf action must be -1");
+            } else {
+                int rightType = -1;
+                if (node.right != -1) { rightType = this.graph.nodes[node.right].type; }
+                int bank = ProgramOperations.BankFor(this.graph.nodes[node.left].type, rightType, node.type);
+                Numeric.Require(ProgramOperations.Bank(action) == bank, "Program action does not match node bank");
+            }
+            this.actions[i] = action;
+        }
+    }
+
+    public ProgramValue Execute(int x, int y, int[] values) {
+        // Validate every input, including inputs not referenced by this graph, and detach the list.
+        ProgramValue inputX = ProgramValue.Integer(x);
+        ProgramValue inputY = ProgramValue.Integer(y);
+        ProgramValue inputValues = ProgramValue.Sequence(values);
+        ProgramValue[] results = new ProgramValue[this.graph.nodes.Length];
+        for (int i = 0; i < this.graph.nodes.Length; i = i + 1) {
+            ProgramNode node = this.graph.nodes[i];
+            if (node.kind == 0) {
+                results[i] = inputX;
+            } else if (node.kind == 1) {
+                results[i] = inputY;
+            } else if (node.kind == 2) {
+                results[i] = inputValues;
+            } else if (node.kind == 3) {
+                results[i] = ProgramValue.Integer(node.constant);
+            } else if (node.right == -1) {
+                results[i] = ProgramOperations.Apply(this.actions[i], results[node.left], null);
+            } else {
+                results[i] = ProgramOperations.Apply(this.actions[i], results[node.left], results[node.right]);
+            }
+        }
+        return results[results.Length - 1];
+    }
+
+    public int[] ActionSnapshot() {
+        int[] copy = new int[this.actions.Length];
+        for (int i = 0; i < this.actions.Length; i = i + 1) {
+            copy[i] = this.actions[i];
+        }
+        return copy;
+    }
+
+    private static string PythonExpression(int action, string left, string right) {
+        if (action == 0) { return "(-" + left + ")"; }
+        if (action == 1) { return "abs(" + left + ")"; }
+        if (action == 2) { return "(" + left + " * " + left + ")"; }
+        if (action == 3) { return "(" + left + " + " + right + ")"; }
+        if (action == 4) { return "(" + left + " - " + right + ")"; }
+        if (action == 5) { return "(" + left + " * " + right + ")"; }
+        if (action == 6) { return "min(" + left + ", " + right + ")"; }
+        if (action == 7) { return "max(" + left + ", " + right + ")"; }
+        if (action == 8) { return "[-v for v in " + left + "]"; }
+        if (action == 9) { return "[abs(v) for v in " + left + "]"; }
+        if (action == 10) { return "[(v * v) for v in " + left + "]"; }
+        if (action == 11) { return "[v for v in " + left + " if v > 0]"; }
+        if (action == 12) { return "[v for v in " + left + " if v >= 0]"; }
+        if (action == 13) { return "sum(" + left + ")"; }
+        Numeric.Require(action == 14, "Invalid Python program action");
+        return "len(" + left + ")";
+    }
+
+    internal bool HasSelectionInput() { return this.MatchesInputs(false, false, true); }
+
+    public bool MatchesInputs(bool x, bool y, bool values) {
+        int inputs = 0;
+        for (int i = 0; i < this.graph.nodes.Length; i = i + 1) {
+            int kind = this.graph.nodes[i].kind;
+            if (kind < 3) { inputs = inputs | (1 << kind); }
+        }
+        int supplied = (x ? 1 : 0) | (y ? 2 : 0) | (values ? 4 : 0);
+        return inputs == supplied;
+    }
+
+    public int ResultType() { return this.graph.nodes[this.graph.nodes.Length - 1].type; }
+
+    public string PythonStage(int index) {
+        return "def _stage" + Convert.ToString(index) + "(x, y, values):\n"
+        + "    if len(values) > " + Convert.ToString(ProgramValue.MaximumListLength) + ":\n"
+        + "        raise ValueError(\"Program list exceeds the item limit\")\n"
+        + this.PythonBody(true);
+    }
+
+    public string ZanScalarStage(int index) {
+        string source = "    private static int Stage" + Convert.ToString(index) + "(int x, int y) {\n";
+        for (int i = 0; i < this.graph.nodes.Length; i = i + 1) {
+            ProgramNode node = this.graph.nodes[i];
+            Numeric.Require(node.type == 0, "Zan task backend requires scalar expression nodes");
+            string expression;
+            if (node.kind < 2) {
+                expression = node.kind == 0 ? "x" : "y";
+            } else if (node.kind == 3) {
+                expression = Convert.ToString(node.constant);
+            } else {
+                string left = "n" + Convert.ToString(node.left);
+                string right = node.right < 0 ? "" : "n" + Convert.ToString(node.right);
+                int action = this.actions[i];
+                Numeric.Require(action >= 0 && action < 8, "Zan task backend requires scalar operations");
+                if (action == 1) { expression = "(" + left + " < 0L ? -" + left + " : " + left + ")"; }
+                else if (action == 6 || action == 7) {
+                    expression = "(" + left + (action == 6 ? " < " : " > ") + right + " ? " + left + " : " + right + ")";
+                } else { expression = StructuredProgram.PythonExpression(action, left, right); }
+                expression = "TaskFunctionSolution.Checked(" + expression + ")";
+            }
+            source = source + "        long n" + Convert.ToString(i) + " = " + expression + ";\n";
+        }
+        return source + "        return (int)n" + Convert.ToString(this.graph.nodes.Length - 1) + ";\n    }\n";
+    }
+
+    public string PythonSource(string functionName) {
+        Numeric.Require(functionName == "solve", "Python function name must be solve");
+        return "def solve(x,y,values):\n"
+        + "    # Range checks omitted: inputs and IR intermediates must satisfy protocol bounds.\n"
+        + this.PythonBody(false);
+    }
+
+    internal string PythonCalculation() {
+        return "def _calculate(values):\n"
+        + "    if len(values) > " + Convert.ToString(ProgramValue.MaximumListLength) + ":\n"
+        + "        raise ValueError(\"Program list exceeds the item limit\")\n"
+        + this.PythonBody(true);
+    }
+
+    private string PythonBody(bool checkResults) {
+        string source = "";
+        string limit = Convert.ToString(ProgramValue.IntegerLimit);
+        for (int i = 0; i < this.graph.nodes.Length; i = i + 1) {
+            ProgramNode node = this.graph.nodes[i];
+            string expression = "";
+            if (node.kind == 0) {
+                expression = "x";
+            } else if (node.kind == 1) {
+                expression = "y";
+            } else if (node.kind == 2) {
+                expression = "[v for v in values]";
+            } else if (node.kind == 3) {
+                expression = Convert.ToString(node.constant);
+            } else {
+                string left = "n" + Convert.ToString(node.left);
+                string right = "";
+                if (node.right != -1) { right = "n" + Convert.ToString(node.right); }
+                expression = StructuredProgram.PythonExpression(this.actions[i], left, right);
+            }
+            string name = "n" + Convert.ToString(i);
+            source = source + "    " + name + " = " + expression + "\n";
+            if (checkResults && node.kind >= 4) {
+                string condition = node.type == 0 ? "abs(" + name + ") > " + limit
+                : "any(abs(v) > " + limit + " for v in " + name + ")";
+                source = source + "    if " + condition + ":\n"
+                + "        raise ValueError(\"Program operation result out of range\")\n";
+            }
+        }
+        return source + "    return n" + Convert.ToString(this.graph.nodes.Length - 1) + "\n";
+    }
+}

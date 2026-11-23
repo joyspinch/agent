@@ -1,0 +1,87 @@
+{
+  "schemaVersion": 1,
+  "baseCheckpoint": "build/evidence/requirement-induction/student.json",
+  "lessons": [
+    {
+      "pattern": "energy of {0}", "type": 0, "slots": [1],
+      "examples": [
+        {"inputs": [{"type": 1, "items": [-7, 0, 4, -2, 5]}], "expected": {"type": 0, "scalar": 94}},
+        {"inputs": [{"type": 1, "items": [6, -8, -2]}], "expected": {"type": 0, "scalar": 104}},
+        {"inputs": [{"type": 1, "items": [9, 0, 3, 0]}], "expected": {"type": 0, "scalar": 90}},
+        {"inputs": [{"type": 1, "items": [0, 0, 7, -6]}], "expected": {"type": 0, "scalar": 85}}
+      ]
+    },
+    {
+      "pattern": "positive tally of {0}", "type": 0, "slots": [1],
+      "examples": [
+        {"inputs": [{"type": 1, "items": [-7, 0, 4, -2, 5]}], "expected": {"type": 0, "scalar": 2}},
+        {"inputs": [{"type": 1, "items": [6, -8, -2]}], "expected": {"type": 0, "scalar": 1}},
+        {"inputs": [{"type": 1, "items": [9, 0, 3, 0]}], "expected": {"type": 0, "scalar": 2}},
+        {"inputs": [{"type": 1, "items": [0, 0, 7, -6]}], "expected": {"type": 0, "scalar": 1}}
+      ]
+    },
+    {
+      "pattern": "negative magnitudes of {0}", "type": 1, "slots": [1],
+      "examples": [
+        {"inputs": [{"type": 1, "items": [-7, 0, 4, -2, 5]}], "expected": {"type": 1, "items": [7, 2]}},
+        {"inputs": [{"type": 1, "items": [6, -8, -2]}], "expected": {"type": 1, "items": [8, 2]}},
+        {"inputs": [{"type": 1, "items": [9, 0, 3, 0]}], "expected": {"type": 1, "items": []}},
+        {"inputs": [{"type": 1, "items": [0, 0, 7, -6]}], "expected": {"type": 1, "items": [6]}}
+      ]
+    },
+    {
+      "pattern": "squared total of {0} with {1}", "type": 0, "slots": [0, 0],
+      "examples": [
+        {"inputs": [{"type": 0, "scalar": -7}, {"type": 0, "scalar": 2}], "expected": {"type": 0, "scalar": 25}},
+        {"inputs": [{"type": 0, "scalar": 5}, {"type": 0, "scalar": -3}], "expected": {"type": 0, "scalar": 4}},
+        {"inputs": [{"type": 0, "scalar": 0}, {"type": 0, "scalar": 6}], "expected": {"type": 0, "scalar": 36}},
+        {"inputs": [{"type": 0, "scalar": 8}, {"type": 0, "scalar": 0}], "expected": {"type": 0, "scalar": 64}}
+      ]
+    },
+    {
+      "pattern": "square adjusted {0} by {1}", "type": 0, "slots": [0, 0],
+      "examples": [
+        {"inputs": [{"type": 0, "scalar": -7}, {"type": 0, "scalar": 2}], "expected": {"type": 0, "scalar": 47}},
+        {"inputs": [{"type": 0, "scalar": 5}, {"type": 0, "scalar": -3}], "expected": {"type": 0, "scalar": 28}},
+        {"inputs": [{"type": 0, "scalar": 0}, {"type": 0, "scalar": 6}], "expected": {"type": 0, "scalar": -6}},
+        {"inputs": [{"type": 0, "scalar": 8}, {"type": 0, "scalar": 0}], "expected": {"type": 0, "scalar": 64}}
+      ]
+    },
+    {
+      "pattern": "net magnitude of {0}", "type": 0, "slots": [1],
+      "examples": [
+        {"inputs": [{"type": 1, "items": [-7, 0, 4, -2, 5]}], "expected": {"type": 0, "scalar": 0}},
+        {"inputs": [{"type": 1, "items": [6, -8, -2]}], "expected": {"type": 0, "scalar": 4}},
+        {"inputs": [{"type": 1, "items": [9, 0, 3, 0]}], "expected": {"type": 0, "scalar": 12}},
+        {"inputs": [{"type": 1, "items": [0, 0, 7, -6]}], "expected": {"type": 0, "scalar": 1}}
+      ]
+    },
+    {
+      "pattern": "squared gap between {0} and {1}", "type": 0, "slots": [0, 0],
+      "examples": [
+        {"inputs": [{"type": 0, "scalar": -7}, {"type": 0, "scalar": 2}], "expected": {"type": 0, "scalar": 81}},
+        {"inputs": [{"type": 0, "scalar": 5}, {"type": 0, "scalar": -3}], "expected": {"type": 0, "scalar": 64}},
+        {"inputs": [{"type": 0, "scalar": 0}, {"type": 0, "scalar": 6}], "expected": {"type": 0, "scalar": 36}},
+        {"inputs": [{"type": 0, "scalar": 8}, {"type": 0, "scalar": 0}], "expected": {"type": 0, "scalar": 64}}
+      ]
+    },
+    {
+      "pattern": "plain total of {0}", "type": 0, "slots": [1],
+      "examples": [
+        {"inputs": [{"type": 1, "items": [-7, 0, 4, -2, 5]}], "expected": {"type": 0, "scalar": 0}},
+        {"inputs": [{"type": 1, "items": [6, -8, -2]}], "expected": {"type": 0, "scalar": -4}},
+        {"inputs": [{"type": 1, "items": [9, 0, 3, 0]}], "expected": {"type": 0, "scalar": 12}},
+        {"inputs": [{"type": 1, "items": [0, 0, 7, -6]}], "expected": {"type": 0, "scalar": 1}}
+      ]
+    },
+    {
+      "pattern": "offset result of {0}", "type": 0, "slots": [0],
+      "examples": [
+        {"inputs": [{"type": 0, "scalar": -7}], "expected": {"type": 0, "scalar": 0}},
+        {"inputs": [{"type": 0, "scalar": 5}], "expected": {"type": 0, "scalar": 12}},
+        {"inputs": [{"type": 0, "scalar": 0}], "expected": {"type": 0, "scalar": 7}},
+        {"inputs": [{"type": 0, "scalar": 8}], "expected": {"type": 0, "scalar": 15}}
+      ]
+    }
+  ]
+}

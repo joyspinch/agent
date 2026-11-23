@@ -1,0 +1,39 @@
+namespace Growth.Core;
+
+internal class RecordFilter {
+    public const string LearnedPrefix = "learned_";
+
+    public readonly int[] types;
+    public readonly int[] code;
+
+    public RecordFilter(int[] types, int[] code) {
+        this.types = types;
+        this.code = code;
+    }
+
+    public bool SameDefinition(RecordFilter other) {
+        return RecordFilter.Same(this.types, other.types) && RecordFilter.Same(this.code, other.code);
+    }
+
+    public static bool IsLearnedName(string name) {
+        if (name.Length != RecordFilter.LearnedPrefix.Length + 64 || !name.StartsWith(RecordFilter.LearnedPrefix)) { return false; }
+        for (int i = RecordFilter.LearnedPrefix.Length; i < name.Length; i = i + 1) {
+            int ch = name[i] & 255;
+            if ((ch < '0' || ch > '9') && (ch < 'a' || ch > 'f')) { return false; }
+        }
+        return true;
+    }
+
+    private static bool Same(int[] left, int[] right) {
+        if (left.Length != right.Length) { return false; }
+        for (int i = 0; i < left.Length; i = i + 1) {
+            if (left[i] != right[i]) { return false; }
+        }
+        return true;
+    }
+}
+
+internal interface IRecordFilterSource {
+    RecordFilter Resolve(string name);
+    RecordFilter ResolvePhrase(string[] words, int start, out string[] pattern);
+}

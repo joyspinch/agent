@@ -1,0 +1,129 @@
+using System.Collections.Generic;
+using System.Json;
+using System.Text;
+using Growth.Application;
+using Growth.Core;
+
+namespace Growth.Infrastructure;
+
+internal class RecordFilterDiscovery {
+    private Dictionary<string, RecordFilter> learned = new Dictionary<string, RecordFilter>();
+    private Dictionary<string, RecordFilterAlias> aliases;
+
+    public RecordFilterDiscovery(RecordMethod[] witnesses) {
+        Dictionary<string, bool> contexts = new Dictionary<string, bool>();
+        Dictionary<string, bool> fragments = new Dictionary<string, bool>();
+        for (int i = 0; i < witnesses.Length; i = i + 1) {
+            RecordMethod method = witnesses[i];
+            if (method == null) { continue; }
+            string context = RecordFilterDiscovery.Definition(RecordMethodExtraction.Filter(method)).ToJson();
+            if (contexts.ContainsKey(context)) { continue; }
+            contexts[context] = true;
+            RecordFilterSite[] candidates = RecordMethodExtraction.FilterSites(method);
+            Dictionary<string, bool> seen = new Dictionary<string, bool>();
+            for (int j = 0; j < candidates.Length; j = j + 1) {
+                RecordFilter candidate = candidates[j].filter;
+                string definition = RecordFilterDiscovery.Definition(candidate).ToJson();
+                if (seen.ContainsKey(definition)) { continue; }
+                seen[definition] = true;
+                if (!fragments.ContainsKey(definition)) {
+                    fragments[definition] = false;
+                } else if (!fragments[definition]) {
+                    string name = RecordFilterDiscovery.Name(definition);
+                    Numeric.Require(!this.learned.ContainsKey(name), "Conflicting learned record filter: " + name);
+                    this.learned[name] = candidate;
+                    fragments[definition] = true;
+                }
+            }
+        }
+    }
+
+    public RecordFilter Resolve(string name) { return this.learned.ContainsKey(name) ? this.learned[name] : null; }
+
+    public RecordMethod Reuse(RecordMethod method, List<string> names) {
+        if (this.learned.Count == 0) { return method; }
+        if (this.aliases == null) { this.IndexAliases(); }
+        int[] original = method.Postfix();
+        int[][] replacements = new int[original.Length][];
+        string[] chosen = new string[original.Length];
+        int[] ends = new int[original.Length];
+        RecordFilterSite[] sites = RecordMethodExtraction.FilterSites(method, true);
+        for (int i = 0; i < sites.Length; i = i + 1) {
+            RecordFilterSite site = sites[i];
+            int[] order;
+            string shape = RecordFilterDiscovery.Definition(RecordFilterShape.Canonical(site.filter, out order)).ToJson();
+            RecordFilterAlias alias = null;
+            if (!this.aliases.TryGetValue(shape, out alias) || alias.filter.code.Length > site.filter.code.Length ||
+            alias.filter.SameDefinition(site.filter)) { continue; }
+            replacements[site.start] = site.Rebind(alias.filter, alias.order, order);
+            chosen[site.start] = alias.name;
+            ends[site.start] = site.end;
+        }
+        List<int> predicate = new List<int>();
+        List<string> reused = new List<string>();
+        for (int i = 0; i < original.Length; i = i + 1) {
+            int[] code = replacements[i];
+            if (code == null) { predicate.Add(original[i]); continue; }
+            for (int j = 0; j < code.Length; j = j + 1) { predicate.Add(code[j]); }
+            if (!reused.Contains(chosen[i])) { reused.Add(chosen[i]); }
+            i = ends[i];
+        }
+        if (reused.Count == 0) { return method; }
+        RecordMethod replacement;
+        try {
+            replacement = RecordMethod.FromPostfix(method.Types(), method.Group(), method.Sum(), method.Count(), predicate.ToArray());
+        } catch (ArgumentException error) {
+            // Reuse is optional when the rebound expression cannot prove the full method's bounds.
+            return method;
+        }
+        for (int i = 0; i < reused.Count; i = i + 1) {
+            if (!names.Contains(reused[i])) { names.Add(reused[i]); }
+        }
+        return replacement;
+    }
+
+    private void IndexAliases() {
+        this.aliases = new Dictionary<string, RecordFilterAlias>();
+        List<string> names = this.learned.Keys;
+        for (int i = 0; i < names.Count; i = i + 1) {
+            string name = names[i];
+            RecordFilter filter = this.learned[name];
+            int[] order;
+            string shape = RecordFilterDiscovery.Definition(RecordFilterShape.Canonical(filter, out order)).ToJson();
+            RecordFilterAlias previous = null;
+            if (this.aliases.TryGetValue(shape, out previous) && (previous.filter.code.Length < filter.code.Length ||
+            (previous.filter.code.Length == filter.code.Length && String.CompareOrdinal(previous.name, name) < 0))) { continue; }
+            this.aliases[shape] = new RecordFilterAlias(name, filter, order);
+        }
+    }
+
+    public JsonValue Describe(RecordMethod method) {
+        JsonValue descriptions = JsonValue.NewArray();
+        List<string> named = new List<string>();
+        RecordFilterSite[] candidates = RecordMethodExtraction.FilterSites(method);
+        for (int i = 0; i < candidates.Length; i = i + 1) {
+            RecordFilter candidate = candidates[i].filter;
+            string name = RecordFilterDiscovery.Name(RecordFilterDiscovery.Definition(candidate).ToJson());
+            if (!this.learned.ContainsKey(name) || named.Contains(name)) { continue; }
+            Numeric.Require(this.learned[name].SameDefinition(candidate), "Conflicting learned record filter: " + name);
+            named.Add(name);
+            JsonValue description = JsonValue.NewObject();
+            description.PutStr("name", name);
+            description.Put("types", RequirementFile.Integers(candidate.types));
+            description.Put("postfix", RequirementFile.Integers(candidate.code));
+            descriptions.Append(description);
+        }
+        return descriptions;
+    }
+
+    private static JsonValue Definition(RecordFilter filter) {
+        JsonValue definition = JsonValue.NewArray();
+        definition.Append(RequirementFile.Integers(filter.types));
+        definition.Append(RequirementFile.Integers(filter.code));
+        return definition;
+    }
+
+    private static string Name(string definition) {
+        return RecordFilter.LearnedPrefix + TaskSnapshotFiles.Digest(Encoding.GetBytes("typed-record-subfilter-v1\n" + definition));
+    }
+}

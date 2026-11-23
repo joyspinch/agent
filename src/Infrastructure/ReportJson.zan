@@ -1,0 +1,211 @@
+using System.Json;
+using Growth.Application;
+using Growth.Core;
+using Growth.Evaluation;
+using Growth.Training;
+
+namespace Growth.Infrastructure;
+
+public class ReportJson {
+    private static JsonValue Integers(int[] values) {
+        JsonValue result = JsonValue.NewArray();
+        for (int i = 0; i < values.Length; i = i + 1) {
+            result.Append(JsonValue.NewInt(values[i]));
+        }
+        return result;
+    }
+
+    private static JsonValue Doubles(double[] values) {
+        JsonValue result = JsonValue.NewArray();
+        for (int i = 0; i < values.Length; i = i + 1) {
+            result.AppendDouble(values[i]);
+        }
+        return result;
+    }
+
+    public static JsonValue Predictions(EvaluationResult result) {
+        JsonValue records = JsonValue.NewArray();
+        for (int i = 0; i < result.records.Count; i = i + 1) {
+            PredictionTrace trace = result.records[i];
+            JsonValue record = JsonValue.NewObject();
+            record.PutDouble("input", trace.input);
+            record.Put("operations", ReportJson.Integers(trace.operations));
+            record.Put("expected", ReportJson.Doubles(trace.expected));
+            record.Put("predicted", ReportJson.Doubles(trace.predicted));
+            records.Append(record);
+        }
+        JsonValue root = JsonValue.NewObject();
+        root.Put("schemaVersion", JsonValue.NewInt(1));
+        root.Put("records", records);
+        return root;
+    }
+
+    public static JsonValue Measurement(ModelMeasurement result) {
+        EvaluationResult evaluation = result.evaluation;
+        JsonValue metrics = JsonValue.NewObject();
+        metrics.Put("mode", JsonValue.NewStr(result.mode));
+        metrics.Put("singleMae", ReportJson.Doubles(evaluation.singleMae));
+        metrics.PutDouble("compositionMae", evaluation.compositionMae);
+        metrics.PutDouble("compositionMaxError", evaluation.compositionMaxError);
+        metrics.PutDouble("trajectoryMae", evaluation.trajectoryMae);
+        metrics.PutDouble("successRate", evaluation.successRate);
+        metrics.Put("outOfRange", JsonValue.NewInt(evaluation.outOfRange));
+        metrics.Put("compositionCount", JsonValue.NewInt(evaluation.compositionCount));
+        metrics.Put("memoryQueries", JsonValue.NewInt(result.memoryQueries));
+        metrics.Put("memoryHits", JsonValue.NewInt(result.memoryHits));
+        metrics.Put("optimizerSteps", JsonValue.NewInt(result.optimizerSteps));
+        metrics.Put("sampleUpdates", JsonValue.NewInt(result.sampleUpdates));
+        return metrics;
+    }
+
+    private static JsonValue Stage(StageResult result) {
+        JsonValue models = JsonValue.NewArray();
+        for (int i = 0; i < result.models.Count; i = i + 1) {
+            models.Append(ReportJson.Measurement(result.models[i]));
+        }
+        JsonValue stage = JsonValue.NewObject();
+        stage.Put("stage", JsonValue.NewInt(result.stage));
+        stage.Put("operation", JsonValue.NewInt(result.operation));
+        stage.Put("models", models);
+        if (result.featureSelection != null) {
+            stage.Put("featureSelection", FeatureSelectionJson.Serialize(result.featureSelection));
+        }
+        if (result.expansion != null) {
+            stage.Put("expansion", FeatureExpansionJson.Serialize(result.expansion));
+        }
+        if (result.selectiveModels != null) {
+            JsonValue selectiveModels = JsonValue.NewArray();
+            for (int i = 0; i < result.selectiveModels.Count; i = i + 1) {
+                selectiveModels.Append(SelectiveJson.Measurement(result.selectiveModels[i]));
+            }
+            stage.Put("selectiveModels", selectiveModels);
+        }
+        return stage;
+    }
+
+    private static JsonValue Replay(ReplayStatistics result) {
+        JsonValue pool = JsonValue.NewObject();
+        pool.Put("capacity", JsonValue.NewInt(result.capacity));
+        pool.Put("count", JsonValue.NewInt(result.count));
+        pool.Put("duplicates", JsonValue.NewInt(result.duplicates));
+        pool.Put("evictions", JsonValue.NewInt(result.evictions));
+        pool.Put("conflicts", JsonValue.NewInt(result.conflicts));
+        pool.Put("perOperation", ReportJson.Integers(result.perOperation));
+        return pool;
+    }
+
+    private static JsonValue Resources(RunResult result) {
+        Numeric.Require(result.perNeuralModel.Count > 0, "Missing neural model resources");
+        ModelResource first = result.perNeuralModel[0];
+        int parameterBytes = first.parameterCount * 8;
+        JsonValue resources = JsonValue.NewObject();
+        resources.Put("parameterBytesPerNeuralModel", JsonValue.NewInt(parameterBytes));
+        resources.Put("gradientBytesPerNeuralModel", JsonValue.NewInt(parameterBytes));
+        resources.Put("activationBytesPerNeuralModel", JsonValue.NewInt(first.hiddenSize * 8));
+        resources.Put("replayRecordNumericPayloadBound", JsonValue.NewInt(result.replayCapacity * 28));
+        resources.Put("currentBatchNumericPayloadBound", JsonValue.NewInt(result.batchSize * 24));
+        resources.Put("affineStatisticsNumericPayload", JsonValue.NewInt(TransitionSpace.OperationCount * 36));
+        resources.Put("scope", JsonValue.NewStr("Numeric payload estimates only; excludes ARC headers, containers, JSON, runtime and evaluator allocations"));
+        JsonValue perNeuralModel = JsonValue.NewArray();
+        bool extended = false;
+        for (int i = 0; i < result.perNeuralModel.Count; i = i + 1) {
+            ModelResource model = result.perNeuralModel[i];
+            JsonValue resource = JsonValue.NewObject();
+            resource.Put("mode", JsonValue.NewStr(model.mode));
+            resource.Put("architecture", JsonValue.NewStr(model.architecture));
+            resource.Put("parameterCount", JsonValue.NewInt(model.parameterCount));
+            resource.Put("activeParameterCount", JsonValue.NewInt(model.activeParameterCount));
+            resource.Put("hiddenSize", JsonValue.NewInt(model.hiddenSize));
+            if (model.reportOptimizer) {
+                resource.Put("optimizer", JsonValue.NewStr(model.optimizer));
+                resource.Put("optimizerStateNumericPayload", JsonValue.NewInt(model.optimizerStateNumericPayload));
+                resource.Put("activationNumericPayload", JsonValue.NewInt(model.hiddenSize * 8));
+            }
+            perNeuralModel.Append(resource);
+            if (model.architecture == "local-residual-tanh-transition-v1") {
+                extended = true;
+            }
+        }
+        resources.Put("perNeuralModel", perNeuralModel);
+        if (extended) {
+            // Each of four operations stores one int count and seven doubles: 240 bytes total.
+            resources.Put("quadraticStatisticsNumericPayload", JsonValue.NewInt(TransitionSpace.OperationCount * (4 + 7 * 8)));
+            // This 12-double solve matrix is temporary per prediction, not persistent model storage.
+            resources.Put("quadraticPredictionTemporaryNumericPayload", JsonValue.NewInt(12 * 8));
+        }
+        if (result.featureSelection != null) {
+            FeatureSelectionReport report = result.featureSelection;
+            JsonValue featureSelection = JsonValue.NewObject();
+            featureSelection.Put("inferenceNumericPayloadPerModel", JsonValue.NewInt(112));
+            featureSelection.Put("inferenceModelCount", JsonValue.NewInt(4));
+            featureSelection.Put("sharedTrainingStateNumericPayloadBound", JsonValue.NewInt(report.trainerStateNumericPayloadBound));
+            featureSelection.Put("solveTemporaryNumericPayloadBound", JsonValue.NewInt(report.solveTemporaryNumericPayloadBound));
+            featureSelection.Put("scope", JsonValue.NewStr("Fixed numeric payload only; shared by all four basis modes; excludes object headers and report copies"));
+            resources.Put("featureSelection", featureSelection);
+        }
+        if (result.expansion != null) {
+            FeatureExpansionReport report = result.expansion;
+            JsonValue featureExpansion = JsonValue.NewObject();
+            featureExpansion.Put("inferenceNumericPayloadPerModel", JsonValue.NewInt(132));
+            featureExpansion.Put("inferenceModelCount", JsonValue.NewInt(2));
+            featureExpansion.Put("sharedTrainingStateNumericPayloadBound", JsonValue.NewInt(report.trainerStateNumericPayloadBound));
+            featureExpansion.Put("solveTemporaryNumericPayloadBound", JsonValue.NewInt(report.solveTemporaryNumericPayloadBound));
+            featureExpansion.Put("scope", JsonValue.NewStr("Fixed numeric payload only; two inference models share one training state; excludes object headers, containers, report copies, observed process memory and artifact sizes"));
+            resources.Put("featureExpansion", featureExpansion);
+        }
+        return resources;
+    }
+
+    private static JsonValue Run(RunResult result) {
+        JsonValue stages = JsonValue.NewArray();
+        for (int i = 0; i < result.stages.Count; i = i + 1) {
+            stages.Append(ReportJson.Stage(result.stages[i]));
+        }
+        JsonValue finalModels = JsonValue.NewArray();
+        for (int i = 0; i < result.finalModels.Count; i = i + 1) {
+            finalModels.Append(ReportJson.Measurement(result.finalModels[i]));
+        }
+        JsonValue run = JsonValue.NewObject();
+        run.Put("id", JsonValue.NewStr(result.id));
+        run.Put("seed", JsonValue.NewInt(result.seed));
+        run.Put("order", JsonValue.NewStr(result.order));
+        run.Put("stageOrder", ReportJson.Integers(result.stageOrder));
+        run.Put("oracleQueries", JsonValue.NewInt(result.oracleQueries));
+        run.Put("stages", stages);
+        run.Put("finalModels", finalModels);
+        run.Put("replay", ReportJson.Replay(result.replay));
+        run.Put("resources", ReportJson.Resources(result));
+        run.PutDouble("trainingMillisecondsAllLearners", result.trainingMillisecondsAllLearners);
+        run.Put("benchmarkMicroseconds", JsonValue.NewInt(result.benchmarkMicroseconds));
+        run.Put("benchmarkTransitions", JsonValue.NewInt(result.benchmarkTransitions));
+        run.PutDouble("benchmarkChecksum", result.benchmarkChecksum);
+        if (result.featureSelection != null) {
+            run.Put("featureSelection", FeatureSelectionJson.Serialize(result.featureSelection));
+        }
+        if (result.expansion != null) {
+            run.Put("expansion", FeatureExpansionJson.Serialize(result.expansion));
+        }
+        if (result.finalSelectiveModels != null) {
+            JsonValue finalSelectiveModels = JsonValue.NewArray();
+            for (int i = 0; i < result.finalSelectiveModels.Count; i = i + 1) {
+                finalSelectiveModels.Append(SelectiveJson.Measurement(result.finalSelectiveModels[i]));
+            }
+            run.Put("finalSelectiveModels", finalSelectiveModels);
+        }
+        return run;
+    }
+
+    public static JsonValue Experiment(ExperimentResult result) {
+        JsonValue runs = JsonValue.NewArray();
+        for (int i = 0; i < result.runs.Count; i = i + 1) {
+            runs.Append(ReportJson.Run(result.runs[i]));
+        }
+        JsonValue root = JsonValue.NewObject();
+        root.Put("schemaVersion", JsonValue.NewInt(1));
+        root.Put("experiment", JsonValue.NewStr(result.experiment));
+        root.Put("runs", runs);
+        root.Put("naturalLanguageGeneralizationTested", JsonValue.NewBool(false));
+        root.Put("powerMeasured", JsonValue.NewBool(false));
+        return root;
+    }
+}

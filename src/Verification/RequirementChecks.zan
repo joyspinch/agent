@@ -1,0 +1,470 @@
+using System;
+using System.Json;
+using System.Collections.Generic;
+using Growth.Core;
+using Growth.Models;
+using Growth.Training;
+using Growth.Tasks;
+
+namespace Growth.Verification;
+
+public class RequirementChecks {
+    private static void Reject(Action<int> action) {
+        bool rejected = false;
+        try {
+            action(0);
+        } catch (ArgumentException error) {
+            Numeric.Require(error.Message != null && error.Message.Length > 0, "Missing requirement rejection diagnostic");
+            rejected = true;
+        }
+        Numeric.Require(rejected, "Malformed requirement input was accepted");
+    }
+
+    private static string Signature(GrammarRule rule) {
+        string result = rule.pattern + "|" + Convert.ToString(rule.action) + "|" + Convert.ToString(rule.type)
+        + "|" + Convert.ToString(rule.left) + "|" + Convert.ToString(rule.right);
+        for (int i = 0; i < rule.slots.Length; i = i + 1) { result = result + "|" + Convert.ToString(rule.slots[i]); }
+        return result;
+    }
+
+    private static void SameRules(GrammarRule[] actual, GrammarRule[] expected) {
+        Numeric.Require(actual.Length == expected.Length, "Requirement rule count changed");
+        for (int i = 0; i < actual.Length; i = i + 1) {
+            Numeric.Require(RequirementChecks.Signature(actual[i]) == RequirementChecks.Signature(expected[i]),
+            "Requirement rule storage changed");
+        }
+    }
+
+    private static void SameValue(ProgramValue actual, ProgramValue expected) {
+        Numeric.Require(actual != null && expected != null && actual.type == expected.type
+        && actual.scalar == expected.scalar && actual.items.Length == expected.items.Length, "Requirement result type or shape changed");
+        for (int i = 0; i < actual.items.Length; i = i + 1) {
+            Numeric.Require(actual.items[i] == expected.items[i], "Requirement result item changed");
+        }
+    }
+
+    private static GrammarRule Unary(string pattern, int action, int inputType, int outputType) {
+        return new GrammarRule(pattern, action, outputType, new int[]{ inputType }, 0, -1);
+    }
+
+    private static GrammarRule Binary(string pattern, int action, int left, int right) {
+        return new GrammarRule(pattern, action, 0, new int[]{ 0, 0 }, left, right);
+    }
+
+    private static GrammarRule Leaf(string pattern, int action) {
+        return new GrammarRule(pattern, action, action == -3 ? 1 : 0, new int[0], -1, -1);
+    }
+
+    private static GrammarRule[] Rules() {
+        string[] first = new string[]{ "negate {0}", "absolute value of {0}", "square of {0}",
+        "add {0} and {1}", "subtract {0} from {1}", "multiply {0} and {1}",
+        "minimum of {0} and {1}", "maximum of {0} and {1}",
+        "negate {0}", "absolute value of {0}", "square of {0}", "positive items of {0}",
+        "nonnegative items of {0}", "sum of {0}", "count of {0}" };
+        string[] second = new string[]{ "reverse sign of {0}", "remove sign of {0}", "square {0}",
+        "total of {0} and {1}", "take {0} from {1}", "product of {0} and {1}",
+        "smaller of {0} and {1}", "larger of {0} and {1}",
+        "reverse sign of {0}", "remove sign of {0}", "square {0}", "keep positive items of {0}",
+        "keep nonnegative items of {0}", "total of {0}", "length of {0}" };
+        GrammarRule[] rules = new GrammarRule[40];
+        for (int action = 0; action < 15; action = action + 1) {
+            for (int variation = 0; variation < 2; variation = variation + 1) {
+                string pattern = variation == 0 ? first[action] : second[action];
+                GrammarRule rule = null;
+                if (action >= 3 && action <= 7) {
+                    rule = RequirementChecks.Binary(pattern, action, action == 4 ? 1 : 0, action == 4 ? 0 : 1);
+                } else {
+                    rule = RequirementChecks.Unary(pattern, action, action < 3 ? 0 : 1, action >= 8 && action <= 12 ? 1 : 0);
+                }
+                rules[action * 2 + variation] = rule;
+            }
+        }
+        rules[30] = RequirementChecks.Leaf("x", -1);
+        rules[31] = RequirementChecks.Leaf("first integer", -1);
+        rules[32] = RequirementChecks.Leaf("y", -2);
+        rules[33] = RequirementChecks.Leaf("second integer", -2);
+        rules[34] = RequirementChecks.Leaf("values", -3);
+        rules[35] = RequirementChecks.Leaf("input list", -3);
+        rules[36] = RequirementChecks.Unary("return {0}", -4, 0, 0);
+        rules[37] = RequirementChecks.Unary("compute {0}", -4, 0, 0);
+        rules[38] = RequirementChecks.Unary("return {0}", -4, 1, 1);
+        rules[39] = RequirementChecks.Unary("compute {0}", -4, 1, 1);
+        return rules;
+    }
+
+    private static ProgramValue Expected(int action, int example) {
+        if (action == -1) { return ProgramValue.Integer(example == 0 ? -3 : 4); }
+        if (action == -2) { return ProgramValue.Integer(example == 0 ? 2 : -1); }
+        if (action == -3) { return ProgramValue.Sequence(example == 0 ? new int[]{ -3, 0, 2 } : new int[]{ 1, -2 }); }
+        if (action < 8) {
+            int[] first = new int[]{ 3, 3, 9, -1, 5, -6, -3, 2 };
+            int[] second = new int[]{ -4, 4, 16, 3, -5, -4, -1, 4 };
+            return ProgramValue.Integer(example == 0 ? first[action] : second[action]);
+        }
+        if (action == 8) { return ProgramValue.Sequence(example == 0 ? new int[]{ 3, 0, -2 } : new int[]{ -1, 2 }); }
+        if (action == 9) { return ProgramValue.Sequence(example == 0 ? new int[]{ 3, 0, 2 } : new int[]{ 1, 2 }); }
+        if (action == 10) { return ProgramValue.Sequence(example == 0 ? new int[]{ 9, 0, 4 } : new int[]{ 1, 4 }); }
+        if (action == 11) { return ProgramValue.Sequence(example == 0 ? new int[]{ 2 } : new int[]{ 1 }); }
+        if (action == 12) { return ProgramValue.Sequence(example == 0 ? new int[]{ 0, 2 } : new int[]{ 1 }); }
+        return ProgramValue.Integer(action == 13 ? -1 : (example == 0 ? 3 : 2));
+    }
+
+    private static RequirementLesson[] Course() {
+        GrammarRule[] rules = RequirementChecks.Rules();
+        RequirementLesson[] lessons = new RequirementLesson[rules.Length];
+        for (int i = 0; i < rules.Length; i = i + 1) {
+            GrammarRule rule = rules[i];
+            RequirementLesson lesson = new RequirementLesson();
+            lesson.rule = rule;
+            lesson.inputs = new ProgramValue[2][];
+            lesson.expected = new ProgramValue[2];
+            for (int example = 0; example < 2; example = example + 1) {
+                ProgramValue x = ProgramValue.Integer(example == 0 ? -3 : 4);
+                ProgramValue y = ProgramValue.Integer(example == 0 ? 2 : -1);
+                ProgramValue values = ProgramValue.Sequence(example == 0 ? new int[]{ -3, 0, 2 } : new int[]{ 1, -2 });
+                if (rule.action >= -3 && rule.action < 0) {
+                    lesson.inputs[example] = new ProgramValue[]{ x, y, values };
+                    lesson.expected[example] = RequirementChecks.Expected(rule.action, example);
+                } else if (rule.slots.Length == 2) {
+                    lesson.inputs[example] = new ProgramValue[]{ x, y };
+                    lesson.expected[example] = RequirementChecks.Expected(rule.action, example);
+                } else {
+                    ProgramValue input = rule.slots[0] == 0 ? x : values;
+                    lesson.inputs[example] = new ProgramValue[]{ input };
+                    lesson.expected[example] = rule.action == -4 ? input : RequirementChecks.Expected(rule.action, example);
+                }
+            }
+            lessons[i] = lesson;
+        }
+        return lessons;
+    }
+
+    private static RequirementPrediction Accepted(CompositionalStudent student, string text, RequirementExpression expected) {
+        RequirementPrediction prediction = student.Predict(text);
+        Numeric.Require(prediction.status == 0 && prediction.expression != null, "Valid requirement was not uniquely accepted: " + text);
+        Numeric.Require(prediction.expression.key == expected.key && prediction.expression.type == expected.type
+        && prediction.expression.nodeCount == expected.nodeCount, "Requirement order, type or binding changed: " + text);
+        Numeric.Require(prediction.work >= 0 && prediction.work <= 200000 && prediction.ruleCount >= 0,
+        "Requirement parser exceeded its accounting bounds");
+        return prediction;
+    }
+
+    private static void Status(CompositionalStudent student, string text, int status) {
+        RequirementPrediction prediction = student.Predict(text);
+        Numeric.Require(prediction.status == status && prediction.expression == null, "Requirement rejection status changed: " + text);
+        Numeric.Require(prediction.work >= 0 && prediction.work <= 200000 && prediction.ruleCount >= 0,
+        "Rejected requirement exceeded its accounting bounds");
+    }
+
+    private static void RuleValidationCheck() {
+        GrammarRule valid = RequirementChecks.Binary("subtract {0} from {1}", 4, 1, 0);
+        valid.Validate();
+        GrammarRule copy = valid.Copy();
+        copy.slots[0] = 1;
+        copy.pattern = "changed";
+        Numeric.Require(valid.slots[0] == 0 && valid.pattern == "subtract {0} from {1}", "GrammarRule.Copy aliases mutable rule data");
+        RequirementChecks.Reject((int ignored) => { new GrammarRule("", -1, 0, new int[0], -1, -1).Validate(); });
+        RequirementChecks.Reject((int ignored) => { new GrammarRule("{0}", -4, 0, new int[]{ 0 }, 0, -1).Validate(); });
+        RequirementChecks.Reject((int ignored) => { RequirementChecks.Unary("negate {0} {0}", 0, 0, 0).Validate(); });
+        RequirementChecks.Reject((int ignored) => { RequirementChecks.Binary("add {1} and {0}", 3, 0, 1).Validate(); });
+        RequirementChecks.Reject((int ignored) => { RequirementChecks.Unary("negate {1}", 0, 0, 0).Validate(); });
+        RequirementChecks.Reject((int ignored) => { RequirementChecks.Unary("negate {2}", 0, 0, 0).Validate(); });
+        RequirementChecks.Reject((int ignored) => { RequirementChecks.Unary("negate {0}", 0, 1, 0).Validate(); });
+        RequirementChecks.Reject((int ignored) => { RequirementChecks.Unary("negate {0}", 0, 0, 1).Validate(); });
+        RequirementChecks.Reject((int ignored) => { RequirementChecks.Unary("return {0}", -4, 0, 1).Validate(); });
+        RequirementChecks.Reject((int ignored) => { new GrammarRule("x", -1, 1, new int[0], -1, -1).Validate(); });
+        RequirementChecks.Reject((int ignored) => { new GrammarRule("bad", 15, 0, new int[0], -1, -1).Validate(); });
+        RequirementChecks.Reject((int ignored) => { new GrammarRule("x", -1, 0, null, -1, -1).Validate(); });
+        RequirementChecks.Reject((int ignored) => { RequirementChecks.Binary("add {0} and {1}", 3, 0, 0).Validate(); });
+        RequirementChecks.Reject((int ignored) => { RequirementChecks.Binary("add {0} and {1}", 3, 2, 1).Validate(); });
+        string longPattern = "";
+        for (int i = 0; i < 25; i = i + 1) { longPattern = longPattern + "word "; }
+        RequirementChecks.Reject((int ignored) => { RequirementChecks.Leaf(longPattern, -1).Validate(); });
+        Numeric.Require(RequirementTokens.Normalize("  RETURN\tNegate X.  ") == "return negate x", "Requirement ASCII normalization changed");
+        string[] tokens = RequirementTokens.Split("Add {0} AND {1}.");
+        Numeric.Require(tokens.Length == 4 && tokens[0] == "add" && tokens[1] == "{0}"
+        && tokens[2] == "and" && tokens[3] == "{1}", "Requirement token order or placeholders changed");
+    }
+
+    private static void CourseCheck() {
+        RequirementLesson[] course = RequirementChecks.Course();
+        RequirementTrainer.ValidateCourse(course);
+        RequirementChecks.Reject((int ignored) => { RequirementTrainer.ValidateCourse(null); });
+        RequirementChecks.Reject((int ignored) => { RequirementTrainer.ValidateCourse(new RequirementLesson[0]); });
+        RequirementLesson[] malformed = RequirementChecks.Course();
+        malformed[0].expected[1] = ProgramValue.Integer(99);
+        RequirementChecks.Reject((int ignored) => { RequirementTrainer.ValidateCourse(malformed); });
+        malformed = RequirementChecks.Course();
+        malformed[0].inputs[1] = new ProgramValue[]{ ProgramValue.Sequence(new int[0]) };
+        RequirementChecks.Reject((int ignored) => { RequirementTrainer.ValidateCourse(malformed); });
+        malformed = RequirementChecks.Course();
+        malformed[30].inputs[0] = new ProgramValue[]{ ProgramValue.Integer(-3) };
+        RequirementChecks.Reject((int ignored) => { RequirementTrainer.ValidateCourse(malformed); });
+        malformed = RequirementChecks.Course();
+        malformed[0].inputs = new ProgramValue[1][];
+        malformed[0].expected = new ProgramValue[1];
+        RequirementChecks.Reject((int ignored) => { RequirementTrainer.ValidateCourse(malformed); });
+        malformed = RequirementChecks.Course();
+        malformed[1] = malformed[0];
+        RequirementChecks.Reject((int ignored) => { RequirementTrainer.ValidateCourse(malformed); });
+        CompositionalStudent student = RequirementTrainer.Learn(course);
+        Numeric.Require(student.Snapshot().Length == 40, "Requirement learner did not retain forty supervised grammar rules");
+        GrammarRule[] before = student.Snapshot();
+        course[0].rule.pattern = "mutated rule";
+        course[0].rule.slots[0] = 1;
+        course[0].inputs[0][0].scalar = 900;
+        RequirementChecks.SameRules(student.Snapshot(), before);
+    }
+
+    private static void CompositionCheck() {
+        CompositionalStudent student = RequirementTrainer.Learn(RequirementChecks.Course());
+        RequirementExpression x = RequirementExpression.Leaf(-1);
+        RequirementExpression y = RequirementExpression.Leaf(-2);
+        RequirementExpression values = RequirementExpression.Leaf(-3);
+        RequirementPrediction first = RequirementChecks.Accepted(student, "subtract x from y", RequirementExpression.Apply(4, y, x));
+        RequirementPrediction second = RequirementChecks.Accepted(student, "subtract y from x", RequirementExpression.Apply(4, x, y));
+        Numeric.Require(first.expression.key != second.expression.key, "Requirement parser lost word order");
+        Numeric.Require(first.BuildProgram().Execute(7, 2, new int[0]).scalar == -5
+        && second.BuildProgram().Execute(7, 2, new int[0]).scalar == 5, "Requirement parser reversed subtraction slots");
+        RequirementChecks.Accepted(student, "return negate subtract x from y", RequirementExpression.Apply(0, RequirementExpression.Apply(4, y, x), null));
+        RequirementPrediction squareSum = RequirementChecks.Accepted(student, "square of sum of values", RequirementExpression.Apply(2, RequirementExpression.Apply(13, values, null), null));
+        RequirementPrediction sumSquare = RequirementChecks.Accepted(student, "sum of square of values", RequirementExpression.Apply(13, RequirementExpression.Apply(10, values, null), null));
+        Numeric.Require(squareSum.BuildProgram().Execute(0, 0, new int[]{ -3, 2 }).scalar == 1
+        && sumSquare.BuildProgram().Execute(0, 0, new int[]{ -3, 2 }).scalar == 13, "Requirement nesting was flattened");
+        RequirementChecks.Accepted(student, "  RETURN\tNEGATE X.  ", RequirementExpression.Apply(0, x, null));
+        RequirementChecks.Accepted(student, "compute values", values);
+        RequirementChecks.Reject((int ignored) => { student.Predict(""); });
+        RequirementChecks.Reject((int ignored) => { student.Predict("   "); });
+        RequirementChecks.Status(student, "sort values", 1);
+        RequirementChecks.Status(student, "{0}", 1);
+        RequirementChecks.Status(student, "sum of x", 1);
+        RequirementChecks.Status(student, "add x and values", 1);
+        RequirementChecks.Status(student, "positive items of y", 1);
+        RequirementChecks.Status(student, "negate x trailing", 1);
+        RequirementChecks.Status(new CompositionalStudent(), "negate x", 1);
+        RequirementChecks.Reject((int ignored) => { RequirementExpression.Leaf(-4); });
+        RequirementChecks.Reject((int ignored) => { RequirementExpression.Apply(13, x, null); });
+        RequirementChecks.Reject((int ignored) => { RequirementExpression.Apply(3, x, values); });
+    }
+
+    private static void AmbiguityCheck() {
+        CompositionalStudent student = new CompositionalStudent();
+        student.Restore(new GrammarRule[]{ RequirementChecks.Leaf("x", -1),
+        RequirementChecks.Unary("change {0}", 0, 0, 0), RequirementChecks.Unary("change {0}", 1, 0, 0) });
+        RequirementChecks.Status(student, "change x", 2);
+        student.Restore(new GrammarRule[]{ RequirementChecks.Leaf("thing", -1), RequirementChecks.Leaf("thing", -3) });
+        RequirementChecks.Status(student, "thing", 2);
+        student.Restore(new GrammarRule[]{ RequirementChecks.Leaf("x", -1), RequirementChecks.Leaf("negate x", -2),
+        RequirementChecks.Unary("negate {0}", 0, 0, 0) });
+        RequirementChecks.Status(student, "negate x", 2);
+        student.Restore(new GrammarRule[]{ RequirementChecks.Leaf("x", -1), RequirementChecks.Leaf("negate x", -1),
+        RequirementChecks.Unary("negate {0}", 0, 0, 0) });
+        RequirementChecks.Status(student, "negate x", 2);
+        // Different derivations with the same canonical expression are not ambiguity.
+        student.Restore(new GrammarRule[]{ RequirementChecks.Leaf("x", -1), RequirementChecks.Leaf("return x", -1),
+        RequirementChecks.Unary("return {0}", -4, 0, 0) });
+        RequirementChecks.Accepted(student, "return x", RequirementExpression.Leaf(-1));
+    }
+
+    private static void CopiesAndAtomicityCheck() {
+        CompositionalStudent student = new CompositionalStudent();
+        GrammarRule[] rules = RequirementChecks.Rules();
+        student.Restore(rules);
+        GrammarRule[] before = student.Snapshot();
+        rules[0].pattern = "caller mutation";
+        rules[0].slots[0] = 1;
+        rules[30] = RequirementChecks.Leaf("wrong leaf", -2);
+        RequirementChecks.SameRules(student.Snapshot(), before);
+        GrammarRule[] snapshot = student.Snapshot();
+        snapshot[0].slots[0] = 1;
+        snapshot[0].action = 1;
+        snapshot[30] = RequirementChecks.Leaf("another mutation", -2);
+        RequirementChecks.SameRules(student.Snapshot(), before);
+        RequirementChecks.Reject((int ignored) => { student.Restore(null); });
+        RequirementChecks.SameRules(student.Snapshot(), before);
+        GrammarRule[] malformed = student.Snapshot();
+        malformed[0].pattern = "otherwise valid {0}";
+        malformed[malformed.Length - 1].slots[0] = 2;
+        RequirementChecks.Reject((int ignored) => { student.Restore(malformed); });
+        RequirementChecks.SameRules(student.Snapshot(), before);
+        malformed = student.Snapshot();
+        malformed[malformed.Length - 1] = null;
+        RequirementChecks.Reject((int ignored) => { student.Restore(malformed); });
+        RequirementChecks.SameRules(student.Snapshot(), before);
+        RequirementChecks.Reject((int ignored) => { student.Restore(new GrammarRule[]{ before[0], before[0].Copy() }); });
+        RequirementChecks.SameRules(student.Snapshot(), before);
+        student.Restore(new GrammarRule[0]);
+        Numeric.Require(student.Snapshot().Length == 0, "Empty grammar restore failed");
+        RequirementChecks.Status(student, "x", 1);
+    }
+
+    private static void BudgetCheck() {
+        CompositionalStudent student = new CompositionalStudent();
+        GrammarRule[] excessive = new GrammarRule[97];
+        string alphabet = "abcdefghijklmnopqrstuvwxyz";
+        for (int i = 0; i < excessive.Length; i = i + 1) {
+            excessive[i] = RequirementChecks.Leaf("leaf " + alphabet.Substring(i / 26, 1) + alphabet.Substring(i % 26, 1), -1);
+        }
+        RequirementChecks.Reject((int ignored) => { student.Restore(excessive); });
+        Numeric.Require(student.Snapshot().Length == 0, "Rejected rule budget changed grammar");
+        string tooMany = "";
+        for (int i = 0; i < 97; i = i + 1) { tooMany = tooMany + "x "; }
+        RequirementChecks.Reject((int ignored) => { student.Predict(tooMany); });
+        string tooLong = "";
+        for (int i = 0; i < 1025; i = i + 1) { tooLong = tooLong + "a"; }
+        RequirementChecks.Reject((int ignored) => { student.Predict(tooLong); });
+        student.Restore(new GrammarRule[]{ RequirementChecks.Leaf("x", -1), RequirementChecks.Unary("n {0}", 0, 0, 0) });
+        string chain = "x";
+        for (int i = 0; i < 63; i = i + 1) { chain = "n " + chain; }
+        RequirementPrediction boundary = student.Predict(chain);
+        Numeric.Require(boundary.status == 0 && boundary.expression.nodeCount == 64, "Sixty-four node requirement boundary rejected");
+        RequirementChecks.Status(student, "n " + chain, 3);
+        GrammarRule[] expensive = new GrammarRule[96];
+        expensive[0] = RequirementChecks.Leaf("x", -1);
+        string prefix = "";
+        for (int i = 0; i < 20; i = i + 1) { prefix = prefix + "x "; }
+        for (int i = 1; i < expensive.Length; i = i + 1) {
+            expensive[i] = RequirementChecks.Binary(prefix + "label" + alphabet.Substring(i / 26, 1)
+            + alphabet.Substring(i % 26, 1) + " {0} and {1}", 3, 0, 1);
+        }
+        student.Restore(expensive);
+        string input = "x";
+        for (int i = 1; i < 96; i = i + 1) { input = input + " x"; }
+        RequirementChecks.Status(student, input, 3);
+    }
+
+    private static void ProgramCheck() {
+        RequirementExpression expression = RequirementExpression.Apply(4,
+        RequirementExpression.Apply(2, RequirementExpression.Leaf(-2), null),
+        RequirementExpression.Apply(13, RequirementExpression.Leaf(-3), null));
+        Numeric.Require(expression.key == "4(2(y),13(values))" && expression.type == 0 && expression.nodeCount == 5,
+        "Requirement canonical expression changed");
+        StructuredProgram program = expression.BuildProgram();
+        int[] expected = new int[]{ -1, 2, -1, 13, 4 };
+        int[] actions = program.ActionSnapshot();
+        Numeric.Require(actions.Length == expected.Length, "Requirement program emitted unreachable or missing nodes");
+        for (int i = 0; i < actions.Length; i = i + 1) {
+            Numeric.Require(actions[i] == expected[i], "Requirement program postorder bindings changed");
+        }
+        Numeric.Require(program.Execute(9, -3, new int[]{ -2, 5 }).scalar == 6,
+        "Requirement program references do not execute their bound operands");
+        string source = program.PythonSource("solve");
+        Numeric.Require(source.IndexOf("n0 = y") >= 0 && source.IndexOf("n1 = (n0 * n0)") >= 0
+        && source.IndexOf("n2 = [v for v in values]") >= 0 && source.IndexOf("n3 = sum(n2)") >= 0
+        && source.IndexOf("n4 = (n1 - n3)") >= 0 && source.IndexOf("return n4") >= 0,
+        "Requirement Python source lost typed program references");
+        CompositionalStudent student = RequirementTrainer.Learn(RequirementChecks.Course());
+        RequirementPrediction list = RequirementChecks.Accepted(student, "square of values",
+        RequirementExpression.Apply(10, RequirementExpression.Leaf(-3), null));
+        int[] input = new int[]{ -3, 0, 2 };
+        ProgramValue output = list.BuildProgram().Execute(0, 0, input);
+        RequirementChecks.SameValue(output, ProgramValue.Sequence(new int[]{ 9, 0, 4 }));
+        output.items[0] = 99;
+        Numeric.Require(input[0] == -3 && list.BuildProgram().Execute(0, 0, input).items[0] == 9,
+        "Requirement program aliases input or output arrays");
+        RequirementChecks.Reject((int ignored) => { list.BuildProgram().Execute(0, 0, new int[]{ 1001 }); });
+    }
+
+    private static void PipelineCheck() {
+        string selection = "";
+        string calculation = "";
+        string text = "Input integer list. Retain each value at its third occurrence. Return the ordered list. "
+        + "At most 90 input items. Allow 768 workspace bytes. Use Python; THEN\tCOMPUTE square of values.";
+        Numeric.Require(ListRequirementParser.SplitTask(text, out selection, out calculation), "List pipeline was not routed");
+        ListRequirementParse parsed = ListRequirementParser.Parse(selection);
+        Numeric.Require(parsed.status == 0 && calculation == "square of values", "List pipeline clauses were not separated");
+        ListPlan plan = new ListPlan(parsed.requirement, null, 6);
+        RequirementExpression input = RequirementExpression.Leaf(-3);
+        RequirementExpression square = RequirementExpression.Apply(10, input, null);
+        StructuredProgram expression = square.BuildProgram();
+        ListExpressionProgram program = new ListExpressionProgram(plan, expression);
+        RequirementChecks.SameValue(program.Execute(new int[]{ -3, 2, -3, 2, 2, -3 }),
+        ProgramValue.Sequence(new int[]{ 4, 9 }));
+        RequirementChecks.SameValue(program.Execute(new int[]{ 5, 5 }), ProgramValue.Sequence(new int[0]));
+        RequirementChecks.Reject((int ignored) => {
+            StructuredProgram count = RequirementExpression.Apply(14, square, null).BuildProgram();
+            ListExpressionProgram checkedProgram = new ListExpressionProgram(plan, count);
+            checkedProgram.Execute(new int[]{ 1001, 1001, 1001 });
+        });
+        Numeric.Require(!ListExpressionProgram.CanBind(RequirementExpression.Leaf(-1).BuildProgram()),
+        "Pipeline accepted an unbound scalar input");
+    }
+
+    private static void DemonstrationsAndHeldoutCheck() {
+        RequirementLesson[] course = RequirementChecks.Course();
+        RequirementDemonstration[] demonstrations = RequirementTrainer.Demonstrations(course);
+        Numeric.Require(demonstrations.Length == 40, "Requirement demonstration count must equal rule count");
+        RequirementExpression x = RequirementExpression.Leaf(-1);
+        RequirementExpression y = RequirementExpression.Leaf(-2);
+        for (int i = 0; i < demonstrations.Length; i = i + 1) {
+            GrammarRule rule = course[i].rule;
+            RequirementExpression[] slots = new RequirementExpression[rule.slots.Length];
+            for (int slot = 0; slot < slots.Length; slot = slot + 1) {
+                slots[slot] = rule.slots[slot] == 1 ? RequirementExpression.Leaf(-3) : (slot == 0 ? x : y);
+            }
+            string text = rule.pattern;
+            for (int slot = 0; slot < slots.Length; slot = slot + 1) {
+                text = text.Replace("{" + Convert.ToString(slot) + "}", slots[slot].key);
+            }
+            RequirementExpression expected = null;
+            if (rule.action >= -3 && rule.action < 0) { expected = RequirementExpression.Leaf(rule.action); }
+            else if (rule.action == -4) { expected = slots[0]; }
+            else { expected = RequirementExpression.Apply(rule.action, slots[rule.left], rule.right == -1 ? null : slots[rule.right]); }
+            Numeric.Require(demonstrations[i].text == RequirementTokens.Normalize(text)
+            && demonstrations[i].expression.key == expected.key, "Requirement demonstrations changed symbolic slot binding");
+        }
+        Numeric.Require(demonstrations[8].text == "subtract x from y" && demonstrations[8].expression.key == "4(y,x)",
+        "Subtraction demonstration must use semantic slot order");
+        CompositionalStudent student = RequirementTrainer.Learn(course);
+        GrammarRule[] before = student.Snapshot();
+        List<RequirementTask> tasks = RequirementTasks.All();
+        for (int i = 0; i < tasks.Count; i = i + 1) {
+            RequirementTask task = tasks[i];
+            RequirementPrediction prediction = student.Predict(task.text);
+            string key = prediction.expression == null ? "" : prediction.expression.key;
+            string source = prediction.status == 0 ? prediction.BuildProgram().PythonSource("solve") : "";
+            // Prediction receives only text; evaluator expectations must never enter its state.
+            task.expression = null;
+            RequirementPrediction again = student.Predict(task.text);
+            Numeric.Require(again.status == prediction.status && (again.expression == null ? "" : again.expression.key) == key,
+            "Requirement prediction depends on task labels");
+            if (again.status == 0) {
+                Numeric.Require(again.BuildProgram().PythonSource("solve") == source, "Requirement prediction source changed during heldout evaluation");
+            }
+        }
+        RequirementChecks.SameRules(student.Snapshot(), before);
+    }
+
+    public static JsonValue Run() {
+        RequirementChecks.RuleValidationCheck();
+        RequirementChecks.CourseCheck();
+        RequirementChecks.CompositionCheck();
+        RequirementChecks.AmbiguityCheck();
+        RequirementChecks.CopiesAndAtomicityCheck();
+        RequirementChecks.BudgetCheck();
+        RequirementChecks.ProgramCheck();
+        RequirementChecks.PipelineCheck();
+        RequirementChecks.DemonstrationsAndHeldoutCheck();
+        JsonValue result = JsonValue.NewObject();
+        result.PutInt("schemaVersion", 1);
+        result.PutBool("passed", true);
+        result.PutBool("ruleValidationChecked", true);
+        result.PutBool("courseValidationChecked", true);
+        result.PutBool("wordOrderChecked", true);
+        result.PutBool("slotBindingChecked", true);
+        result.PutBool("nestedCompositionChecked", true);
+        result.PutBool("unknownRejectedChecked", true);
+        result.PutBool("typeRejectedChecked", true);
+        result.PutBool("ambiguityRejectedChecked", true);
+        result.PutBool("noRootShortcutChecked", true);
+        result.PutBool("copiesChecked", true);
+        result.PutBool("restoreAtomicityChecked", true);
+        result.PutBool("budgetsChecked", true);
+        result.PutBool("programReferencesChecked", true);
+        result.PutBool("programExecutionChecked", true);
+        result.PutBool("programSourceChecked", true);
+        result.PutBool("heldoutReadOnlyChecked", true);
+        result.PutBool("demonstrationsChecked", true);
+        return result;
+    }
+}

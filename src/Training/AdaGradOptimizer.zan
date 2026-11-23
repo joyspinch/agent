@@ -1,0 +1,59 @@
+using System;
+using Growth.Core;
+using Growth.Models;
+
+namespace Growth.Training;
+
+public class AdaGradOptimizer : IGradientOptimizer {
+    private double[] sumSquares;
+    private double epsilon;
+
+    public AdaGradOptimizer(int parameterCount, double epsilon) {
+        Numeric.Require(parameterCount > 0 && parameterCount <= 2147483647 / 8, "Invalid AdaGrad parameter count");
+        Numeric.Require(Numeric.IsFinite(epsilon) && epsilon > 0.0, "Invalid AdaGrad epsilon");
+        this.sumSquares = new double[parameterCount];
+        this.epsilon = epsilon;
+    }
+
+    public string Name() { return "adagrad"; }
+    public int StateBytes() { return this.sumSquares.Length * 8; }
+
+    public double[] Snapshot() {
+        double[] result = new double[this.sumSquares.Length];
+        for (int i = 0; i < result.Length; i = i + 1) {
+            result[i] = this.sumSquares[i];
+        }
+        return result;
+    }
+
+    public void Apply(NeuralModel model, int count, double learningRate) {
+        Numeric.Require(model.ParameterCount() == this.sumSquares.Length, "AdaGrad parameter shape mismatch");
+        Numeric.Require(count > 0, "Cannot apply empty gradient");
+        Numeric.Require(Numeric.IsFinite(learningRate) && learningRate > 0.0, "Invalid learning rate");
+        // Validate every proposed update before the second pass writes weights or state.
+        for (int pass = 0; pass < 2; pass = pass + 1) {
+            for (int i = 0; i < this.sumSquares.Length; i = i + 1) {
+                double sum = this.sumSquares[i];
+                Numeric.Require(Numeric.IsFinite(sum) && sum >= 0.0, "Invalid AdaGrad accumulated state");
+                double weight = model.Parameter(i);
+                Numeric.Require(Numeric.IsFinite(weight) && Math.Abs(weight) <= 1000.0, "Invalid AdaGrad model parameter");
+                double gradient = model.Gradient(i);
+                Numeric.Require(Numeric.IsFinite(gradient), "Non-finite AdaGrad gradient");
+                double g = gradient / (double)count;
+                if (g != 0.0) {
+                    double nextSum = sum + g * g;
+                    Numeric.Require(Numeric.IsFinite(nextSum) && nextSum >= 0.0, "Invalid AdaGrad state update");
+                    double denominator = Math.Sqrt(nextSum) + this.epsilon;
+                    Numeric.Require(Numeric.IsFinite(denominator) && denominator > 0.0, "Invalid AdaGrad denominator");
+                    double nextWeight = weight - learningRate * g / denominator;
+                    // Match NeuralModel.SetParameter before committing any coordinate.
+                    Numeric.Require(Numeric.IsFinite(nextWeight) && Math.Abs(nextWeight) <= 1000.0, "Invalid AdaGrad weight update");
+                    if (pass == 1) {
+                        model.SetParameter(i, nextWeight);
+                        this.sumSquares[i] = nextSum;
+                    }
+                }
+            }
+        }
+    }
+}

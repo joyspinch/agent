@@ -1,0 +1,10 @@
+namespace Growth.Training;
+
+public class ActiveSamplingDecision {
+    public int operation;
+    public int[] fitIndices;
+    public int[] selectionIndices;
+    public double[] selectionMse;
+    public int selectedFeature;
+    public double[] coefficients;
+}

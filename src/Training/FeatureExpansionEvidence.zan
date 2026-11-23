@@ -1,0 +1,76 @@
+using Growth.Core;
+
+namespace Growth.Training;
+
+public class FeatureExpansionEvidence {
+    public int operation;
+    public int fitSamples;
+    public int selectionSamples;
+    public int confirmationSamples;
+    public int candidateCount;
+    public int expanded;
+    public int[] gridCounts;
+    public int[] selectedFeatures;
+    public int[] statuses;
+    // 0 = accepted, 1 = selection failed, 2 = confirmation failed.
+    public int[] reasons;
+    public double[] candidateCoefficients;
+    public double[] selectionMse;
+    public double[] selectionMaxError;
+    public double[] refitCoefficients;
+    public double[] confirmationMse;
+    public double[] confirmationMaxError;
+
+    public FeatureExpansionEvidence(int trainingGridSize) {
+        Numeric.Require(trainingGridSize >= 0 && trainingGridSize <= TransitionSpace.MaximumTrainingGridSize,
+        "Invalid expansion evidence grid size");
+        this.gridCounts = new int[trainingGridSize];
+        this.selectedFeatures = new int[2];
+        this.statuses = new int[2];
+        this.reasons = new int[2];
+        this.candidateCoefficients = new double[ExpansionFeature.Count() * 3];
+        this.selectionMse = new double[ExpansionFeature.Count()];
+        this.selectionMaxError = new double[ExpansionFeature.Count()];
+        this.refitCoefficients = new double[2 * 3];
+        this.confirmationMse = new double[2];
+        this.confirmationMaxError = new double[2];
+    }
+
+    public FeatureExpansionEvidence Copy() {
+        FeatureExpansionEvidence result = new FeatureExpansionEvidence(this.gridCounts.Length);
+        result.operation = this.operation;
+        result.fitSamples = this.fitSamples;
+        result.selectionSamples = this.selectionSamples;
+        result.confirmationSamples = this.confirmationSamples;
+        result.candidateCount = this.candidateCount;
+        result.expanded = this.expanded;
+        for (int i = 0; i < this.gridCounts.Length; i = i + 1) {
+            result.gridCounts[i] = this.gridCounts[i];
+        }
+        for (int mode = 0; mode < this.selectedFeatures.Length; mode = mode + 1) {
+            result.selectedFeatures[mode] = this.selectedFeatures[mode];
+            result.statuses[mode] = this.statuses[mode];
+            result.reasons[mode] = this.reasons[mode];
+            result.confirmationMse[mode] = this.confirmationMse[mode];
+            result.confirmationMaxError[mode] = this.confirmationMaxError[mode];
+        }
+        for (int i = 0; i < this.candidateCoefficients.Length; i = i + 1) {
+            result.candidateCoefficients[i] = this.candidateCoefficients[i];
+        }
+        for (int i = 0; i < this.selectionMse.Length; i = i + 1) {
+            result.selectionMse[i] = this.selectionMse[i];
+            result.selectionMaxError[i] = this.selectionMaxError[i];
+        }
+        for (int i = 0; i < this.refitCoefficients.Length; i = i + 1) {
+            result.refitCoefficients[i] = this.refitCoefficients[i];
+        }
+        return result;
+    }
+
+    public int NumericPayloadBytes() {
+        return 6 * 4 + (this.gridCounts.Length + this.selectedFeatures.Length
+        + this.statuses.Length + this.reasons.Length) * 4
+        + (this.candidateCoefficients.Length + this.selectionMse.Length + this.selectionMaxError.Length
+        + this.refitCoefficients.Length + this.confirmationMse.Length + this.confirmationMaxError.Length) * 8;
+    }
+}

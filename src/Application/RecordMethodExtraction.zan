@@ -1,0 +1,122 @@
+using System.Collections.Generic;
+using Growth.Core;
+
+namespace Growth.Application;
+
+internal class RecordMethodExtraction {
+    public static RecordMethod Normalize(RecordMethod method, int[] binding, out int[] canonicalBinding) {
+        int[] group = RecordMethodExtraction.Simplify(method.Group());
+        int[] sum = RecordMethodExtraction.Simplify(method.Sum());
+        int[] predicate = RecordMethodExtraction.Simplify(method.Postfix());
+        int[] slots = new int[method.SlotCount()];
+        int[] types = new int[slots.Length];
+        canonicalBinding = new int[slots.Length];
+        for (int i = 0; i < slots.Length; i = i + 1) { slots[i] = -1; }
+        int next = 0;
+        int[] fieldTypes = method.Types();
+        RecordMethodExtraction.Remap(group, slots, fieldTypes, binding, types, canonicalBinding, ref next);
+        RecordMethodExtraction.Remap(sum, slots, fieldTypes, binding, types, canonicalBinding, ref next);
+        RecordMethodExtraction.Remap(predicate, slots, fieldTypes, binding, types, canonicalBinding, ref next);
+        if (method.Version() == RecordMethod.GuardedVersion) {
+            return new RecordMethod(types, group, sum, method.Count(), predicate, RecordMethod.GuardedVersion);
+        }
+        return RecordMethod.FromPostfix(types, group, sum, method.Count(), predicate);
+    }
+
+    public static RecordFilter Filter(RecordMethod method) {
+        int[] code = method.Postfix();
+        Numeric.Require(code.Length > 0, "Publishing a record filter requires a predicate");
+        int[] parameters;
+        return RecordMethodExtraction.BindFilter(code, method.Types(), out parameters);
+    }
+
+    public static RecordFilterSite[] FilterSites(RecordMethod method, bool includeRoot = false) {
+        int[] code = method.Postfix();
+        int[] types = method.Types();
+        int[] starts = new int[code.Length];
+        List<RecordFilterSite> fragments = new List<RecordFilterSite>();
+        int depth = 0;
+        // The validated postfix gives a contiguous slice for every subtree.
+        int limit = includeRoot ? code.Length : code.Length - 1;
+        for (int i = 0; i < limit; i = i + 1) {
+            int op = code[i] - RecordMethod.OperatorBase;
+            if (op < 0) {
+                starts[depth] = i;
+                depth = depth + 1;
+                continue;
+            }
+            if (op != RecordMethod.Not) { depth = depth - 1; }
+            if (op > RecordMethod.Not) { continue; }
+            int start = starts[depth - 1];
+            int[] body = new int[i - start + 1];
+            for (int j = 0; j < body.Length; j = j + 1) { body[j] = code[start + j]; }
+            int[] parameters;
+            RecordFilter filter = RecordMethodExtraction.BindFilter(body, types, out parameters);
+            if (parameters.Length > 0) { fragments.Add(new RecordFilterSite(start, i, filter, parameters)); }
+        }
+        return fragments.ToArray();
+    }
+
+    public static RecordFilter BindFilter(int[] code, int[] fieldTypes, out int[] parameters) {
+        int[] slots = new int[fieldTypes.Length];
+        for (int i = 0; i < slots.Length; i = i + 1) { slots[i] = -1; }
+        int[] types = new int[slots.Length];
+        int[] fields = new int[slots.Length];
+        int next = 0;
+        RecordMethodExtraction.Remap(code, slots, fieldTypes, null, types, fields, ref next);
+        parameters = new int[next];
+        int[] parameterTypes = new int[next];
+        for (int i = 0; i < next; i = i + 1) {
+            parameters[i] = fields[i];
+            parameterTypes[i] = types[i];
+        }
+        return new RecordFilter(parameterTypes, code);
+    }
+
+    private static void Remap(int[] code, int[] slots, int[] fieldTypes, int[] binding, int[] types, int[] canonicalBinding, ref int next) {
+        for (int i = 0; i < code.Length; i = i + 1) {
+            int token = code[i];
+            if (token < RecordMethod.FirstSlot || token >= RecordMethod.OperatorBase) { continue; }
+            int source = token - RecordMethod.FirstSlot;
+            int slot = slots[source];
+            if (slot < 0) {
+                slot = next;
+                next = next + 1;
+                slots[source] = slot;
+                types[slot] = fieldTypes[source];
+                canonicalBinding[slot] = binding == null ? source : binding[source];
+            }
+            code[i] = RecordMethod.FirstSlot + slot;
+        }
+    }
+
+    private static int[] Simplify(int[] code) {
+        int length = 0;
+        for (int i = 0; i < code.Length; i = i + 1) {
+            int token = code[i];
+            int op = token - RecordMethod.OperatorBase;
+            if (length >= 2 && (op == RecordMethod.Add || op == RecordMethod.Subtract || op == RecordMethod.Multiply)) {
+                int right = code[length - 1];
+                int left = code[length - 2];
+                if (left <= RecordMethod.MaxValue && right <= RecordMethod.MaxValue) {
+                    long folded = RecordMethod.Apply(op, left, right);
+                    if (folded >= -RecordMethod.MaxValue && folded <= RecordMethod.MaxValue) {
+                        code[length - 2] = (int)folded;
+                        length = length - 1;
+                        continue;
+                    }
+                }
+                // A right identity keeps the left subtree, evaluation order and field slots.
+                if ((right == 0 && op != RecordMethod.Multiply) || (right == 1 && op == RecordMethod.Multiply)) {
+                    length = length - 1;
+                    continue;
+                }
+            }
+            code[length] = token;
+            length = length + 1;
+        }
+        int[] result = new int[length];
+        for (int i = 0; i < length; i = i + 1) { result[i] = code[i]; }
+        return result;
+    }
+}

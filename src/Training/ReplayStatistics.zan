@@ -1,0 +1,11 @@
+namespace Growth.Training;
+
+public class ReplayStatistics {
+    public int capacity;
+    public int count;
+    public int duplicates;
+    public int evictions;
+    public int conflicts;
+    public int observations;
+    public int[] perOperation;
+}

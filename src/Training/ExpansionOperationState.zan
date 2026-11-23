@@ -1,0 +1,53 @@
+using Growth.Core;
+using Growth.Models;
+
+namespace Growth.Training;
+
+public class ExpansionOperationState {
+    public int completed;
+    public int[] gridCounts;
+    public double[] targets;
+    public FeatureExpansionEvidence evidence;
+
+    public ExpansionOperationState(int operation, int trainingGridSize) {
+        this.gridCounts = new int[trainingGridSize];
+        // First labels and multiplicities are the only persistent training data; no fits survive Finish.
+        this.targets = new double[trainingGridSize];
+        this.evidence = new FeatureExpansionEvidence(trainingGridSize);
+        this.evidence.operation = operation;
+    }
+
+    public int NumericPayloadBytes() {
+        return 4 + this.gridCounts.Length * 4 + this.targets.Length * 8 + this.evidence.NumericPayloadBytes();
+    }
+}
+
+public class ExpansionModelUpdate {
+    private int[] statuses;
+    private int[] features;
+    private double[] coefficients;
+
+    public ExpansionModelUpdate(GuardedTransition model, int operation, int mode, FeatureExpansionEvidence evidence) {
+        this.statuses = model.StatusSnapshot();
+        this.features = model.FeatureSnapshot();
+        this.coefficients = model.Snapshot();
+        this.statuses[operation] = evidence.statuses[mode];
+        this.features[operation] = -1;
+        for (int index = 0; index < 3; index = index + 1) {
+            this.coefficients[operation * 3 + index] = 0.0;
+        }
+        if (evidence.statuses[mode] == 1) {
+            this.features[operation] = evidence.selectedFeatures[mode];
+            for (int index = 0; index < 3; index = index + 1) {
+                this.coefficients[operation * 3 + index] = evidence.refitCoefficients[mode * 3 + index];
+            }
+        }
+        // Validate both complete snapshots before publishing either live model; retain no model reference.
+        GuardedTransition validator = new GuardedTransition(model.FeatureLimit());
+        validator.Restore(this.statuses, this.features, this.coefficients);
+    }
+
+    public void Publish(GuardedTransition model) {
+        model.Restore(this.statuses, this.features, this.coefficients);
+    }
+}

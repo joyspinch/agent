@@ -1,0 +1,131 @@
+namespace Growth.Core;
+
+// The validated postfix index of a binary node's left child locates both subtrees.
+internal class RecordMethodFlow {
+    private int[] code;
+    private int[] leftRoots;
+
+    public RecordMethodFlow(int[] code, int[] leftRoots) {
+        this.code = code;
+        this.leftRoots = leftRoots;
+    }
+
+    public int[] ShortCircuitJumps() {
+        int[] jumps = new int[this.code.Length];
+        for (int i = 0; i < this.code.Length; i = i + 1) {
+            int op = this.code[i] - RecordMethod.OperatorBase;
+            // Positive targets skip a false conjunction, negative targets a true disjunction.
+            if (op == RecordMethod.And) { jumps[this.leftRoots[i] + 1] = i + 1; }
+            if (op == RecordMethod.Or) { jumps[this.leftRoots[i] + 1] = -(i + 1); }
+        }
+        return jumps;
+    }
+
+    public void Filter(int root, RecordFieldDomain fields, out RecordFieldDomain accepted, out RecordFieldDomain rejected) {
+        accepted = fields;
+        rejected = fields;
+        if (!fields.Reachable()) { return; }
+        int token = this.code[root];
+        if (token < RecordMethod.OperatorBase) {
+            if (token == RecordMethod.FalseLiteral) { accepted = RecordFieldDomain.Unreachable(); }
+            else if (token == RecordMethod.TrueLiteral) { rejected = RecordFieldDomain.Unreachable(); }
+            else {
+                int slot = token - RecordMethod.FirstSlot;
+                accepted = fields.Constrain(slot, 0, 1);
+                rejected = fields.Constrain(slot, 0, 0);
+            }
+            return;
+        }
+        int op = token - RecordMethod.OperatorBase;
+        if (op == RecordMethod.Not) {
+            this.Filter(root - 1, fields, out rejected, out accepted);
+            return;
+        }
+        int left = this.leftRoots[root];
+        if (op == RecordMethod.And || op == RecordMethod.Or) {
+            bool conjunction = op == RecordMethod.And;
+            RecordFieldDomain leftTrue;
+            RecordFieldDomain leftFalse;
+            RecordFieldDomain rightTrue;
+            RecordFieldDomain rightFalse;
+            this.Filter(left, fields, out leftTrue, out leftFalse);
+            this.Filter(root - 1, conjunction ? leftTrue : leftFalse, out rightTrue, out rightFalse);
+            accepted = conjunction ? rightTrue : RecordFieldDomain.Join(leftTrue, rightTrue);
+            rejected = conjunction ? RecordFieldDomain.Join(leftFalse, rightFalse) : rightFalse;
+            return;
+        }
+        this.Compare(left, root - 1, op, fields, out accepted, out rejected);
+    }
+
+    private void Compare(int left, int right, int op, RecordFieldDomain fields, out RecordFieldDomain accepted, out RecordFieldDomain rejected) {
+        long leftLow;
+        long leftHigh;
+        long rightLow;
+        long rightHigh;
+        bool leftNonzero;
+        bool rightNonzero;
+        this.Range(left, fields, out leftLow, out leftHigh, out leftNonzero);
+        this.Range(right, fields, out rightLow, out rightHigh, out rightNonzero);
+        accepted = fields;
+        rejected = fields;
+        int leftToken = this.code[left];
+        int rightToken = this.code[right];
+        if (RecordMethodFlow.IsSlot(rightToken) && leftToken < RecordMethod.FirstSlot) {
+            leftToken = this.code[right];
+            rightToken = this.code[left];
+            if (op >= 2) { op = op < 4 ? op + 2 : op - 2; }
+        }
+        if (RecordMethodFlow.IsSlot(leftToken) && rightToken < RecordMethod.FirstSlot) {
+            int slot = leftToken - RecordMethod.FirstSlot;
+            int value = RecordMethodFlow.Literal(rightToken);
+            int inverse = op < 2 ? 1 - op : 7 - op;
+            accepted = fields.Constrain(slot, op, value);
+            rejected = fields.Constrain(slot, inverse, value);
+        } else if (leftLow == leftHigh && rightLow == rightHigh) {
+            if (RecordMethod.Apply(op, leftLow, rightLow) == 0) { accepted = RecordFieldDomain.Unreachable(); }
+            else { rejected = RecordFieldDomain.Unreachable(); }
+        }
+    }
+
+    public void Range(int root, RecordFieldDomain fields, out long low, out long high, out bool nonzero) {
+        int token = this.code[root];
+        if (token < RecordMethod.FirstSlot) {
+            low = RecordMethodFlow.Literal(token);
+            high = low;
+            nonzero = low != 0;
+            return;
+        }
+        if (token < RecordMethod.OperatorBase) {
+            fields.Bounds(token - RecordMethod.FirstSlot, out low, out high, out nonzero);
+            return;
+        }
+        int op = token - RecordMethod.OperatorBase;
+        if (op < RecordMethod.Add) {
+            RecordFieldDomain accepted;
+            RecordFieldDomain rejected;
+            this.Filter(root, fields, out accepted, out rejected);
+            low = rejected.Reachable() ? 0L : 1L;
+            high = accepted.Reachable() ? 1L : 0L;
+            nonzero = low != 0;
+            return;
+        }
+        long leftLow;
+        long leftHigh;
+        long rightLow;
+        long rightHigh;
+        bool leftNonzero;
+        bool rightNonzero;
+        this.Range(this.leftRoots[root], fields, out leftLow, out leftHigh, out leftNonzero);
+        this.Range(root - 1, fields, out rightLow, out rightHigh, out rightNonzero);
+        RecordMethod.ArithmeticRange(op, leftLow, leftHigh, rightLow, rightHigh, out low, out high, rightNonzero);
+        nonzero = low > 0 || high < 0 || (op == RecordMethod.Multiply && leftNonzero && rightNonzero);
+    }
+
+    private static bool IsSlot(int token) {
+        return token >= RecordMethod.FirstSlot && token < RecordMethod.OperatorBase;
+    }
+
+    private static int Literal(int token) {
+        return token >= RecordMethod.FalseLiteral ? token - RecordMethod.FalseLiteral : token;
+    }
+}

@@ -1,0 +1,559 @@
+using System;
+using System.Json;
+using System.Collections.Generic;
+using Growth.Core;
+using Growth.Models;
+using Growth.Training;
+using Growth.Infrastructure;
+
+namespace Growth.Verification;
+
+public class KnowledgeRevisionChecks {
+    private const int GridSize = 16;
+    private const double Pi = 3.141592653589793;
+    private const double MaximumMse = 1e-6;
+    private const double MaximumAbsoluteError = 0.003;
+
+    private static double Input(int index) {
+        return -1.0 + 2.0 * (double)index / (double)(KnowledgeRevisionChecks.GridSize - 1);
+    }
+
+    // These fixture equations share neither RuleWorld nor ExpansionFeature.Value.
+    private static double Feature(double input, int kind) {
+        if (kind == 0) { return input * input; }
+        if (kind == 1) { return Math.Sin(KnowledgeRevisionChecks.Pi * input); }
+        if (kind == 2) { return Math.Abs(input); }
+        if (kind == 3) { return input * input * input; }
+        if (kind == 4) { return input * Math.Sin(KnowledgeRevisionChecks.Pi * input); }
+        Numeric.Require(kind == 5, "Invalid knowledge revision fixture feature");
+        return input * Math.Abs(input);
+    }
+
+    private static double Target(int round, int operation, double input) {
+        int kind = operation == 0 ? 0 : operation + 2;
+        if (round >= 2) { kind = operation == 0 ? 2 : (operation == 1 ? 1 : (operation == 2 ? 0 : 3)); }
+        double offset = 0.05 * (double)(operation - 1) + (round >= 2 ? 0.025 : 0.0);
+        double slope = 0.10 + 0.025 * (double)operation;
+        double amplitude = 0.20 + 0.025 * (double)operation;
+        if (round == 3) {
+            return offset + slope * input + amplitude * (input * input)
+            + 0.15 * Math.Sin(KnowledgeRevisionChecks.Pi * input);
+        }
+        double drift = round == 1 || round == 4 ? 0.0001 : 0.0;
+        return offset + slope * input + amplitude * KnowledgeRevisionChecks.Feature(input, kind) + drift;
+    }
+
+    private static Sample Label(int round, int operation, int index) {
+        double input = KnowledgeRevisionChecks.Input(index);
+        return new Sample(operation, index, input, KnowledgeRevisionChecks.Target(round, operation, input));
+    }
+
+    private static KnowledgeRevisionTrainer Trainer() {
+        return new KnowledgeRevisionTrainer(KnowledgeRevisionChecks.GridSize,
+        KnowledgeRevisionChecks.MaximumMse, KnowledgeRevisionChecks.MaximumAbsoluteError);
+    }
+
+    private static void SameInts(int[] actual, int[] expected, string message) {
+        Numeric.Require(actual.Length == expected.Length, message);
+        for (int i = 0; i < actual.Length; i = i + 1) { Numeric.Require(actual[i] == expected[i], message); }
+    }
+
+    private static void SameDouble(double actual, double expected, string message) {
+        Numeric.Require(BitConverter.DoubleToInt64Bits(actual) == BitConverter.DoubleToInt64Bits(expected), message);
+    }
+
+    private static void SameDoubles(double[] actual, double[] expected, string message) {
+        Numeric.Require(actual.Length == expected.Length, message);
+        for (int i = 0; i < actual.Length; i = i + 1) {
+            KnowledgeRevisionChecks.SameDouble(actual[i], expected[i], message);
+        }
+    }
+
+    private static GuardedTransition CloneModel(GuardedTransition model) {
+        GuardedTransition result = new GuardedTransition(6);
+        result.Restore(model.StatusSnapshot(), model.FeatureSnapshot(), model.Snapshot());
+        return result;
+    }
+
+    private static void SameModel(GuardedTransition actual, GuardedTransition expected) {
+        Numeric.Require(actual.FeatureLimit() == 6 && actual.NumericPayloadBytes() == 132,
+        "Knowledge revision inference payload changed");
+        KnowledgeRevisionChecks.SameInts(actual.StatusSnapshot(), expected.StatusSnapshot(), "Revision model statuses changed");
+        KnowledgeRevisionChecks.SameInts(actual.FeatureSnapshot(), expected.FeatureSnapshot(), "Revision model features changed");
+        KnowledgeRevisionChecks.SameDoubles(actual.Snapshot(), expected.Snapshot(), "Revision model coefficient bits changed");
+    }
+
+    private static int[] Counters(KnowledgeRevisionTrainer trainer, bool attempts) {
+        int[] result = new int[4];
+        for (int operation = 0; operation < 4; operation = operation + 1) {
+            result[operation] = attempts ? trainer.Attempts(operation) : trainer.Version(operation);
+        }
+        return result;
+    }
+
+    private static void SameCandidate(FeatureExpansionEvidence actual, FeatureExpansionEvidence expected) {
+        Numeric.Require(actual != null && expected != null && actual.operation == expected.operation
+        && actual.fitSamples == expected.fitSamples && actual.selectionSamples == expected.selectionSamples
+        && actual.confirmationSamples == expected.confirmationSamples && actual.candidateCount == expected.candidateCount
+        && actual.expanded == expected.expanded, "Revision candidate scalar evidence changed");
+        KnowledgeRevisionChecks.SameInts(actual.gridCounts, expected.gridCounts, "Revision candidate grid counts changed");
+        KnowledgeRevisionChecks.SameInts(actual.selectedFeatures, expected.selectedFeatures, "Revision candidate choices changed");
+        KnowledgeRevisionChecks.SameInts(actual.statuses, expected.statuses, "Revision candidate statuses changed");
+        KnowledgeRevisionChecks.SameInts(actual.reasons, expected.reasons, "Revision candidate reasons changed");
+        KnowledgeRevisionChecks.SameDoubles(actual.candidateCoefficients, expected.candidateCoefficients, "Revision candidate fits changed");
+        KnowledgeRevisionChecks.SameDoubles(actual.selectionMse, expected.selectionMse, "Revision candidate selection MSE changed");
+        KnowledgeRevisionChecks.SameDoubles(actual.selectionMaxError, expected.selectionMaxError, "Revision candidate selection maximum changed");
+        KnowledgeRevisionChecks.SameDoubles(actual.refitCoefficients, expected.refitCoefficients, "Revision candidate refits changed");
+        KnowledgeRevisionChecks.SameDoubles(actual.confirmationMse, expected.confirmationMse, "Revision candidate confirmation MSE changed");
+        KnowledgeRevisionChecks.SameDoubles(actual.confirmationMaxError, expected.confirmationMaxError, "Revision candidate confirmation maximum changed");
+    }
+
+    private static void SameDecision(KnowledgeRevisionDecision actual, KnowledgeRevisionDecision expected) {
+        Numeric.Require(actual.operation == expected.operation && actual.attempt == expected.attempt
+        && actual.previousVersion == expected.previousVersion && actual.version == expected.version
+        && actual.outcome == expected.outcome && actual.hadIncumbent == expected.hadIncumbent
+        && actual.servingStatus == expected.servingStatus, "Revision decision scalar changed");
+        KnowledgeRevisionChecks.SameDouble(actual.incumbentSelectionMse, expected.incumbentSelectionMse, "Revision incumbent selection MSE changed");
+        KnowledgeRevisionChecks.SameDouble(actual.incumbentSelectionMaxError, expected.incumbentSelectionMaxError, "Revision incumbent selection maximum changed");
+        KnowledgeRevisionChecks.SameDouble(actual.incumbentConfirmationMse, expected.incumbentConfirmationMse, "Revision incumbent confirmation MSE changed");
+        KnowledgeRevisionChecks.SameDouble(actual.incumbentConfirmationMaxError, expected.incumbentConfirmationMaxError, "Revision incumbent confirmation maximum changed");
+        KnowledgeRevisionChecks.SameCandidate(actual.candidate, expected.candidate);
+    }
+
+    private static void SameEvidence(List<KnowledgeRevisionDecision> actual, List<KnowledgeRevisionDecision> expected) {
+        Numeric.Require(actual.Count == expected.Count && actual.Count <= 4, "Revision evidence count changed or exceeded capacity");
+        for (int i = 0; i < actual.Count; i = i + 1) {
+            KnowledgeRevisionChecks.SameDecision(actual[i], expected[i]);
+        }
+    }
+
+    // Immutable serialization avoids using the Copy implementation under test as its own baseline.
+    private static string EvidenceFingerprint(KnowledgeRevisionTrainer trainer) {
+        JsonValue result = JsonValue.NewArray();
+        List<KnowledgeRevisionDecision> evidence = trainer.Evidence();
+        for (int i = 0; i < evidence.Count; i = i + 1) {
+            KnowledgeRevisionDecision decision = evidence[i];
+            JsonValue row = JsonValue.NewObject();
+            row.PutInt("operation", decision.operation);
+            row.PutInt("attempt", decision.attempt);
+            row.PutInt("previousVersion", decision.previousVersion);
+            row.PutInt("version", decision.version);
+            row.PutInt("outcome", decision.outcome);
+            row.PutBool("hadIncumbent", decision.hadIncumbent);
+            row.PutDouble("incumbentSelectionMse", decision.incumbentSelectionMse);
+            row.PutDouble("incumbentSelectionMaxError", decision.incumbentSelectionMaxError);
+            row.PutDouble("incumbentConfirmationMse", decision.incumbentConfirmationMse);
+            row.PutDouble("incumbentConfirmationMaxError", decision.incumbentConfirmationMaxError);
+            row.PutInt("servingStatus", decision.servingStatus);
+            row.Put("candidate", FeatureExpansionJson.Evidence(decision.candidate));
+            result.Append(row);
+        }
+        return result.ToJson();
+    }
+
+    private static void CheckLatest(KnowledgeRevisionTrainer trainer, KnowledgeRevisionDecision[] latest) {
+        List<KnowledgeRevisionDecision> actual = trainer.Evidence();
+        Numeric.Require(trainer.MaxEvidenceCount() == 4 && actual.Count <= 4, "Revision evidence capacity grew");
+        int count = 0;
+        for (int operation = 0; operation < latest.Length; operation = operation + 1) {
+            KnowledgeRevisionDecision expected = latest[operation];
+            if (expected != null) {
+                Numeric.Require(count < actual.Count && actual[count].operation == operation,
+                "Revision evidence must contain only the latest decision per operation in operation order");
+                KnowledgeRevisionChecks.SameDecision(actual[count], expected);
+                FeatureExpansionEvidence candidate = actual[count].candidate;
+                Numeric.Require(candidate.gridCounts.Length == KnowledgeRevisionChecks.GridSize
+                && candidate.candidateCoefficients.Length == 18 && candidate.selectionMse.Length == 6
+                && candidate.selectionMaxError.Length == 6 && candidate.refitCoefficients.Length == 6
+                && candidate.selectedFeatures.Length == 2 && candidate.statuses.Length == 2
+                && candidate.reasons.Length == 2 && candidate.confirmationMse.Length == 2
+                && candidate.confirmationMaxError.Length == 2, "Revision retained evidence shape grew");
+                for (int index = 0; index < candidate.gridCounts.Length; index = index + 1) {
+                    Numeric.Require(candidate.gridCounts[index] == 1, "Revision candidate duplicated a label");
+                }
+                count = count + 1;
+            }
+        }
+        Numeric.Require(actual.Count == count, "Revision accumulated obsolete decisions");
+    }
+
+    private static void ExpectFailure(Action<int> action) {
+        bool rejected = false;
+        try {
+            action(0);
+        } catch (ArgumentException error) {
+            Numeric.Require(error.Message.Length > 0, "Revision rejection must report a diagnostic");
+            rejected = true;
+        }
+        Numeric.Require(rejected, "Invalid knowledge revision action was accepted");
+    }
+
+    private static void Reject(KnowledgeRevisionTrainer trainer, Action<int> action) {
+        GuardedTransition serving = KnowledgeRevisionChecks.CloneModel(trainer.Model());
+        GuardedTransition stored = KnowledgeRevisionChecks.CloneModel(trainer.StoredModel());
+        int[] versions = KnowledgeRevisionChecks.Counters(trainer, false);
+        int[] attempts = KnowledgeRevisionChecks.Counters(trainer, true);
+        List<KnowledgeRevisionDecision> evidence = trainer.Evidence();
+        string fingerprint = KnowledgeRevisionChecks.EvidenceFingerprint(trainer);
+        KnowledgeRevisionChecks.ExpectFailure(action);
+        KnowledgeRevisionChecks.SameModel(trainer.Model(), serving);
+        KnowledgeRevisionChecks.SameModel(trainer.StoredModel(), stored);
+        KnowledgeRevisionChecks.SameInts(KnowledgeRevisionChecks.Counters(trainer, false), versions, "Rejected revision changed versions");
+        KnowledgeRevisionChecks.SameInts(KnowledgeRevisionChecks.Counters(trainer, true), attempts, "Rejected revision changed attempts");
+        KnowledgeRevisionChecks.SameEvidence(trainer.Evidence(), evidence);
+        Numeric.Require(KnowledgeRevisionChecks.EvidenceFingerprint(trainer) == fingerprint, "Rejected revision mutated retained evidence");
+        Numeric.Require(trainer.MaxEvidenceCount() == 4, "Rejected revision changed evidence capacity");
+    }
+
+    private static void Fill(KnowledgeRevisionTrainer trainer, int round, int operation) {
+        trainer.Begin(operation);
+        for (int step = 0; step < KnowledgeRevisionChecks.GridSize; step = step + 1) {
+            int index = (step * 5 + round) % KnowledgeRevisionChecks.GridSize;
+            trainer.Observe(KnowledgeRevisionChecks.Label(round, operation, index));
+        }
+    }
+
+    private static void LifecycleCheck() {
+        KnowledgeRevisionChecks.ExpectFailure((int ignored) => { KnowledgeRevisionTrainer value = new KnowledgeRevisionTrainer(7, 1e-6, 0.003); });
+        KnowledgeRevisionChecks.ExpectFailure((int ignored) => { KnowledgeRevisionTrainer value = new KnowledgeRevisionTrainer(10, 1e-6, 0.003); });
+        KnowledgeRevisionChecks.ExpectFailure((int ignored) => { KnowledgeRevisionTrainer value = new KnowledgeRevisionTrainer(TransitionSpace.MaximumTrainingGridSize + 4, 1e-6, 0.003); });
+        double[] invalid = new double[4];
+        invalid[0] = -1.0;
+        invalid[1] = BitConverter.Int64BitsToDouble(9221120237041090560L);
+        invalid[2] = BitConverter.Int64BitsToDouble(9218868437227405312L);
+        invalid[3] = -invalid[2];
+        for (int i = 0; i < invalid.Length; i = i + 1) {
+            double value = invalid[i];
+            KnowledgeRevisionChecks.ExpectFailure((int ignored) => { KnowledgeRevisionTrainer item = new KnowledgeRevisionTrainer(16, value, 0.003); });
+            KnowledgeRevisionChecks.ExpectFailure((int ignored) => { KnowledgeRevisionTrainer item = new KnowledgeRevisionTrainer(16, 1e-6, value); });
+        }
+        KnowledgeRevisionTrainer trainer = KnowledgeRevisionChecks.Trainer();
+        GuardedTransition empty = new GuardedTransition(6);
+        KnowledgeRevisionChecks.SameModel(trainer.Model(), empty);
+        KnowledgeRevisionChecks.SameModel(trainer.StoredModel(), empty);
+        Numeric.Require(trainer.Evidence().Count == 0 && trainer.MaxEvidenceCount() == 4, "New revision trainer retained evidence");
+        KnowledgeRevisionChecks.Reject(trainer, (int ignored) => { trainer.Finish(); });
+        KnowledgeRevisionChecks.Reject(trainer, (int ignored) => { trainer.Observe(null); });
+        KnowledgeRevisionChecks.Reject(trainer, (int ignored) => { trainer.Begin(-1); });
+        KnowledgeRevisionChecks.Reject(trainer, (int ignored) => { trainer.Begin(4); });
+        KnowledgeRevisionChecks.Reject(trainer, (int ignored) => { trainer.Version(-1); });
+        KnowledgeRevisionChecks.Reject(trainer, (int ignored) => { trainer.Attempts(4); });
+        trainer.Begin(2);
+        KnowledgeRevisionChecks.Reject(trainer, (int ignored) => { trainer.Begin(2); });
+        KnowledgeRevisionChecks.Reject(trainer, (int ignored) => { trainer.Begin(0); });
+        KnowledgeRevisionChecks.Reject(trainer, (int ignored) => { trainer.Observe(null); });
+        double input = KnowledgeRevisionChecks.Input(0);
+        double target = KnowledgeRevisionChecks.Target(0, 2, input);
+        KnowledgeRevisionChecks.Reject(trainer, (int ignored) => { trainer.Observe(new Sample(-1, 0, input, target)); });
+        KnowledgeRevisionChecks.Reject(trainer, (int ignored) => { trainer.Observe(new Sample(4, 0, input, target)); });
+        KnowledgeRevisionChecks.Reject(trainer, (int ignored) => { trainer.Observe(new Sample(1, 0, input, target)); });
+        KnowledgeRevisionChecks.Reject(trainer, (int ignored) => { trainer.Observe(new Sample(2, -1, input, target)); });
+        KnowledgeRevisionChecks.Reject(trainer, (int ignored) => { trainer.Observe(new Sample(2, 16, input, target)); });
+        KnowledgeRevisionChecks.Reject(trainer, (int ignored) => { trainer.Observe(new Sample(2, 1, input, target)); });
+        KnowledgeRevisionChecks.Reject(trainer, (int ignored) => { trainer.Observe(new Sample(2, 0, input + 0.001, target)); });
+        for (int i = 1; i < invalid.Length; i = i + 1) {
+            double value = invalid[i];
+            KnowledgeRevisionChecks.Reject(trainer, (int ignored) => { trainer.Observe(new Sample(2, 0, value, target)); });
+            KnowledgeRevisionChecks.Reject(trainer, (int ignored) => { trainer.Observe(new Sample(2, 0, input, value)); });
+        }
+        Sample first = KnowledgeRevisionChecks.Label(0, 2, 0);
+        trainer.Observe(first);
+        first.operation = 1; first.gridIndex = -1; first.input = 0.25; first.target = 999.0;
+        KnowledgeRevisionChecks.Reject(trainer, (int ignored) => { trainer.Observe(KnowledgeRevisionChecks.Label(0, 2, 0)); });
+        KnowledgeRevisionChecks.Reject(trainer, (int ignored) => { trainer.Observe(new Sample(2, 0, input, target + 1.0)); });
+        for (int index = 1; index < 15; index = index + 1) { trainer.Observe(KnowledgeRevisionChecks.Label(0, 2, index)); }
+        for (int retry = 0; retry < 8; retry = retry + 1) { KnowledgeRevisionChecks.Reject(trainer, (int ignored) => { trainer.Finish(); }); }
+        trainer.Observe(KnowledgeRevisionChecks.Label(0, 2, 15));
+        KnowledgeRevisionChecks.Reject(trainer, (int ignored) => { trainer.Observe(KnowledgeRevisionChecks.Label(0, 2, 15)); });
+        KnowledgeRevisionChecks.SameModel(trainer.Model(), empty);
+        KnowledgeRevisionChecks.SameModel(trainer.StoredModel(), empty);
+        KnowledgeRevisionTrainer clean = KnowledgeRevisionChecks.Trainer();
+        KnowledgeRevisionChecks.Fill(clean, 0, 2);
+        KnowledgeRevisionChecks.SameDecision(trainer.Finish(), clean.Finish());
+        Numeric.Require(trainer.Version(2) == 1 && trainer.Attempts(2) == 1, "Failed lifecycle actions consumed a revision attempt");
+        KnowledgeRevisionChecks.Reject(trainer, (int ignored) => { trainer.Finish(); });
+        KnowledgeRevisionChecks.Reject(trainer, (int ignored) => { trainer.Observe(null); });
+        KnowledgeRevisionChecks.Fill(trainer, 0, 2);
+        Numeric.Require(trainer.Finish().outcome == 0 && trainer.Attempts(2) == 2, "Revision trainer cannot revisit an operation");
+    }
+
+    private static void FailureAtomicityCheck() {
+        for (int mode = 0; mode < 2; mode = mode + 1) {
+            KnowledgeRevisionTrainer trainer = KnowledgeRevisionChecks.Trainer();
+            KnowledgeRevisionChecks.Fill(trainer, 0, 0);
+            trainer.Finish();
+            trainer.Begin(0);
+            for (int index = 0; index < KnowledgeRevisionChecks.GridSize; index = index + 1) {
+                double input = KnowledgeRevisionChecks.Input(index);
+                double target = mode == 0 || index % 4 == 0 ? 1e200 : KnowledgeRevisionChecks.Target(0, 0, input);
+                trainer.Observe(new Sample(0, index, input, target));
+            }
+            for (int retry = 0; retry < 8; retry = retry + 1) { KnowledgeRevisionChecks.Reject(trainer, (int ignored) => { trainer.Finish(); }); }
+            KnowledgeRevisionChecks.Reject(trainer, (int ignored) => { trainer.Begin(1); });
+        }
+    }
+
+    private static void IncumbentDualGateCheck() {
+        for (int mode = 0; mode < 2; mode = mode + 1) {
+            for (int split = 0; split < 2; split = split + 1) {
+                double maximumMse = mode == 0 ? KnowledgeRevisionChecks.MaximumMse : 1.0;
+                double maximumError = mode == 0 ? 1.0 : KnowledgeRevisionChecks.MaximumAbsoluteError;
+                KnowledgeRevisionTrainer trainer = new KnowledgeRevisionTrainer(16, maximumMse, maximumError);
+                KnowledgeRevisionChecks.Fill(trainer, 0, 0);
+                Numeric.Require(trainer.Finish().outcome == 1, "Gate fixture did not learn its initial knowledge");
+                GuardedTransition stored = KnowledgeRevisionChecks.CloneModel(trainer.StoredModel());
+                trainer.Begin(0);
+                for (int index = 0; index < KnowledgeRevisionChecks.GridSize; index = index + 1) {
+                    Sample sample = KnowledgeRevisionChecks.Label(0, 0, index);
+                    if (index % 4 == split) { sample.target = sample.target + 0.01; }
+                    trainer.Observe(sample);
+                }
+                KnowledgeRevisionDecision decision = trainer.Finish();
+                Numeric.Require(decision.outcome == 3 && decision.hadIncumbent && decision.version == 1
+                && decision.attempt == 2 && trainer.Model().Status(0) == 2, "Incumbent bypassed a failed reserved-set gate");
+                double mse = split == 1 ? decision.incumbentSelectionMse : decision.incumbentConfirmationMse;
+                double maximum = split == 1 ? decision.incumbentSelectionMaxError : decision.incumbentConfirmationMaxError;
+                Numeric.Require(mode == 0 ? (mse > maximumMse && maximum <= maximumError)
+                : (mse <= maximumMse && maximum > maximumError), "Fixture did not isolate both threshold tests");
+                double otherMse = split == 0 ? decision.incumbentSelectionMse : decision.incumbentConfirmationMse;
+                double otherMaximum = split == 0 ? decision.incumbentSelectionMaxError : decision.incumbentConfirmationMaxError;
+                Numeric.Require(otherMse <= maximumMse && otherMaximum <= maximumError, "Gate fixture changed both reserved sets");
+                KnowledgeRevisionChecks.SameModel(trainer.StoredModel(), stored);
+                KnowledgeRevisionChecks.Fill(trainer, 0, 0);
+                Numeric.Require(trainer.Finish().outcome == 0 && trainer.Version(0) == 1 && trainer.Attempts(0) == 3,
+                "Rejected serving block did not reactivate stored knowledge");
+                KnowledgeRevisionChecks.SameModel(trainer.StoredModel(), stored);
+                KnowledgeRevisionChecks.SameModel(trainer.Model(), stored);
+            }
+        }
+    }
+
+    private static double[] IncumbentScore(GuardedTransition model, int operation, int round, int split) {
+        double[] result = new double[2];
+        if (model.Status(operation) != 1) { return result; }
+        for (int index = split; index < KnowledgeRevisionChecks.GridSize; index = index + 4) {
+            double input = KnowledgeRevisionChecks.Input(index);
+            double prediction = model.Coefficient(operation, 0) + model.Coefficient(operation, 1) * input
+            + model.Coefficient(operation, 2) * KnowledgeRevisionChecks.Feature(input, model.Feature(operation));
+            double error = prediction - KnowledgeRevisionChecks.Target(round, operation, input);
+            result[0] = result[0] + error * error;
+            if (Math.Abs(error) > result[1]) { result[1] = Math.Abs(error); }
+        }
+        result[0] = result[0] / (double)(KnowledgeRevisionChecks.GridSize / 4);
+        return result;
+    }
+
+    private static void SameOtherBlocks(GuardedTransition actual, GuardedTransition previous, int operation) {
+        for (int other = 0; other < 4; other = other + 1) {
+            if (other == operation) { continue; }
+            Numeric.Require(actual.Status(other) == previous.Status(other) && actual.Feature(other) == previous.Feature(other),
+            "Revision Finish changed another operation status or feature");
+            for (int index = 0; index < 3; index = index + 1) {
+                KnowledgeRevisionChecks.SameDouble(actual.Coefficient(other, index), previous.Coefficient(other, index),
+                "Revision Finish changed another operation coefficient bits");
+                double input = -0.625 + 0.5 * (double)index;
+                Numeric.Require(actual.CanPredict(input, other) == previous.CanPredict(input, other), "Revision changed another operation availability");
+                if (actual.CanPredict(input, other)) {
+                    KnowledgeRevisionChecks.SameDouble(actual.Predict(input, other), previous.Predict(input, other),
+                    "Revision Finish changed another operation prediction bits");
+                }
+            }
+        }
+    }
+
+    private static KnowledgeRevisionDecision FinishFixture(KnowledgeRevisionTrainer trainer, int operation, int round) {
+        GuardedTransition serving = KnowledgeRevisionChecks.CloneModel(trainer.Model());
+        GuardedTransition stored = KnowledgeRevisionChecks.CloneModel(trainer.StoredModel());
+        int[] versions = KnowledgeRevisionChecks.Counters(trainer, false);
+        int[] attempts = KnowledgeRevisionChecks.Counters(trainer, true);
+        List<KnowledgeRevisionDecision> evidence = trainer.Evidence();
+        FeatureExpansionTrainer reference = new FeatureExpansionTrainer(16,
+        KnowledgeRevisionChecks.MaximumMse, KnowledgeRevisionChecks.MaximumAbsoluteError);
+        trainer.Begin(operation);
+        for (int step = 0; step < KnowledgeRevisionChecks.GridSize; step = step + 1) {
+            int index = (step * 5 + round) % KnowledgeRevisionChecks.GridSize;
+            trainer.Observe(KnowledgeRevisionChecks.Label(round, operation, index));
+            reference.Observe(KnowledgeRevisionChecks.Label(round, operation, index));
+        }
+        KnowledgeRevisionChecks.SameModel(trainer.Model(), serving);
+        KnowledgeRevisionChecks.SameModel(trainer.StoredModel(), stored);
+        KnowledgeRevisionChecks.SameEvidence(trainer.Evidence(), evidence);
+        KnowledgeRevisionChecks.SameInts(KnowledgeRevisionChecks.Counters(trainer, false), versions, "Observation changed revision versions");
+        KnowledgeRevisionChecks.SameInts(KnowledgeRevisionChecks.Counters(trainer, true), attempts, "Observation changed revision attempts");
+        reference.Finish(operation);
+        KnowledgeRevisionDecision decision = trainer.Finish();
+        KnowledgeRevisionChecks.SameCandidate(decision.candidate, reference.Evidence()[0]);
+        Numeric.Require(decision.operation == operation && decision.previousVersion == versions[operation]
+        && decision.attempt == attempts[operation] + 1 && decision.hadIncumbent == (stored.Status(operation) == 1),
+        "Revision decision counters disagree with publication");
+        double[] selection = KnowledgeRevisionChecks.IncumbentScore(stored, operation, round, 1);
+        double[] confirmation = KnowledgeRevisionChecks.IncumbentScore(stored, operation, round, 0);
+        Numeric.Require(Math.Abs(decision.incumbentSelectionMse - selection[0]) <= 1e-12
+        && Math.Abs(decision.incumbentSelectionMaxError - selection[1]) <= 1e-12
+        && Math.Abs(decision.incumbentConfirmationMse - confirmation[0]) <= 1e-12
+        && Math.Abs(decision.incumbentConfirmationMaxError - confirmation[1]) <= 1e-12,
+        "Revision incumbent scores disagree with the independent fixture");
+        bool keep = decision.hadIncumbent && selection[0] <= KnowledgeRevisionChecks.MaximumMse
+        && selection[1] <= KnowledgeRevisionChecks.MaximumAbsoluteError && confirmation[0] <= KnowledgeRevisionChecks.MaximumMse
+        && confirmation[1] <= KnowledgeRevisionChecks.MaximumAbsoluteError;
+        int outcome = keep ? 0 : (decision.candidate.statuses[1] == 1 ? (versions[operation] == 0 ? 1 : 2) : 3);
+        int version = versions[operation] + (outcome == 1 || outcome == 2 ? 1 : 0);
+        Numeric.Require(decision.outcome == outcome && decision.version == version && trainer.Version(operation) == version
+        && trainer.Attempts(operation) == decision.attempt && decision.servingStatus == (outcome == 3 ? 2 : 1),
+        "Revision outcome or version did not follow the two reserved-set gates");
+        GuardedTransition expectedStored = KnowledgeRevisionChecks.CloneModel(stored);
+        if (outcome == 1 || outcome == 2) {
+            int[] statuses = expectedStored.StatusSnapshot();
+            int[] features = expectedStored.FeatureSnapshot();
+            double[] coefficients = expectedStored.Snapshot();
+            statuses[operation] = 1;
+            features[operation] = decision.candidate.selectedFeatures[1];
+            for (int index = 0; index < 3; index = index + 1) { coefficients[operation * 3 + index] = decision.candidate.refitCoefficients[3 + index]; }
+            expectedStored.Restore(statuses, features, coefficients);
+        }
+        KnowledgeRevisionChecks.SameModel(trainer.StoredModel(), expectedStored);
+        Numeric.Require(trainer.Model().Status(operation) == decision.servingStatus, "Revision serving status disagrees with its decision");
+        Numeric.Require(trainer.Model().Feature(operation) == (outcome == 3 ? -1 : expectedStored.Feature(operation)), "Revision serving feature disagrees with stored knowledge");
+        for (int index = 0; index < 3; index = index + 1) {
+            KnowledgeRevisionChecks.SameDouble(trainer.Model().Coefficient(operation, index),
+            outcome == 3 ? 0.0 : expectedStored.Coefficient(operation, index), "Revision serving coefficient did not match publication");
+        }
+        KnowledgeRevisionChecks.SameOtherBlocks(trainer.Model(), serving, operation);
+        KnowledgeRevisionChecks.SameOtherBlocks(trainer.StoredModel(), stored, operation);
+        for (int other = 0; other < 4; other = other + 1) {
+            if (other != operation) {
+                Numeric.Require(trainer.Version(other) == versions[other] && trainer.Attempts(other) == attempts[other],
+                "Revision Finish changed another operation counters");
+            }
+        }
+        return decision;
+    }
+
+    private static void Corrupt(KnowledgeRevisionDecision decision) {
+        decision.operation = -1; decision.attempt = -1; decision.previousVersion = -1; decision.version = -1;
+        decision.outcome = -1; decision.hadIncumbent = !decision.hadIncumbent; decision.servingStatus = -1;
+        decision.incumbentSelectionMse = 999.0; decision.incumbentSelectionMaxError = 999.0;
+        decision.incumbentConfirmationMse = 999.0; decision.incumbentConfirmationMaxError = 999.0;
+        FeatureExpansionEvidence candidate = decision.candidate;
+        candidate.operation = -1; candidate.fitSamples = -1; candidate.selectionSamples = -1;
+        candidate.confirmationSamples = -1; candidate.candidateCount = -1; candidate.expanded = -1;
+        for (int i = 0; i < candidate.gridCounts.Length; i = i + 1) { candidate.gridCounts[i] = -1; }
+        for (int i = 0; i < 2; i = i + 1) {
+            candidate.selectedFeatures[i] = -1; candidate.statuses[i] = -1; candidate.reasons[i] = -1;
+            candidate.confirmationMse[i] = 999.0; candidate.confirmationMaxError[i] = 999.0;
+        }
+        for (int i = 0; i < 6; i = i + 1) {
+            candidate.selectionMse[i] = 999.0; candidate.selectionMaxError[i] = 999.0; candidate.refitCoefficients[i] = 999.0;
+        }
+        for (int i = 0; i < 18; i = i + 1) { candidate.candidateCoefficients[i] = 999.0; }
+    }
+
+    private static JsonValue Integers(int[] values) {
+        JsonValue result = JsonValue.NewArray();
+        for (int i = 0; i < values.Length; i = i + 1) { result.AppendInt(values[i]); }
+        return result;
+    }
+
+    private static JsonValue ModelJson(GuardedTransition model) {
+        JsonValue result = JsonValue.NewObject();
+        result.PutInt("featureLimit", model.FeatureLimit());
+        result.Put("statuses", KnowledgeRevisionChecks.Integers(model.StatusSnapshot()));
+        result.Put("featureKinds", KnowledgeRevisionChecks.Integers(model.FeatureSnapshot()));
+        result.Put("coefficients", JsonValue.NewDoubleArray(model.Snapshot()));
+        return result;
+    }
+
+    public static JsonValue Run() {
+        KnowledgeRevisionChecks.LifecycleCheck();
+        KnowledgeRevisionChecks.FailureAtomicityCheck();
+        KnowledgeRevisionChecks.IncumbentDualGateCheck();
+        KnowledgeRevisionTrainer unlearned = KnowledgeRevisionChecks.Trainer();
+        Numeric.Require(KnowledgeRevisionChecks.FinishFixture(unlearned, 3, 3).outcome == 3
+        && unlearned.Version(3) == 0 && unlearned.Attempts(3) == 1 && unlearned.StoredModel().Status(3) == 0,
+        "Rejected first attempt created stored knowledge");
+        Numeric.Require(KnowledgeRevisionChecks.FinishFixture(unlearned, 3, 0).outcome == 1
+        && unlearned.Version(3) == 1 && unlearned.Attempts(3) == 2, "First successful retry was not learned");
+        KnowledgeRevisionTrainer trainer = KnowledgeRevisionChecks.Trainer();
+        KnowledgeRevisionDecision[] latest = new KnowledgeRevisionDecision[4];
+        int[] order = new int[4];
+        order[0] = 2; order[1] = 0; order[2] = 3; order[3] = 1;
+        int[] expectedOutcomes = new int[5];
+        expectedOutcomes[0] = 1; expectedOutcomes[1] = 0; expectedOutcomes[2] = 2;
+        expectedOutcomes[3] = 3; expectedOutcomes[4] = 0;
+        JsonValue rounds = JsonValue.NewArray();
+        for (int round = 0; round < 5; round = round + 1) {
+            JsonValue outcomes = JsonValue.NewArray();
+            for (int stage = 0; stage < order.Length; stage = stage + 1) {
+                int operation = order[stage];
+                KnowledgeRevisionDecision decision = KnowledgeRevisionChecks.FinishFixture(trainer, operation, round);
+                Numeric.Require(decision.outcome == expectedOutcomes[round], "Revision fixture missed learn/keep/revise/reject/reactivate");
+                latest[operation] = decision.Copy();
+                outcomes.AppendInt(decision.outcome);
+                KnowledgeRevisionChecks.CheckLatest(trainer, latest);
+                string fingerprint = KnowledgeRevisionChecks.EvidenceFingerprint(trainer);
+                KnowledgeRevisionChecks.Corrupt(decision);
+                Numeric.Require(KnowledgeRevisionChecks.EvidenceFingerprint(trainer) == fingerprint, "Finish returned aliased revision evidence");
+                KnowledgeRevisionChecks.CheckLatest(trainer, latest);
+            }
+            GuardedTransition serving = KnowledgeRevisionChecks.CloneModel(trainer.Model());
+            GuardedTransition stored = KnowledgeRevisionChecks.CloneModel(trainer.StoredModel());
+            string evidenceFingerprint = KnowledgeRevisionChecks.EvidenceFingerprint(trainer);
+            List<KnowledgeRevisionDecision> exposed = trainer.Evidence();
+            for (int i = 0; i < exposed.Count; i = i + 1) { KnowledgeRevisionChecks.Corrupt(exposed[i]); }
+            exposed.Clear();
+            Numeric.Require(KnowledgeRevisionChecks.EvidenceFingerprint(trainer) == evidenceFingerprint, "Evidence returned aliased revision decisions");
+            KnowledgeRevisionChecks.CheckLatest(trainer, latest);
+            KnowledgeRevisionChecks.SameModel(trainer.Model(), serving);
+            KnowledgeRevisionChecks.SameModel(trainer.StoredModel(), stored);
+            JsonValue row = JsonValue.NewObject();
+            row.PutInt("round", round);
+            row.Put("outcomes", outcomes);
+            row.Put("versions", KnowledgeRevisionChecks.Integers(KnowledgeRevisionChecks.Counters(trainer, false)));
+            row.Put("attempts", KnowledgeRevisionChecks.Integers(KnowledgeRevisionChecks.Counters(trainer, true)));
+            row.Put("servingStatuses", KnowledgeRevisionChecks.Integers(trainer.Model().StatusSnapshot()));
+            row.Put("storedStatuses", KnowledgeRevisionChecks.Integers(trainer.StoredModel().StatusSnapshot()));
+            row.PutInt("evidenceCount", trainer.Evidence().Count);
+            rounds.Append(row);
+        }
+        // These checks bound retained numeric shapes and public evidence, not observed process memory.
+        for (int repeat = 0; repeat < 16; repeat = repeat + 1) {
+            int operation = order[repeat % 4];
+            KnowledgeRevisionChecks.Reject(trainer, (int ignored) => { trainer.Finish(); });
+            KnowledgeRevisionDecision decision = KnowledgeRevisionChecks.FinishFixture(trainer, operation, 4);
+            Numeric.Require(decision.outcome == 0 && decision.version == 2, "Repeated revision changed stable stored knowledge");
+            latest[operation] = decision.Copy();
+            KnowledgeRevisionChecks.CheckLatest(trainer, latest);
+            string fingerprint = KnowledgeRevisionChecks.EvidenceFingerprint(trainer);
+            KnowledgeRevisionChecks.Corrupt(decision);
+            Numeric.Require(KnowledgeRevisionChecks.EvidenceFingerprint(trainer) == fingerprint, "Repeated Finish returned aliased revision evidence");
+            KnowledgeRevisionChecks.CheckLatest(trainer, latest);
+        }
+        KnowledgeRevisionChecks.SameModel(trainer.Model(), trainer.StoredModel());
+        JsonValue result = JsonValue.NewObject();
+        result.PutInt("schemaVersion", 1);
+        result.PutBool("passed", true);
+        result.PutBool("fixtureIndependent", true);
+        result.PutInt("trainingGridSize", KnowledgeRevisionChecks.GridSize);
+        result.PutDouble("maximumMse", KnowledgeRevisionChecks.MaximumMse);
+        result.PutDouble("maximumAbsoluteError", KnowledgeRevisionChecks.MaximumAbsoluteError);
+        result.Put("operationOrder", KnowledgeRevisionChecks.Integers(order));
+        result.PutBool("lifecycleChecked", true);
+        result.PutBool("duplicateAndNonFiniteChecked", true);
+        result.PutBool("failureAtomicityChecked", true);
+        result.PutBool("incumbentDualGatesChecked", true);
+        result.PutBool("publicationIsolationChecked", true);
+        result.PutBool("versionAndAttemptChecked", true);
+        result.PutBool("evidenceCopiesChecked", true);
+        result.PutBool("boundedEvidenceChecked", true);
+        result.PutBool("storedKnowledgeAndReactivationChecked", true);
+        result.PutInt("maximumEvidenceCount", trainer.MaxEvidenceCount());
+        result.PutInt("evidenceCount", trainer.Evidence().Count);
+        result.PutInt("repeatFinishes", 16);
+        result.Put("versions", KnowledgeRevisionChecks.Integers(KnowledgeRevisionChecks.Counters(trainer, false)));
+        result.Put("attempts", KnowledgeRevisionChecks.Integers(KnowledgeRevisionChecks.Counters(trainer, true)));
+        result.Put("rounds", rounds);
+        result.Put("serving", KnowledgeRevisionChecks.ModelJson(trainer.Model()));
+        result.Put("stored", KnowledgeRevisionChecks.ModelJson(trainer.StoredModel()));
+        return result;
+    }
+}

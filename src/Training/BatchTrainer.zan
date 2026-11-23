@@ -1,0 +1,40 @@
+using System;
+using System.Collections.Generic;
+using Growth.Core;
+using Growth.Models;
+
+namespace Growth.Training;
+
+public class BatchTrainer {
+    public static List<Sample> WithReplay(List<Sample> current, ReplayBuffer replay, Random random) {
+        Numeric.Require(current.Count > 0 && current.Count % 2 == 0, "Replay requires a nonempty even batch");
+        List<Sample> selected = new List<Sample>();
+        int currentCount = replay.Count() > 0 ? current.Count / 2 : current.Count;
+        for (int i = 0; i < current.Count; i = i + 1) {
+            Sample sample = current[i];
+            if (i >= currentCount) {
+                sample = replay.Draw(random);
+            }
+            selected.Add(sample);
+        }
+        return selected;
+    }
+
+    public static double Update(NeuralModel model, List<Sample> batch, double learningRate, TrainingProgress progress) {
+        return BatchTrainer.Update(model, batch, learningRate, progress, new SgdOptimizer());
+    }
+
+    public static double Update(NeuralModel model, List<Sample> batch, double learningRate, TrainingProgress progress, IGradientOptimizer optimizer) {
+        Numeric.Require(batch.Count > 0, "Empty training batch");
+        model.ClearGradient();
+        double loss = 0.0;
+        for (int i = 0; i < batch.Count; i = i + 1) {
+            Sample sample = batch[i];
+            loss = loss + model.Accumulate(sample.input, sample.operation, sample.target);
+        }
+        optimizer.Apply(model, batch.Count, learningRate);
+        progress.optimizerSteps = progress.optimizerSteps + 1;
+        progress.sampleUpdates = progress.sampleUpdates + batch.Count;
+        return loss / (double)batch.Count;
+    }
+}

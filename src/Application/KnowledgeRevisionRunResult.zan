@@ -1,0 +1,11 @@
+using System.Collections.Generic;
+
+namespace Growth.Application;
+
+public class KnowledgeRevisionRunResult {
+    public string id;
+    public int seed;
+    public string order;
+    public int oracleQueries;
+    public List<KnowledgeRevisionRoundResult> rounds;
+}

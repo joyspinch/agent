@@ -1,0 +1,15 @@
+using Growth.Core;
+
+namespace Growth.Infrastructure;
+
+internal class RecordFilterAlias {
+    public readonly string name;
+    public readonly RecordFilter filter;
+    public readonly int[] order;
+
+    public RecordFilterAlias(string name, RecordFilter filter, int[] order) {
+        this.name = name;
+        this.filter = filter;
+        this.order = order;
+    }
+}

@@ -1,0 +1,43 @@
+using Growth.Core;
+using Growth.Models;
+
+namespace Growth.Infrastructure;
+
+internal class RequirementIndexPredictor : RequirementPredictor {
+    private RequirementIndexReader reader;
+    private GrammarRule addition;
+    private string anchor;
+
+    public RequirementIndexPredictor(RequirementIndexReader reader, GrammarRule addition = null) {
+        this.reader = reader;
+        this.addition = addition;
+        if (addition != null) { this.anchor = RequirementIndexFile.SingleDeltaAnchor(addition); }
+    }
+
+    public override RequirementPrediction Predict(string text) {
+        RequirementIndexSelection selection;
+        return this.Predict(text, out selection);
+    }
+
+    public override RequirementAlternatives PredictBound(string[] words, int[] ports) {
+        Numeric.Require(words != null && ports != null && words.Length == ports.Length, "Mismatched requirement operand bindings");
+        string[] query = new string[words.Length];
+        for (int i = 0; i < words.Length; i = i + 1) { query[i] = ports[i] < 0 ? words[i] : "{0}"; }
+        RequirementIndexSelection selection = this.reader.Read(query);
+        if (selection.exhausted) { return new RequirementAlternatives(true, new RequirementExpression[0]); }
+        GrammarRule[] rules = selection.rules;
+        if (this.addition != null && System.Array.IndexOf(query, this.anchor) >= 0) {
+            rules = new GrammarRule[selection.rules.Length + 1];
+            for (int i = 0; i < selection.rules.Length; i = i + 1) { rules[i] = selection.rules[i]; }
+            rules[selection.rules.Length] = this.addition;
+        }
+        return CompositionalStudent.PredictBoundRules(rules, words, ports);
+    }
+
+    public RequirementPrediction Predict(string text, out RequirementIndexSelection selection) {
+        string[] words = RequirementTokens.Split(text);
+        selection = this.reader.Read(words);
+        if (selection.exhausted) { return new RequirementPrediction(3, null, 0, 0); }
+        return CompositionalStudent.PredictRules(selection.rules, words);
+    }
+}

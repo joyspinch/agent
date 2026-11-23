@@ -1,0 +1,12 @@
+using Growth.Evaluation;
+
+namespace Growth.Application;
+
+public class ModelMeasurement {
+    public string mode;
+    public EvaluationResult evaluation;
+    public int optimizerSteps;
+    public int sampleUpdates;
+    public int memoryQueries;
+    public int memoryHits;
+}

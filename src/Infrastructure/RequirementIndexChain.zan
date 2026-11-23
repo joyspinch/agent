@@ -1,0 +1,62 @@
+using System;
+using System.IO;
+using Growth.Core;
+
+namespace Growth.Infrastructure;
+
+internal class RequirementIndexChain {
+    internal const string PendingAncestor = ".ancestor.pending";
+
+    public static string ParentPath(string directory, string digest) {
+        RequirementIndexFormat.ValidateDigest(digest);
+        return Path.Combine(directory, "requirement-" + digest + ".rgi");
+    }
+
+    internal static void Install(string sourceDirectory, string digest, string firstPath, string destination, string staging,
+    string reusableDirectory = null) {
+        for (int depth = 0; digest != null; depth = depth + 1) {
+            Numeric.Require(depth < RequirementIndexFormat.MaximumDeltaDepth, "Requirement index chain exceeds eight deltas");
+            string path = depth == 0 && firstPath != null ? firstPath : RequirementIndexChain.ParentPath(sourceDirectory, digest);
+            TaskSnapshotFiles.RequireRegular(path);
+            byte[] bytes = RequirementIndexReader.ReadPublicationBytes(path);
+            Numeric.Require(TaskSnapshotFiles.Digest(bytes) == digest, "Requirement index ancestor SHA-256 mismatch");
+            string installed = RequirementIndexChain.ParentPath(destination, digest);
+            if (!File.Exists(installed)) {
+                Numeric.Require(!Directory.Exists(installed) && !File.IsReparsePoint(installed), "Invalid requirement index ancestor slot");
+                string reusable = reusableDirectory == null ? null : RequirementIndexChain.ParentPath(reusableDirectory, digest);
+                if (sourceDirectory == staging && firstPath == null) {
+                    RequirementIndexChain.LinkNew(installed, path);
+                } else if (reusable != null && File.Exists(reusable)) {
+                    TaskSnapshotFiles.RequireRegular(reusable);
+                    RequirementIndexChain.LinkNew(installed, reusable);
+                } else {
+                    string pending = Path.Combine(staging, RequirementIndexChain.PendingAncestor);
+                    Numeric.Require(!File.Exists(pending) && !Directory.Exists(pending) && !File.IsReparsePoint(pending),
+                    "Invalid requirement index ancestor staging slot");
+                    try {
+                        TaskSnapshotFiles.Write(pending, bytes);
+                        RequirementIndexChain.LinkNew(installed, pending);
+                    } finally {
+                        if (File.Exists(pending)) { File.Delete(pending); }
+                    }
+                }
+            }
+            TaskSnapshotFiles.RequireRegular(installed);
+            Numeric.Require(TaskSnapshotFiles.Digest(RequirementIndexReader.ReadPublicationBytes(installed)) == digest,
+            "Stored requirement index ancestor SHA-256 mismatch");
+            digest = RequirementIndexFile.ParentDigest(bytes);
+        }
+        TaskSnapshotFiles.SyncDirectory(destination);
+    }
+
+    internal static void LinkNew(string destination, string source) {
+        Numeric.Require(File.CreateHardLink(destination, source) || File.Exists(destination), "Could not install requirement index ancestor");
+    }
+
+    internal static void RemoveStagedFiles(string staging) {
+        // This directory is created for a single publication and holds only its staged files.
+        foreach (string path in Directory.GetFiles(staging)) {
+            File.Delete(path);
+        }
+    }
+}

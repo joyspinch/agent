@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "values": [8, 4, 4, 8, 8, -2, 0, -2, 0, 7],
+  "cases": [
+    {"id":"second", "clause":"Keep the second occurrence of each value", "rank":2, "maximum":16, "budget":0, "counter":"scan", "expected":[4,8,-2,0]},
+    {"id":"second-paraphrase", "clause":"For each value retain its 2nd occurrence", "rank":2, "maximum":16, "budget":0, "counter":"scan", "expected":[4,8,-2,0]},
+    {"id":"third", "clause":"Preserve each value at its third occurrence", "rank":3, "maximum":16, "budget":0, "counter":"scan", "target":"Zan", "expected":[8]},
+    {"id":"second-table", "clause":"Keep each value at its 2nd occurrence", "rank":2, "maximum":66, "budget":2048, "counter":"byte-table", "expected":[4,8,-2,0]},
+    {"id":"second-table-zan", "clause":"For each value keep the second occurrence", "rank":2, "maximum":66, "budget":2048, "counter":"byte-table", "target":"Zan", "expected":[4,8,-2,0]},
+    {"id":"second-scan-limit", "clause":"Keep each value at its 2nd occurrence", "rank":2, "maximum":65, "budget":2048, "counter":"scan", "expected":[4,8,-2,0]},
+    {"id":"positive-third", "clause":"For each value keep the third occurrence", "sign":"positive", "rank":3, "maximum":100, "budget":2047, "counter":"scan", "target":"Zan", "output":"count", "expected":[8]},
+    {"id":"negative-second-table", "clause":"Keep the second occurrence of each value", "sign":"negative", "rank":2, "maximum":100, "budget":2048, "counter":"byte-table", "target":"Zan", "output":"count", "expected":[-2]},
+    {"id":"eleventh", "clause":"Keep the 11th occurrence of each value", "rank":11, "maximum":16, "budget":4096, "counter":"scan", "expected":[]},
+    {"id":"saturated", "clause":"Keep each value at its 254th occurrence", "rank":254, "maximum":1024, "budget":2048, "counter":"byte-table", "target":"Zan", "expected":[]},
+    {"id":"outside-byte-counter", "clause":"Keep each value at its 255th occurrence", "rank":255, "maximum":1024, "budget":4096, "counter":"scan", "expected":[]},
+    {"id":"max-rank", "clause":"Keep the 2048th occurrence of each value", "rank":2048, "maximum":2048, "budget":4096, "counter":"scan", "expected":[]},
+    {"id":"unreachable-rank", "clause":"Keep the 11th occurrence of each value", "rank":11, "maximum":10, "budget":0, "counter":"scan", "expected":[]},
+    {"id":"repeated-equivalent", "clause":"Keep the second occurrence of each value. For each value retain its 2nd occurrence", "rank":2, "maximum":16, "budget":0, "counter":"scan", "expected":[4,8,-2,0]},
+    {"id":"different-ranks", "clause":"Keep the second occurrence of each value. Keep the third occurrence of each value", "status":2, "detail":"Conflicting clauses for stable uniqueness"},
+    {"id":"conflict-last", "clause":"Keep the second occurrence of each value. Keep the last occurrence of each value", "status":2, "detail":"Conflicting clauses for stable uniqueness"},
+    {"id":"mixed-count-scope", "clause":"Keep the second occurrence of each value. Keep values that occur exactly twice", "status":2, "detail":"Conflicting clauses for count scope"},
+    {"id":"bad-ordinal-suffix", "clause":"Keep the 11st occurrence of each value", "status":1, "detail":"Unsupported clause: keep the 11st occurrence of each value"},
+    {"id":"above-rank-limit", "clause":"Keep the 2049th occurrence of each value", "status":1, "detail":"Out of range for stable uniqueness: keep the 2049th occurrence of each value"},
+    {"id":"zero-rank", "clause":"Keep the 0th occurrence of each value", "status":1, "detail":"Out of range for stable uniqueness: keep the 0th occurrence of each value"}
+  ]
+}

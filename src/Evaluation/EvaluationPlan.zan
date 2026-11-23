@@ -1,0 +1,15 @@
+namespace Growth.Evaluation;
+
+public class EvaluationPlan {
+    public int evaluationGridSize;
+    public int maximumCompositionLength;
+    public int compositionsPerLength;
+    public double successTolerance;
+
+    public EvaluationPlan(int evaluationGridSize, int maximumCompositionLength, int compositionsPerLength, double successTolerance) {
+        this.evaluationGridSize = evaluationGridSize;
+        this.maximumCompositionLength = maximumCompositionLength;
+        this.compositionsPerLength = compositionsPerLength;
+        this.successTolerance = successTolerance;
+    }
+}

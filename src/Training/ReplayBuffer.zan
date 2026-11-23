@@ -1,0 +1,140 @@
+using System;
+using System.Collections.Generic;
+
+using Growth.Core;
+
+namespace Growth.Training;
+
+public class ReplayBuffer {
+    private int capacity;
+    private List<ReplayItem> items;
+    private Dictionary<int, ReplayItem> byKey;
+    private int[] counts;
+    private int[] active;
+    private int cursor;
+    private int observations;
+    private int duplicates;
+    private int evictions;
+    private int conflicts;
+
+    public ReplayBuffer(int capacity) {
+        Numeric.Require(capacity >= TransitionSpace.OperationCount, "Replay capacity too small");
+        this.capacity = capacity;
+        this.items = new List<ReplayItem>();
+        this.byKey = new Dictionary<int, ReplayItem>();
+        this.counts = new int[TransitionSpace.OperationCount];
+        this.active = new int[TransitionSpace.OperationCount];
+    }
+
+    public static int Key(Sample sample) {
+        Numeric.Require(sample.gridIndex >= 0 && sample.gridIndex < 1024, "Invalid training key");
+        Numeric.Require(sample.operation >= 0 && sample.operation < TransitionSpace.OperationCount, "Invalid replay operation");
+        return sample.operation * 1024 + sample.gridIndex;
+    }
+
+    public void Observe(Sample sample) {
+        this.observations = this.observations + 1;
+        int key = ReplayBuffer.Key(sample);
+        if (this.byKey.ContainsKey(key)) {
+            ReplayItem existing = this.byKey[key];
+            if (existing.sample.input != sample.input || existing.sample.target != sample.target) {
+                this.conflicts = this.conflicts + 1;
+                throw new ArgumentException("Conflicting evidence for an existing training key");
+            }
+            this.duplicates = this.duplicates + 1;
+            return;
+        }
+        this.active[sample.operation] = 1;
+        int activeCount = 0;
+        for (int i = 0; i < this.active.Length; i = i + 1) {
+            activeCount = activeCount + this.active[i];
+        }
+        int quota = this.capacity / activeCount;
+        if (this.items.Count < this.capacity) {
+            ReplayItem added = new ReplayItem(sample, this.items.Count);
+            this.items.Add(added);
+            this.byKey.Add(key, added);
+            this.counts[sample.operation] = this.counts[sample.operation] + 1;
+            return;
+        }
+        int victimOperation = sample.operation;
+        if (this.counts[sample.operation] < quota) {
+            int largestCount = -1;
+            for (int i = 0; i < this.counts.Length; i = i + 1) {
+                if (this.counts[i] > largestCount) {
+                    largestCount = this.counts[i];
+                    victimOperation = i;
+                }
+            }
+        }
+        for (int scan = 0; scan < this.items.Count; scan = scan + 1) {
+            int slot = (this.cursor + scan) % this.items.Count;
+            ReplayItem victim = this.items[slot];
+            if (victim.sample.operation == victimOperation) {
+                int oldOperation = victim.sample.operation;
+                this.byKey.Remove(ReplayBuffer.Key(victim.sample));
+                this.counts[oldOperation] = this.counts[oldOperation] - 1;
+                victim.sample = sample;
+                this.byKey.Add(key, victim);
+                this.counts[sample.operation] = this.counts[sample.operation] + 1;
+                this.cursor = (slot + 1) % this.items.Count;
+                this.evictions = this.evictions + 1;
+                return;
+            }
+        }
+        throw new InvalidOperationException("Replay replacement invariant failed");
+    }
+
+    public Sample Draw(Random random) {
+        Numeric.Require(this.items.Count > 0, "Cannot sample empty replay");
+        ReplayItem item = this.items[random.NextBelow(this.items.Count)];
+        return item.sample;
+    }
+
+    public int Count() { return this.items.Count; }
+
+    public ReplayStatistics Statistics() {
+        ReplayStatistics result = new ReplayStatistics();
+        result.capacity = this.capacity;
+        result.count = this.items.Count;
+        result.duplicates = this.duplicates;
+        result.evictions = this.evictions;
+        result.conflicts = this.conflicts;
+        result.observations = this.observations;
+        result.perOperation = new int[TransitionSpace.OperationCount];
+        for (int i = 0; i < this.counts.Length; i = i + 1) {
+            result.perOperation[i] = this.counts[i];
+        }
+        return result;
+    }
+
+    public List<Sample> Snapshot() {
+        List<Sample> result = new List<Sample>();
+        for (int i = 0; i < this.items.Count; i = i + 1) {
+            Sample sample = this.items[i].sample;
+            result.Add(new Sample(sample.operation, sample.gridIndex, sample.input, sample.target));
+        }
+        return result;
+    }
+
+    public void Check() {
+        Numeric.Require(this.items.Count <= this.capacity, "Replay exceeds capacity");
+        Numeric.Require(this.items.Count == this.byKey.Count, "Replay index size mismatch");
+        int total = 0;
+        for (int operation = 0; operation < this.counts.Length; operation = operation + 1) {
+            int observed = 0;
+            for (int i = 0; i < this.items.Count; i = i + 1) {
+                ReplayItem item = this.items[i];
+                Numeric.Require(item.slot == i, "Replay slot mismatch");
+                ReplayItem indexed = this.byKey[ReplayBuffer.Key(item.sample)];
+                Numeric.Require(indexed == item, "Replay index mismatch");
+                if (item.sample.operation == operation) {
+                    observed = observed + 1;
+                }
+            }
+            Numeric.Require(observed == this.counts[operation], "Replay stratum mismatch");
+            total = total + observed;
+        }
+        Numeric.Require(total == this.items.Count, "Replay total mismatch");
+    }
+}

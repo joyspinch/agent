@@ -1,0 +1,95 @@
+using System;
+using System.Collections.Generic;
+
+namespace Growth.Core;
+
+public class RequirementExpression {
+    public string key;
+    public int type;
+    public int nodeCount;
+    private int action;
+    private RequirementExpression left;
+    private RequirementExpression right;
+
+    private RequirementExpression(int action, int type, RequirementExpression left, RequirementExpression right) {
+        this.action = action;
+        this.type = type;
+        this.left = left;
+        this.right = right;
+        this.nodeCount = 1;
+        if (action == -1) { this.key = "x"; }
+        else if (action == -2) { this.key = "y"; }
+        else if (action == -3) { this.key = "values"; }
+        else {
+            this.nodeCount = this.nodeCount + left.nodeCount;
+            this.key = Convert.ToString(action) + "(" + left.key;
+            if (right != null) {
+                this.nodeCount = this.nodeCount + right.nodeCount;
+                this.key = this.key + "," + right.key;
+            }
+            this.key = this.key + ")";
+        }
+    }
+
+    public static RequirementExpression Leaf(int action) {
+        Numeric.Require(action >= -3 && action <= -1, "Invalid requirement symbol");
+        return new RequirementExpression(action, action == -3 ? 1 : 0, null, null);
+    }
+
+    public static RequirementExpression Apply(int action, RequirementExpression left, RequirementExpression right) {
+        Numeric.Require(left != null, "Missing requirement operand");
+        if (action == -4) {
+            Numeric.Require(right == null, "Identity has one operand");
+            return left;
+        }
+        int bank = ProgramOperations.Bank(action);
+        int rightType = right == null ? -1 : right.type;
+        int outputType = bank == 2 ? 1 : 0;
+        Numeric.Require(ProgramOperations.BankFor(left.type, rightType, outputType) == bank,
+        "Requirement operation types do not match");
+        return new RequirementExpression(action, outputType, left, right);
+    }
+
+    internal int Action() { return this.action; }
+    internal RequirementExpression Left() { return this.left; }
+    internal RequirementExpression Right() { return this.right; }
+
+    public int FragmentConsumers(RequirementMethodTerm term, int slotCount) {
+        return this.FragmentConsumers(term, new RequirementExpression[slotCount], 0);
+    }
+
+    private int FragmentConsumers(RequirementMethodTerm term, RequirementExpression[] operands, int consumer) {
+        if (this.action < 0) { return 0; }
+        int consumers = this.left.FragmentConsumers(term, operands, 1 << this.action);
+        if (this.right != null) { consumers = consumers | this.right.FragmentConsumers(term, operands, 1 << this.action); }
+        if (consumer == 0) { return consumers; }
+        for (int i = 0; i < operands.Length; i = i + 1) { operands[i] = null; }
+        if (term.MatchFragment(this, operands) && (operands.Length == 1 || operands[0].key != operands[1].key)) {
+            consumers = consumers | consumer;
+        }
+        return consumers;
+    }
+
+    private int Append(List<ProgramNode> nodes, List<int> actions) {
+        int first = -1;
+        int second = -1;
+        if (this.left != null) { first = this.left.Append(nodes, actions); }
+        if (this.right != null) { second = this.right.Append(nodes, actions); }
+        int kind = 4;
+        if (this.action < 0) { kind = -this.action - 1; }
+        nodes.Add(new ProgramNode(kind, this.type, first, second, 0, this.action < 0 ? "" : "derived operation"));
+        actions.Add(this.action < 0 ? -1 : this.action);
+        return nodes.Count - 1;
+    }
+
+    public StructuredProgram BuildProgram() {
+        Numeric.Require(this.nodeCount <= 64, "Requirement program exceeds 64 nodes");
+        List<ProgramNode> nodes = new List<ProgramNode>();
+        List<int> actions = new List<int>();
+        this.Append(nodes, actions);
+        ProgramNode[] graphNodes = new ProgramNode[nodes.Count];
+        int[] graphActions = new int[actions.Count];
+        for (int i = 0; i < nodes.Count; i = i + 1) { graphNodes[i] = nodes[i]; graphActions[i] = actions[i]; }
+        return new StructuredProgram(new ProgramGraph(graphNodes), graphActions);
+    }
+}

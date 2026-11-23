@@ -1,0 +1,12 @@
+using Growth.Models;
+
+namespace Growth.Training;
+
+public class SgdOptimizer : IGradientOptimizer {
+    public string Name() { return "sgd"; }
+    public int StateBytes() { return 0; }
+
+    public void Apply(NeuralModel model, int count, double learningRate) {
+        model.Apply(count, learningRate);
+    }
+}

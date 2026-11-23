@@ -1,0 +1,75 @@
+using System.Collections.Generic;
+using Growth.Core;
+using Growth.Models;
+using Growth.Training;
+using Growth.Tasks;
+using Growth.Evaluation;
+
+namespace Growth.Application;
+
+public class RequirementExperimentResult {
+    public RequirementEvaluationResult baseline;
+    public RequirementEvaluationResult memorization;
+    public RequirementEvaluationResult learned;
+    public int ruleCount;
+    public int demonstrationCount;
+    public int exactOverlap;
+    public CompositionalStudent learner;
+}
+
+public class RequirementExperiment {
+    private static void CheckRules(GrammarRule[] before, GrammarRule[] after) {
+        Numeric.Require(before != null && after != null && before.Length == after.Length,
+        "Requirement evaluation changed rule count");
+        for (int i = 0; i < before.Length; i = i + 1) {
+            Numeric.Require(before[i].Signature() == after[i].Signature(), "Requirement evaluation changed a learned rule");
+        }
+    }
+
+    public static RequirementEvaluationResult Measure(CompositionalStudent student) {
+        return RequirementExperiment.MeasureOn(student, RequirementTasks.All());
+    }
+
+    public static RequirementEvaluationResult MeasureOn(CompositionalStudent student, List<RequirementTask> tasks) {
+        GrammarRule[] before = student.Snapshot();
+        RequirementEvaluationResult result = RequirementEvaluation.RunOn(student, tasks);
+        RequirementExperiment.CheckRules(before, student.Snapshot());
+        return result;
+    }
+
+    public static RequirementExperimentResult Run(RequirementLesson[] lessons) {
+        Numeric.Require(lessons != null, "Missing requirement course");
+        // The task suite is fixed independently of this course and is never passed to the trainer.
+        List<RequirementTask> tasks = RequirementTasks.All();
+        CompositionalStudent learner = RequirementTrainer.Learn(lessons);
+        Numeric.Require(learner != null, "Requirement trainer returned no student");
+        RequirementDemonstration[] demonstrations = RequirementTrainer.Demonstrations(lessons);
+        Numeric.Require(demonstrations != null && demonstrations.Length == 40,
+        "Requirement course requires 40 memorization demonstrations");
+        RequirementExperimentResult result = new RequirementExperimentResult();
+        result.learner = learner;
+        result.ruleCount = learner.Snapshot().Length;
+        result.demonstrationCount = demonstrations.Length;
+        Numeric.Require(result.ruleCount == 40, "Requirement course must learn 40 rules");
+        string[] texts = new string[demonstrations.Length];
+        for (int i = 0; i < demonstrations.Length; i = i + 1) {
+            Numeric.Require(demonstrations[i] != null && demonstrations[i].expression != null,
+            "Invalid requirement course demonstration");
+            texts[i] = RequirementTokens.Normalize(demonstrations[i].text);
+        }
+        // Count each evaluation text once, including any overlap that conflicts in meaning.
+        for (int task = 0; task < tasks.Count; task = task + 1) {
+            string text = RequirementTokens.Normalize(tasks[task].text);
+            for (int demonstration = 0; demonstration < texts.Length; demonstration = demonstration + 1) {
+                if (text == texts[demonstration]) {
+                    result.exactOverlap = result.exactOverlap + 1;
+                    break;
+                }
+            }
+        }
+        result.baseline = RequirementExperiment.Measure(new CompositionalStudent());
+        result.memorization = RequirementEvaluation.RunMemorization(demonstrations);
+        result.learned = RequirementExperiment.Measure(learner);
+        return result;
+    }
+}

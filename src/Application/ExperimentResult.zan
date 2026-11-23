@@ -1,0 +1,8 @@
+using System.Collections.Generic;
+
+namespace Growth.Application;
+
+public class ExperimentResult {
+    public string experiment;
+    public List<RunResult> runs;
+}

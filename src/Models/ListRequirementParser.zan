@@ -1,0 +1,411 @@
+using System.Collections.Generic;
+using Growth.Core;
+
+namespace Growth.Models;
+
+public class ListRequirementParse {
+    public int status;
+    public ListRequirement requirement;
+    public string detail;
+    public string clarification;
+
+    public ListRequirementParse(int status, ListRequirement requirement, string detail, string clarification = "unresolved") {
+        this.status = status;
+        this.requirement = requirement;
+        this.detail = detail;
+        this.clarification = clarification;
+    }
+}
+
+public class ListRequirementParser {
+    private const int InputDimension = 0;
+    private const int UniquenessDimension = 1;
+    private const int FilterDimension = 2;
+    private const int OutputDimension = 3;
+    private const int MaxItemsDimension = 4;
+    private const int WorkspaceDimension = 5;
+    private const int TargetDimension = 6;
+    private const int NoMatch = -1;
+    private const int OutsideRange = -2;
+
+    private static bool IsClauseBoundary(int code) {
+        return code == '.' || code == ';' || code == '\r' || code == '\n';
+    }
+
+    private static bool IsInputDeclaration(string clause) {
+        return clause == "input integer list" || clause == "input is an integer list" || clause == "given a list of integers";
+    }
+
+    public static bool SplitTask(string text, out string selection, out string calculation) {
+        const string continuation = "then compute";
+        bool list = false;
+        bool trailingClause = false;
+        int calculationStart = -1;
+        selection = text;
+        calculation = "";
+        int start = 0;
+        for (int i = 0; i <= text.Length; i = i + 1) {
+            if (i < text.Length && !ListRequirementParser.IsClauseBoundary(text[i] & 255)) { continue; }
+            int clauseStart = start;
+            string clause = ListRequirementParser.NormalizeClause(text, start, i);
+            start = i + 1;
+            if (clause == "") { continue; }
+            if (ListRequirementParser.IsInputDeclaration(clause)) { list = true; }
+            if (calculationStart >= 0) { trailingClause = true; }
+            else if (clause == continuation || clause.StartsWith(continuation + " ")) {
+                calculationStart = clauseStart;
+                if (clause.Length > continuation.Length) {
+                    calculation = clause.Substring(continuation.Length + 1);
+                }
+            }
+        }
+        if (!list) {
+            calculation = "";
+            return false;
+        }
+        if (calculationStart >= 0) {
+            Numeric.Require(!trailingClause && calculation.Length > 0,
+            "List calculation requires one nonempty final 'Then compute' clause");
+            selection = text.Substring(0, calculationStart);
+        }
+        return true;
+    }
+
+    public static ListRequirementParse Parse(string text) {
+        Numeric.Require(text != null && text.Length <= 1536, "List requirement text must be at most 1536 bytes");
+        return ListRequirementParser.ParseClauses(ListRequirementParser.Clauses(text, true), false);
+    }
+
+    internal static bool IsOutputClause(string clause) {
+        int dimension;
+        int value = ListRequirementParser.ReadClause(clause, out dimension);
+        return value >= 0 && dimension == ListRequirementParser.OutputDimension;
+    }
+
+    internal static bool IsListClause(string clause) {
+        int dimension;
+        return ListRequirementParser.RangeText(clause) != null || ListRequirementParser.FrequencyText(clause) != null
+        || ListRequirementParser.ReadClause(clause, out dimension) != ListRequirementParser.NoMatch;
+    }
+
+    internal static ListRequirementParse ParseClauses(string[] clauses, bool inferDefaults) {
+        string[] dimensions = new string[]{ "integer list input", "stable uniqueness", "filter", "output",
+        "input item limit", "workspace byte limit", "target" };
+        int[] assigned = new int[dimensions.Length];
+        for (int i = 0; i < assigned.Length; i = i + 1) { assigned[i] = ListRequirementParser.NoMatch; }
+
+        string unsupported = "";
+        string conflict = "";
+        ListFrequency frequency = null;
+        ListValueRange range = null;
+        for (int i = 0; i < clauses.Length; i = i + 1) {
+            string clause = clauses[i];
+            string rangeText = inferDefaults ? ListRequirementParser.RangeText(clause) : null;
+            if (rangeText != null) {
+                ListValueRange candidate = ListRequirementParser.ReadRange(rangeText);
+                if (candidate == null) {
+                    if (unsupported == "") { unsupported = "Invalid closed list value range"; }
+                } else if (range == null) { range = candidate; }
+                else if ((range.Minimum() != candidate.Minimum() || range.Maximum() != candidate.Maximum()) && conflict == "") {
+                    conflict = "Conflicting clauses for list value range";
+                }
+                continue;
+            }
+
+            string frequencyText = ListRequirementParser.FrequencyText(clause);
+            if (frequencyText != null) {
+                ListFrequency candidate = ListRequirementParser.ReadFrequency(frequencyText);
+                if (candidate == null) {
+                    if (unsupported == "") { unsupported = "Unsupported frequency clause: " + clause; }
+                } else if (frequency == null) {
+                    frequency = candidate;
+                } else if ((frequency.Minimum() != candidate.Minimum() || frequency.Maximum() != candidate.Maximum())
+                && conflict == "") {
+                    conflict = "Conflicting clauses for frequency";
+                }
+                continue;
+            }
+
+            int dimension = 0;
+            int value = ListRequirementParser.ReadClause(clause, out dimension);
+            if (value == ListRequirementParser.NoMatch) {
+                if (unsupported == "") { unsupported = "Unsupported clause: " + clause; }
+            } else if (value == ListRequirementParser.OutsideRange) {
+                if (unsupported == "") { unsupported = "Out of range for " + dimensions[dimension] + ": " + clause; }
+            } else if (assigned[dimension] == ListRequirementParser.NoMatch) {
+                assigned[dimension] = value;
+            } else if (assigned[dimension] != value && conflict == "") {
+                conflict = "Conflicting clauses for " + dimensions[dimension];
+            }
+        }
+
+        if (conflict != "") { return new ListRequirementParse(2, null, conflict, "conflict"); }
+        int occurrence = assigned[ListRequirementParser.UniquenessDimension];
+        if (occurrence >= 2) {
+            if (frequency != null) { return new ListRequirementParse(2, null, "Conflicting clauses for count scope", "conflict"); }
+            frequency = new ListFrequency(occurrence, occurrence, ListCountScope.Prefix);
+            assigned[ListRequirementParser.UniquenessDimension] = ListRequirement.FirstOccurrence;
+        }
+        if (unsupported != "") { return new ListRequirementParse(1, null, unsupported); }
+        if (frequency != null) {
+            if (assigned[ListRequirementParser.FilterDimension] == ListRequirementParser.NoMatch) {
+                assigned[ListRequirementParser.FilterDimension] = 0;
+            }
+            if (assigned[ListRequirementParser.UniquenessDimension] == ListRequirementParser.NoMatch) {
+                assigned[ListRequirementParser.UniquenessDimension] = ListRequirement.FirstOccurrence;
+            }
+        }
+        if (inferDefaults) {
+            int[] defaults = new int[]{ 0, ListRequirement.AllOccurrences, 0, 0, ListRequirement.MaximumItems, 0, 0 };
+            for (int i = 0; i < assigned.Length; i = i + 1) {
+                if (assigned[i] == ListRequirementParser.NoMatch) { assigned[i] = defaults[i]; }
+            }
+        }
+        string missing = "";
+        for (int i = 0; i < assigned.Length; i = i + 1) {
+            if (assigned[i] != ListRequirementParser.NoMatch) { continue; }
+            if (missing != "") { missing = missing + ", "; }
+            missing = missing + dimensions[i];
+        }
+        if (missing != "") { return new ListRequirementParse(1, null, "Missing clauses for " + missing, "missing"); }
+
+        ListRequirement requirement = new ListRequirement(assigned[ListRequirementParser.FilterDimension],
+        assigned[ListRequirementParser.OutputDimension], assigned[ListRequirementParser.MaxItemsDimension],
+        assigned[ListRequirementParser.WorkspaceDimension], assigned[ListRequirementParser.TargetDimension],
+        assigned[ListRequirementParser.UniquenessDimension], frequency, range);
+        return new ListRequirementParse(0, requirement, "");
+    }
+
+    internal static string[] Clauses(string text, bool legacy) {
+        List<string> clauses = new List<string>();
+        int start = 0;
+        for (int i = 0; i <= text.Length; i = i + 1) {
+            if (i < text.Length && !ListRequirementParser.IsClauseBoundary(text[i] & 255)) {
+                int code = text[i] & 255;
+                bool word = (code >= 'a' && code <= 'z') || (code >= 'A' && code <= 'Z');
+                bool digit = code >= '0' && code <= '9';
+                Numeric.Require(word || digit || code == ' ' || code == '\t' || code == '-' || code == '(' || code == ')'
+                || (!legacy && code == ','), legacy
+                ? "List requirement permits ASCII words, numbers, whitespace, periods, semicolons and parentheses"
+                : "Invalid character in task requirement text");
+                continue;
+            }
+            string clause = ListRequirementParser.NormalizeClause(text, start, i);
+            start = i + 1;
+            if (clause != "") { clauses.Add(clause); }
+        }
+        return clauses.ToArray();
+    }
+
+    private static string RangeText(string clause) {
+        const string prefix = "keep values between ";
+        return clause.StartsWith(prefix) ? clause.Substring(prefix.Length) : null;
+    }
+
+    private static ListValueRange ReadRange(string text) {
+        int separator = text.IndexOf(" and ");
+        if (separator < 0) { return null; }
+        // Parse magnitude with a sentinel outside the supported negative domain.
+        int minimum = ListRequirementParser.ReadBound(text.Substring(0, separator), "", "", -1024, 1023, -1025);
+        int maximum = ListRequirementParser.ReadBound(text.Substring(separator + 5), "", "", -1024, 1023, -1025);
+        if (minimum < ListPlan.MinimumValue || maximum < minimum) { return null; }
+        return new ListValueRange(minimum, maximum);
+    }
+
+    private static string FrequencyText(string clause) {
+        const string values = "keep values that occur ";
+        const string items = "keep items that appear ";
+        if (clause.StartsWith(values)) { return clause.Substring(values.Length); }
+        if (clause.StartsWith(items)) { return clause.Substring(items.Length); }
+        return null;
+    }
+
+    private static ListFrequency ReadFrequency(string text) {
+        const string exactly = "exactly ";
+        const string atLeast = "at least ";
+        const string atMost = "at most ";
+        string prefix = "";
+        if (text.StartsWith(exactly)) { prefix = exactly; }
+        else if (text.StartsWith(atLeast)) { prefix = atLeast; }
+        else if (text.StartsWith(atMost)) { prefix = atMost; }
+        if (prefix == "") { return null; }
+
+        string count = text.Substring(prefix.Length);
+        int bound;
+        if (count == "once") { bound = 1; }
+        else if (count == "twice") { bound = 2; }
+        else {
+            string suffix = count.EndsWith(" time") ? " time" : " times";
+            bound = ListRequirementParser.ReadBound(count, "", suffix, 1, ListRequirement.MaximumItems);
+            if (bound < 1 || (bound == 1) != (suffix == " time")) { return null; }
+        }
+        int minimum = prefix == atMost ? 1 : bound;
+        int maximum = prefix == atLeast ? ListRequirement.MaximumItems : bound;
+        return new ListFrequency(minimum, maximum);
+    }
+
+    private static string NormalizeClause(string text, int start, int end) {
+        string normalized = "";
+        int wordStart = start;
+        for (int i = start; i <= end; i = i + 1) {
+            if (i < end) {
+                int code = text[i] & 255;
+                if (code != ' ' && code != '\t') { continue; }
+            }
+            if (i > wordStart) {
+                if (normalized.Length > 0) { normalized = normalized + " "; }
+                normalized = normalized + text.Substring(wordStart, i - wordStart);
+            }
+            wordStart = i + 1;
+        }
+        return normalized.ToLower();
+    }
+
+    private static int ReadClause(string clause, out int dimension) {
+        dimension = ListRequirementParser.InputDimension;
+        if (ListRequirementParser.IsInputDeclaration(clause)) { return 0; }
+
+        dimension = ListRequirementParser.UniquenessDimension;
+        int occurrence = ListRequirementParser.ReadOccurrence(clause);
+        if (occurrence != ListRequirementParser.NoMatch) { return occurrence; }
+
+        dimension = ListRequirementParser.FilterDimension;
+        if (clause.StartsWith("keep ") || clause.StartsWith("drop ")) { return ListRequirementParser.ReadFilter(clause); }
+
+        dimension = ListRequirementParser.OutputDimension;
+        if (clause.StartsWith("return ") || clause.StartsWith("give ")) {
+            string output = ListRequirementParser.WithoutArticle(clause.Substring(clause.IndexOf(" ") + 1));
+            if (output == "list" || output == "ordered list") { return 0; }
+            if (output == "count" || output == "number of values" || output == "number of distinct values" ||
+            output == "number of unique values") { return 1; }
+            return ListRequirementParser.NoMatch;
+        }
+
+        dimension = ListRequirementParser.TargetDimension;
+        if (clause == "target a portable script") { return 0; }
+        if (clause == "target a native build") { return 1; }
+        if (clause.StartsWith("use ") || clause.StartsWith("emit ") || clause.StartsWith("generate ")) {
+            string target = clause.Substring(clause.IndexOf(" ") + 1);
+            if (target == "python") { return 0; }
+            if (target == "zan") { return 1; }
+        }
+
+        dimension = ListRequirementParser.MaxItemsDimension;
+        if (clause.StartsWith("at most ")) {
+            string suffix = clause.EndsWith(" input items") ? " input items" : " items";
+            return ListRequirementParser.ReadBound(clause, "at most ", suffix, 1, ListRequirement.MaximumItems);
+        }
+        if (clause.StartsWith("limit input to ")) {
+            return ListRequirementParser.ReadBound(clause, "limit input to ", " items", 1, ListRequirement.MaximumItems);
+        }
+
+        dimension = ListRequirementParser.WorkspaceDimension;
+        if (clause.StartsWith("allow ")) {
+            return ListRequirementParser.ReadBound(clause, "allow ", " workspace bytes", 0, ListRequirement.MaximumWorkspaceBytes);
+        }
+        if (clause.StartsWith("workspace limit is ")) {
+            return ListRequirementParser.ReadBound(clause, "workspace limit is ", " bytes", 0, ListRequirement.MaximumWorkspaceBytes);
+        }
+        if (clause.StartsWith("workspace at most ")) {
+            return ListRequirementParser.ReadBound(clause, "workspace at most ", " bytes", 0, ListRequirement.MaximumWorkspaceBytes);
+        }
+        if (clause.StartsWith("use at most ")) {
+            return ListRequirementParser.ReadBound(clause, "use at most ", " bytes of workspace", 0, ListRequirement.MaximumWorkspaceBytes);
+        }
+        return ListRequirementParser.NoMatch;
+    }
+
+    private static string WithoutArticle(string text) {
+        return text.StartsWith("the ") ? text.Substring(4) : text;
+    }
+
+    private static int ReadOccurrence(string clause) {
+        if (clause == "remove duplicates in original order") { return 0; }
+        bool fronted = clause.StartsWith("for each value ");
+        string action = fronted ? clause.Substring("for each value ".Length) : clause;
+        int space = action.IndexOf(" ");
+        if (space < 0) { return ListRequirementParser.NoMatch; }
+        string verb = action.Substring(0, space);
+        if (verb != "keep" && verb != "retain" && verb != "preserve") { return ListRequirementParser.NoMatch; }
+        string rest = action.Substring(space + 1);
+        string suffix = fronted ? " occurrence" : " occurrence of each value";
+        const string postposed = "each value at its ";
+        if (!fronted && rest.StartsWith(postposed)) {
+            rest = rest.Substring(postposed.Length);
+            suffix = " occurrence";
+        } else {
+            rest = ListRequirementParser.WithoutArticle(rest);
+        }
+        if (fronted && rest.StartsWith("its ")) { rest = rest.Substring(4); }
+        if (!rest.EndsWith(suffix) || rest.Length <= suffix.Length) { return ListRequirementParser.NoMatch; }
+        string ordinal = rest.Substring(0, rest.Length - suffix.Length);
+        if (ordinal == "first") { return ListRequirement.FirstOccurrence; }
+        if (ordinal == "last") { return ListRequirement.LastOccurrence; }
+        if (ordinal == "second") { return 2; }
+        if (ordinal == "third") { return 3; }
+        return ListRequirementParser.ReadOrdinal(ordinal);
+    }
+
+    private static int ReadOrdinal(string token) {
+        if (token.Length < 3 || token[0] < '0' || token[0] > '9') { return ListRequirementParser.NoMatch; }
+        string suffix = token.Substring(token.Length - 2);
+        if (suffix != "st" && suffix != "nd" && suffix != "rd" && suffix != "th") { return ListRequirementParser.NoMatch; }
+        int value = ListRequirementParser.ReadBound(token, "", suffix, 1, ListRequirement.MaximumItems);
+        if (value < 1) { return value; }
+        int tail = value % 100;
+        int digit = value % 10;
+        string expected = "th";
+        if (tail < 11 || tail > 13) {
+            if (digit == 1) { expected = "st"; }
+            else if (digit == 2) { expected = "nd"; }
+            else if (digit == 3) { expected = "rd"; }
+        }
+        if (suffix != expected) { return ListRequirementParser.NoMatch; }
+        return value == 1 ? ListRequirement.FirstOccurrence : value;
+    }
+
+    private static int ReadFilter(string clause) {
+        bool drop = clause.StartsWith("drop ");
+        string predicate = clause.Substring(5);
+        const string valuesThatAre = "values that are ";
+        const string itemsThatAre = "items that are ";
+        if (predicate.StartsWith(valuesThatAre)) { predicate = predicate.Substring(valuesThatAre.Length); }
+        else if (predicate.StartsWith(itemsThatAre)) { predicate = predicate.Substring(itemsThatAre.Length); }
+        else if (predicate == "every value") { predicate = "all"; }
+        else if (predicate.EndsWith(" values") || predicate.EndsWith(" items")) {
+            int suffixLength = predicate.EndsWith(" values") ? " values".Length : " items".Length;
+            predicate = predicate.Substring(0, predicate.Length - suffixLength);
+            if (predicate.StartsWith("only ")) { predicate = predicate.Substring(5); }
+        } else if (!(predicate.StartsWith("values ") || predicate.StartsWith("items "))) {
+            return ListRequirementParser.NoMatch;
+        } else {
+            // Legacy postfix comparisons, for example "keep values greater than zero".
+            predicate = predicate.Substring(predicate.IndexOf(" ") + 1);
+        }
+        return new ListSignPredicate(predicate).ReadFilter(drop);
+    }
+
+    private static int ReadBound(string clause, string prefix, string suffix, int minimum, int maximum,
+    int invalid = ListRequirementParser.NoMatch) {
+        int start = prefix.Length;
+        int end = clause.Length - suffix.Length;
+        if (start >= end || !clause.EndsWith(suffix)) { return invalid; }
+        bool negative = (clause[start] & 255) == '-';
+        if (negative) { start = start + 1; }
+        if (start == end) { return invalid; }
+
+        int value = 0;
+        int limit = negative ? -minimum : maximum;
+        for (int i = start; i < end; i = i + 1) {
+            int digit = (clause[i] & 255) - '0';
+            if (digit < 0 || digit > 9) { return invalid; }
+            // Stop accumulating once out of range, but check the rest of the numeric token.
+            if (value <= limit) { value = value * 10 + digit; }
+        }
+        if (negative) { value = -value; }
+        if (value < minimum || value > maximum) {
+            return invalid == ListRequirementParser.NoMatch ? ListRequirementParser.OutsideRange : invalid;
+        }
+        return value;
+    }
+}

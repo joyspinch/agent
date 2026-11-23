@@ -1,0 +1,114 @@
+using System;
+using System.Collections.Generic;
+using Growth.Core;
+
+namespace Growth.Application;
+
+public partial class TaskGraphProgram {
+    public static string ZanFunctions(TaskGraphFunction[] functions, TaskGraphFunction entry, int[] inputTypes) {
+        List<string> helpers = new List<string>();
+        List<string> bodies = new List<string>();
+        foreach (TaskGraphFunction function in functions) {
+            Numeric.Require(function.resultType == 0, "Zan task backend requires an integer result");
+            List<string> parameters = new List<string>();
+            string checks = "";
+            bool exported = function == entry;
+            if (exported) {
+                int slot = 0;
+                for (int p = 0; p < inputTypes.Length; p = p + 1) {
+                    if (inputTypes[p] == TaskGraphProgram.IntervalInput) {
+                        string name = "interval" + Convert.ToString(p);
+                        parameters.Add("int[] " + name);
+                        checks = checks + TaskGraphProgram.ZanIntervalCheck(name, slot);
+                        slot = slot + 2;
+                    } else {
+                        Numeric.Require(inputTypes[p] == 0, "Zan task backend requires integer or interval inputs");
+                        string name = TaskGraphProgram.ParameterName(slot);
+                        parameters.Add("int " + name);
+                        checks = checks + "        TaskFunctionSolution.Checked(" + name + ");\n";
+                        slot = slot + 1;
+                    }
+                }
+            } else {
+                for (int p = 0; p < function.ParameterCount(); p = p + 1) {
+                    Numeric.Require(function.ParameterType(p) == 0, "Zan task backend requires integer subprogram parameters");
+                    parameters.Add("int " + TaskGraphProgram.ParameterName(p));
+                }
+            }
+            string declaration = exported ? "public static int Solve" : "private static int " + TaskGraphProgram.ZanFunctionName(function);
+            string body = "    " + declaration + "(" + string.Join(", ", parameters) + ") {\n" + checks;
+            for (int s = 0; s < function.StageCount(); s = s + 1) {
+                string name = "s" + Convert.ToString(s);
+                body = body + "        int " + name + ";\n"
+                + TaskGraphProgram.ZanAssignment(function.Stage(s), helpers, "        ", name, 0);
+            }
+            bodies.Add(body + "        return " + TaskGraphProgram.ZanExpressionCall(function.Output(), helpers) + ";\n    }\n");
+        }
+        string limit = Convert.ToString(ProgramValue.IntegerLimit);
+        return "using System;\n\npublic class TaskFunctionSolution {\n"
+        + "    private static long Checked(long value) {\n"
+        + "        if (value < -" + limit + "L || value > " + limit + "L) {\n"
+        + "            throw new ArgumentException(\"Program operation result out of range\");\n"
+        + "        }\n        return value;\n    }\n\n"
+        + string.Join("\n", helpers) + "\n" + string.Join("\n", bodies) + "}\n";
+    }
+
+    private static string ZanIntervalCheck(string name, int slot) {
+        string start = TaskGraphProgram.ParameterName(slot);
+        string end = TaskGraphProgram.ParameterName(slot + 1);
+        string limit = Convert.ToString(TaskGraphProgram.IntervalEndpointLimit);
+        return "        if (" + name + " == null || " + name + ".Length != 2) {\n"
+        + "            throw new ArgumentException(\"Expected a two-element task interval\");\n        }\n"
+        + "        int " + start + " = " + name + "[0];\n"
+        + "        int " + end + " = " + name + "[1];\n"
+        + "        if (" + start + " < -" + limit + " || " + end + " > " + limit + " || " + start + " > " + end + ") {\n"
+        + "            throw new ArgumentException(\"Invalid task interval bounds\");\n        }\n";
+    }
+
+    private static string ZanAssignment(TaskGraphStage stage, List<string> definitions, string indent, string target, int localCount) {
+        Numeric.Require(stage.ResultType() == 0, "Zan task backend requires integer stages");
+        TaskGraphConditional conditional = stage.conditional;
+        if (conditional != null) {
+            string condition = TaskGraphProgram.ZanExpressionCall(conditional.Condition(), definitions);
+            string yes = TaskGraphProgram.ZanAssignment(conditional.WhenTrue(), definitions, indent + "    ", target, localCount);
+            string no = TaskGraphProgram.ZanAssignment(conditional.WhenFalse(), definitions, indent + "    ", target, localCount);
+            return indent + "if (" + condition + conditional.SourceComparison() + ") {\n" + yes + indent + "} else {\n" + no + indent + "}\n";
+        }
+        TaskGraphRepeat repeat = stage.repeat;
+        if (repeat != null) {
+            string inner = indent + "    ";
+            string seed = TaskGraphProgram.ZanAssignment(repeat.Seed(), definitions, inner, "carry", localCount);
+            string body = TaskGraphProgram.ZanAssignment(repeat.Body(), definitions, inner + "    ", "carry", localCount);
+            return indent + "{\n" + inner + "int carry;\n" + seed
+            + inner + "for (int iteration = 0; iteration < " + Convert.ToString(repeat.Count()) + "; iteration = iteration + 1) {\n"
+            + body + inner + "}\n" + inner + target + " = carry;\n" + indent + "}\n";
+        }
+        TaskGraphBlock block = stage.block;
+        if (block == null) { return indent + target + " = " + TaskGraphProgram.ZanExpressionCall(stage, definitions) + ";\n"; }
+        string source = indent + "{\n";
+        string innerIndent = indent + "    ";
+        int last = block.Count() - 1;
+        for (int i = 0; i < last; i = i + 1) {
+            string name = TaskGraphProgram.LocalName(localCount + i);
+            source = source + innerIndent + "int " + name + ";\n"
+            + TaskGraphProgram.ZanAssignment(block.Step(i), definitions, innerIndent, name, localCount + i);
+        }
+        return source + TaskGraphProgram.ZanAssignment(block.Step(last), definitions, innerIndent, target, localCount + last) + indent + "}\n";
+    }
+
+    private static string ZanFunctionName(TaskGraphFunction function) { return "Function" + Convert.ToString(function.index); }
+
+    private static string ZanExpressionCall(TaskGraphStage stage, List<string> definitions) {
+        if (stage.reference != TaskGraphStage.Unbound) { return TaskGraphProgram.SourceArgument(stage.reference, ""); }
+        TaskGraphCall call = stage.call;
+        if (call != null) {
+            return "TaskFunctionSolution." + TaskGraphProgram.ZanFunctionName(call.function) + "(" + TaskGraphProgram.CallArguments(call) + ")";
+        }
+        Numeric.Require(stage.expression != null && stage.values == TaskGraphStage.Unbound,
+        "Zan task backend requires scalar expressions");
+        int index = definitions.Count;
+        definitions.Add(stage.expression.ZanScalarStage(index));
+        return "TaskFunctionSolution.Stage" + Convert.ToString(index) + "(" + TaskGraphProgram.SourceArgument(stage.x, "0") + ", "
+        + TaskGraphProgram.SourceArgument(stage.y, "0") + ")";
+    }
+}

@@ -1,0 +1,46 @@
+using System.Collections.Generic;
+using System.IO;
+using Growth.Application;
+using Growth.Evaluation;
+using Growth.Models;
+using Growth.Training;
+
+namespace Growth.Infrastructure;
+
+public class JsonArtifactStore : IArtifactStore {
+    public void Prepare(string directory) {
+        Directory.CreateDirectory(directory);
+    }
+
+    public void SavePredictions(string path, EvaluationResult result) {
+        File.WriteAllText(path, ReportJson.Predictions(result).ToJson());
+    }
+
+    public void SaveCheckpoint(string path, NeuralModel model, TrainingProgress progress, double[] initialWeights) {
+        CheckpointFile.Save(model, path, progress, initialWeights);
+    }
+
+    public void SaveBasisCheckpoint(string path, BasisTransition model) {
+        BasisCheckpointFile.Save(model, path);
+    }
+
+    public void SaveExpansionCheckpoint(string path, GuardedTransition model) {
+        ExpansionCheckpointFile.Save(model, path);
+    }
+
+    public void SaveSelectivePredictions(string path, List<SelectivePredictionTrace> records) {
+        File.WriteAllText(path, SelectiveJson.Predictions(records, true).ToJson());
+    }
+
+    public void SaveExperiment(string path, ExperimentResult result) {
+        File.WriteAllText(path, ReportJson.Experiment(result).ToJson());
+    }
+
+    public void SaveActiveSampling(string path, ActiveSamplingResult result) {
+        File.WriteAllText(path, ActiveSamplingJson.Serialize(result).ToJson());
+    }
+
+    public void SaveKnowledgeRevision(string path, KnowledgeRevisionResult result) {
+        File.WriteAllText(path, KnowledgeRevisionJson.Serialize(result).ToJson());
+    }
+}

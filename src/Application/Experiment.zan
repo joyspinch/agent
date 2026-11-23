@@ -1,0 +1,249 @@
+using System;
+using System.Collections.Generic;
+using Growth.Core;
+using Growth.Models;
+using Growth.Training;
+using Growth.Tasks;
+using Growth.Evaluation;
+
+namespace Growth.Application;
+
+public class Experiment {
+    private ExperimentConfig config;
+    private IArtifactStore artifacts;
+
+    public Experiment(ExperimentConfig config, IArtifactStore artifacts) {
+        config.Validate();
+        this.config = config;
+        this.artifacts = artifacts;
+    }
+
+    private ModelMeasurement Measure(string mode, ITransitionPredictor predictor, TrainingProgress progress, string path) {
+        RuleWorld world = new RuleWorld(this.config.task);
+        Evaluation evaluator = new Evaluation(world, this.config.evaluation);
+        ModelMeasurement result = new ModelMeasurement();
+        result.mode = mode;
+        result.evaluation = evaluator.Run(predictor, path != "");
+        result.optimizerSteps = progress.optimizerSteps;
+        result.sampleUpdates = progress.sampleUpdates;
+        if (path != "") {
+            this.artifacts.SavePredictions(path, result.evaluation);
+        }
+        return result;
+    }
+
+    private void MeasureNeural(List<ModelMeasurement> result, List<NeuralLearner> learners, int start, int count, string prefix) {
+        for (int i = start; i < start + count; i = i + 1) {
+            NeuralLearner learner = learners[i];
+            string path = prefix == "" ? "" : prefix + "-" + learner.mode + "-predictions.json";
+            result.Add(this.Measure(learner.mode, learner.model, learner.progress, path));
+        }
+    }
+
+    private List<ModelMeasurement> MeasureAll(List<NeuralLearner> learners, ReplayBuffer replay, AffineBaseline affine, QuadraticBaseline quadratic, FeatureSelectionRun selection, string prefix) {
+        List<ModelMeasurement> result = new List<ModelMeasurement>();
+        this.MeasureNeural(result, learners, 0, 3, prefix);
+        ExactMemoryBaseline memory = new ExactMemoryBaseline(replay.Snapshot());
+        TrainingProgress empty = new TrainingProgress();
+        ModelMeasurement remembered = this.Measure("memory", memory, empty, prefix == "" ? "" : prefix + "-memory-predictions.json");
+        remembered.memoryHits = memory.Hits();
+        remembered.memoryQueries = memory.Queries();
+        result.Add(remembered);
+        result.Add(this.Measure("affine", affine, empty, prefix == "" ? "" : prefix + "-affine-predictions.json"));
+        if (this.config.Extended()) {
+            this.MeasureNeural(result, learners, 3, 2, prefix);
+            result.Add(this.Measure("quadratic", quadratic, empty, prefix == "" ? "" : prefix + "-quadratic-predictions.json"));
+        }
+        if (this.config.Diagnostics()) {
+            this.MeasureNeural(result, learners, 5, 3, prefix);
+        }
+        if (selection != null) {
+            selection.Measure(result, this.config, prefix);
+        }
+        return result;
+    }
+
+    public RunResult RunOne(int seed, bool reverse, string outputDirectory) {
+        string order = reverse ? "reverse" : "forward";
+        string id = "s" + seed.ToString() + "-" + order;
+        List<NeuralLearner> learners = new List<NeuralLearner>();
+        learners.Add(new NeuralLearner("frozen", new TransitionCell(this.config.hiddenSize, seed), false, false));
+        learners.Add(new NeuralLearner("sgd", new TransitionCell(this.config.hiddenSize, seed), true, false));
+        learners.Add(new NeuralLearner("replay", new TransitionCell(this.config.hiddenSize, seed), true, true));
+        if (this.config.Extended()) {
+            learners.Add(new NeuralLearner("local-sgd", new LocalTransitionCell(this.config.localHiddenSize, seed), true, false));
+            learners.Add(new NeuralLearner("local-replay", new LocalTransitionCell(this.config.localHiddenSize, seed), true, true));
+        }
+        if (this.config.Diagnostics()) {
+            NeuralLearner localAdagrad = new NeuralLearner("local-adagrad", new LocalTransitionCell(this.config.localHiddenSize, seed), true, false);
+            localAdagrad.optimizer = new AdaGradOptimizer(localAdagrad.model.ParameterCount(), this.config.adagradEpsilon);
+            learners.Add(localAdagrad);
+            learners.Add(new NeuralLearner("square-sgd", new LocalTransitionCell(this.config.squareHiddenSize, seed, true), true, false));
+            NeuralLearner squareAdagrad = new NeuralLearner("square-adagrad", new LocalTransitionCell(this.config.squareHiddenSize, seed, true), true, false);
+            squareAdagrad.optimizer = new AdaGradOptimizer(squareAdagrad.model.ParameterCount(), this.config.adagradEpsilon);
+            learners.Add(squareAdagrad);
+            for (int j = 0; j < learners[3].initialWeights.Length; j = j + 1) {
+                Numeric.Require(learners[3].initialWeights[j] == learners[5].initialWeights[j], "Paired local optimizer initialization mismatch");
+                Numeric.Require(learners[6].initialWeights[j] == learners[7].initialWeights[j], "Paired square optimizer initialization mismatch");
+            }
+        }
+        for (int i = 1; i < 3; i = i + 1) {
+            for (int j = 0; j < learners[0].initialWeights.Length; j = j + 1) {
+                Numeric.Require(learners[i].initialWeights[j] == learners[0].initialWeights[j], "Paired initialization mismatch");
+            }
+        }
+        if (this.config.Extended()) {
+            for (int j = 0; j < learners[3].initialWeights.Length; j = j + 1) {
+                Numeric.Require(learners[3].initialWeights[j] == learners[4].initialWeights[j], "Paired local initialization mismatch");
+            }
+        }
+        ReplayBuffer replay = new ReplayBuffer(this.config.replayCapacity);
+        AffineBaseline affine = new AffineBaseline();
+        QuadraticBaseline quadratic = new QuadraticBaseline();
+        FeatureSelectionRun selection = null;
+        if (this.config.Selection()) {
+            selection = new FeatureSelectionRun(this.config.task.trainingGridSize, this.artifacts);
+        }
+        FeatureExpansionRun expansion = null;
+        if (this.config.Expansion()) {
+            expansion = new FeatureExpansionRun(this.config.task.trainingGridSize, this.config.expansionMaximumMse,
+            this.config.expansionMaximumAbsoluteError, this.artifacts);
+        }
+        RuleWorld world = new RuleWorld(this.config.task);
+        Random trainingRandom = Random.Seeded(seed + 1000);
+        Random replayRandom = Random.Seeded(seed + 2000);
+        RunResult result = new RunResult();
+        result.id = id;
+        result.seed = seed;
+        result.order = order;
+        result.stageOrder = new int[TransitionSpace.OperationCount];
+        result.stages = new List<StageResult>();
+        Stopwatch trainingClock = Stopwatch.StartNew();
+        for (int stage = 0; stage < TransitionSpace.OperationCount; stage = stage + 1) {
+            int operation = reverse ? TransitionSpace.OperationCount - 1 - stage : stage;
+            result.stageOrder[stage] = operation;
+            for (int update = 0; update < this.config.updatesPerStage; update = update + 1) {
+                List<Sample> current = new List<Sample>();
+                for (int i = 0; i < this.config.batchSize; i = i + 1) {
+                    current.Add(world.Query(operation, trainingRandom.NextBelow(this.config.task.trainingGridSize)));
+                }
+                List<Sample> replayBatch = BatchTrainer.WithReplay(current, replay, replayRandom);
+                for (int i = 0; i < learners.Count; i = i + 1) {
+                    NeuralLearner learner = learners[i];
+                    if (learner.train) {
+                        List<Sample> selected = learner.useReplay ? replayBatch : current;
+                        BatchTrainer.Update(learner.model, selected, this.config.learningRate, learner.progress, learner.optimizer);
+                    }
+                }
+                // All learners consume the same acquired labels; insert only after every update.
+                for (int i = 0; i < current.Count; i = i + 1) {
+                    Sample sample = current[i];
+                    replay.Observe(sample);
+                    affine.Observe(sample.input, sample.operation, sample.target);
+                    if (this.config.Extended()) {
+                        quadratic.Observe(sample.input, sample.operation, sample.target);
+                    }
+                    if (selection != null) {
+                        selection.Observe(sample);
+                    }
+                    if (expansion != null) {
+                        expansion.Observe(sample);
+                    }
+                }
+            }
+            if (selection != null) {
+                selection.Finish(operation);
+            }
+            if (expansion != null) {
+                expansion.Finish(operation);
+            }
+            trainingClock.Stop();
+            replay.Check();
+            StageResult stageResult = new StageResult();
+            stageResult.stage = stage + 1;
+            stageResult.operation = operation;
+            stageResult.models = this.MeasureAll(learners, replay, affine, quadratic, selection, "");
+            if (selection != null) {
+                stageResult.featureSelection = selection.Report();
+                selection.Save(outputDirectory + "/" + id + "-stage" + (stage + 1).ToString());
+            }
+            if (expansion != null) {
+                stageResult.expansion = expansion.Report();
+                stageResult.selectiveModels = expansion.Measure(this.config, "");
+                expansion.Save(outputDirectory + "/" + id + "-stage" + (stage + 1).ToString());
+            }
+            result.stages.Add(stageResult);
+            if (this.config.Extended()) {
+                for (int i = 0; i < learners.Count; i = i + 1) {
+                    NeuralLearner learner = learners[i];
+                    string path = outputDirectory + "/" + id + "-stage" + (stage + 1).ToString() + "-" + learner.mode + ".json";
+                    this.artifacts.SaveCheckpoint(path, learner.model, learner.progress, learner.initialWeights);
+                }
+            }
+            if (stage + 1 < TransitionSpace.OperationCount) {
+                trainingClock.Start();
+            }
+        }
+        result.trainingMillisecondsAllLearners = trainingClock.ElapsedMilliseconds();
+        string prefix = outputDirectory + "/" + id;
+        result.finalModels = this.MeasureAll(learners, replay, affine, quadratic, selection, prefix);
+        if (selection != null) {
+            result.featureSelection = selection.Report();
+            selection.Save(prefix);
+        }
+        if (expansion != null) {
+            result.expansion = expansion.Report();
+            result.finalSelectiveModels = expansion.Measure(this.config, prefix);
+            expansion.Save(prefix);
+        }
+        result.perNeuralModel = new List<ModelResource>();
+        for (int i = 0; i < learners.Count; i = i + 1) {
+            NeuralLearner learner = learners[i];
+            if (!learner.train) {
+                for (int j = 0; j < learner.initialWeights.Length; j = j + 1) {
+                    Numeric.Require(learner.model.Parameter(j) == learner.initialWeights[j], "Frozen baseline changed");
+                }
+            }
+            this.artifacts.SaveCheckpoint(prefix + "-" + learner.mode + ".json", learner.model, learner.progress, learner.initialWeights);
+            ModelResource resource = new ModelResource();
+            resource.mode = learner.mode;
+            resource.architecture = learner.model.Architecture();
+            resource.parameterCount = learner.model.ParameterCount();
+            resource.hiddenSize = learner.model.HiddenSize();
+            resource.activeParameterCount = resource.architecture == "residual-tanh-transition-v1" ? 4 * resource.hiddenSize + 1 : resource.parameterCount / TransitionSpace.OperationCount;
+            resource.reportOptimizer = this.config.Diagnostics();
+            resource.optimizer = learner.train ? learner.optimizer.Name() : "none";
+            resource.optimizerStateNumericPayload = learner.optimizer.StateBytes();
+            result.perNeuralModel.Add(resource);
+        }
+        NeuralModel benchmarkModel = learners[2].model;
+        long benchmarkStart = Stopwatch.GetMicroseconds();
+        double checksum = 0.0;
+        for (int i = 0; i < this.config.benchmarkIterations; i = i + 1) {
+            checksum = checksum + benchmarkModel.Predict(world.EvaluationInput(i % this.config.task.evaluationGridSize), i % TransitionSpace.OperationCount);
+        }
+        result.benchmarkMicroseconds = Stopwatch.GetMicroseconds() - benchmarkStart;
+        result.benchmarkTransitions = this.config.benchmarkIterations;
+        result.benchmarkChecksum = checksum;
+        result.oracleQueries = world.Queries();
+        result.replay = replay.Statistics();
+        result.replayCapacity = this.config.replayCapacity;
+        result.batchSize = this.config.batchSize;
+        return result;
+    }
+
+    public ExperimentResult Run(string outputDirectory) {
+        RuleWorld world = new RuleWorld(this.config.task);
+        world.CheckDisjointGrids();
+        this.artifacts.Prepare(outputDirectory);
+        ExperimentResult result = new ExperimentResult();
+        result.experiment = this.config.ExperimentId();
+        result.runs = new List<RunResult>();
+        for (int i = 0; i < this.config.seeds.Length; i = i + 1) {
+            result.runs.Add(this.RunOne(this.config.seeds[i], false, outputDirectory));
+            result.runs.Add(this.RunOne(this.config.seeds[i], true, outputDirectory));
+        }
+        this.artifacts.SaveExperiment(outputDirectory + "/results.json", result);
+        return result;
+    }
+}

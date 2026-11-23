@@ -1,0 +1,797 @@
+using System;
+using System.Json;
+using System.Collections.Generic;
+using Growth.Core;
+using Growth.Models;
+using Growth.Training;
+using Growth.Application;
+using Growth.Evaluation;
+
+namespace Growth.Verification;
+
+public partial class FeatureExpansionChecks {
+    private const int GridSize = 64;
+    private const double Pi = 3.141592653589793;
+    private const double Tolerance = 1e-9;
+    private const double MaximumMse = 1e-6;
+    private const double MaximumAbsoluteError = 0.003;
+
+    private static double Input(int index, int size) {
+        return -1.0 + 2.0 * (double)index / (double)(size - 1);
+    }
+
+    // Hand-written equations deliberately share neither the feature library nor the oracle.
+    private static double Feature(double input, int kind) {
+        if (kind == 0) { return input * input; }
+        if (kind == 1) { return Math.Sin(FeatureExpansionChecks.Pi * input); }
+        if (kind == 2) { return Math.Abs(input); }
+        if (kind == 3) { return input * input * input; }
+        if (kind == 4) { return input * Math.Sin(FeatureExpansionChecks.Pi * input); }
+        Numeric.Require(kind == 5, "Invalid self-test feature");
+        return input * Math.Abs(input);
+    }
+
+    private static double Target(double input, int operation, int kind) {
+        double offset = 0.05 * (double)(operation - 1);
+        double slope = 0.10 + 0.025 * (double)operation;
+        double amplitude = 0.20 + 0.025 * (double)operation;
+        if (kind == -1) { return offset + slope * input; }
+        if (kind == 6) {
+            return offset + slope * input + amplitude * (input * input)
+            + 0.15 * Math.Sin(FeatureExpansionChecks.Pi * input);
+        }
+        return offset + slope * input + amplitude * FeatureExpansionChecks.Feature(input, kind);
+    }
+
+    private static double[] Targets(int size, int operation, int kind) {
+        double[] result = new double[size];
+        for (int i = 0; i < size; i = i + 1) {
+            result[i] = FeatureExpansionChecks.Target(FeatureExpansionChecks.Input(i, size), operation, kind);
+        }
+        return result;
+    }
+
+    private static int[] Counts(int size, int operation, bool uniform) {
+        int[] result = new int[size];
+        for (int i = 0; i < size; i = i + 1) { result[i] = uniform ? 1 : 1 + (i + operation) % 3; }
+        return result;
+    }
+
+    private static int[] FinishOrder() {
+        int[] result = new int[4];
+        result[0] = 2;
+        result[1] = 0;
+        result[2] = 3;
+        result[3] = 1;
+        return result;
+    }
+
+    private static FeatureExpansionTrainer Trainer(int size) {
+        return new FeatureExpansionTrainer(size, FeatureExpansionChecks.MaximumMse, FeatureExpansionChecks.MaximumAbsoluteError);
+    }
+
+    // Partition -1 observes all points; 0/1/2 select confirmation/selection/fit respectively.
+    private static void ObservePoints(FeatureExpansionTrainer trainer, int operation, double[] targets, int[] counts, int partition) {
+        for (int i = 0; i < targets.Length; i = i + 1) {
+            int group = i % 4 >= 2 ? 2 : i % 4;
+            if (partition == -1 || partition == group) {
+                for (int repeat = 0; repeat < counts[i]; repeat = repeat + 1) {
+                    trainer.Observe(new Sample(operation, i, FeatureExpansionChecks.Input(i, targets.Length), targets[i]));
+                }
+            }
+        }
+    }
+
+    private static void SameInts(int[] actual, int[] expected, string message) {
+        Numeric.Require(actual.Length == expected.Length, message);
+        for (int i = 0; i < actual.Length; i = i + 1) { Numeric.Require(actual[i] == expected[i], message); }
+    }
+
+    private static void SameDoubles(double[] actual, double[] expected, string message) {
+        Numeric.Require(actual.Length == expected.Length, message);
+        for (int i = 0; i < actual.Length; i = i + 1) {
+            Numeric.Require(BitConverter.DoubleToInt64Bits(actual[i]) == BitConverter.DoubleToInt64Bits(expected[i]), message);
+        }
+    }
+
+    private static void SameEvidence(FeatureExpansionEvidence actual, FeatureExpansionEvidence expected) {
+        Numeric.Require(actual.operation == expected.operation && actual.fitSamples == expected.fitSamples
+        && actual.selectionSamples == expected.selectionSamples && actual.confirmationSamples == expected.confirmationSamples
+        && actual.candidateCount == expected.candidateCount && actual.expanded == expected.expanded,
+        "Expansion evidence scalar changed");
+        FeatureExpansionChecks.SameInts(actual.gridCounts, expected.gridCounts, "Expansion evidence counts changed");
+        FeatureExpansionChecks.SameInts(actual.selectedFeatures, expected.selectedFeatures, "Expansion evidence choices changed");
+        FeatureExpansionChecks.SameInts(actual.statuses, expected.statuses, "Expansion evidence statuses changed");
+        FeatureExpansionChecks.SameInts(actual.reasons, expected.reasons, "Expansion evidence reasons changed");
+        FeatureExpansionChecks.SameDoubles(actual.candidateCoefficients, expected.candidateCoefficients, "Expansion fit evidence changed");
+        FeatureExpansionChecks.SameDoubles(actual.selectionMse, expected.selectionMse, "Expansion selection MSE changed");
+        FeatureExpansionChecks.SameDoubles(actual.selectionMaxError, expected.selectionMaxError, "Expansion selection maximum changed");
+        FeatureExpansionChecks.SameDoubles(actual.refitCoefficients, expected.refitCoefficients, "Expansion refit evidence changed");
+        FeatureExpansionChecks.SameDoubles(actual.confirmationMse, expected.confirmationMse, "Expansion confirmation MSE changed");
+        FeatureExpansionChecks.SameDoubles(actual.confirmationMaxError, expected.confirmationMaxError, "Expansion confirmation maximum changed");
+    }
+
+    private static void EvidencePreserved(FeatureExpansionTrainer trainer, List<FeatureExpansionEvidence> previous, bool exactCount) {
+        List<FeatureExpansionEvidence> current = trainer.Evidence();
+        Numeric.Require(!exactCount || current.Count == previous.Count, "Rejected action changed expansion evidence count");
+        for (int i = 1; i < current.Count; i = i + 1) {
+            Numeric.Require(current[i - 1].operation < current[i].operation, "Expansion evidence is not in operation order");
+        }
+        for (int i = 0; i < previous.Count; i = i + 1) {
+            bool found = false;
+            for (int j = 0; j < current.Count; j = j + 1) {
+                if (previous[i].operation == current[j].operation) {
+                    FeatureExpansionChecks.SameEvidence(current[j], previous[i]);
+                    found = true;
+                }
+            }
+            Numeric.Require(found, "Completed expansion evidence disappeared");
+        }
+    }
+
+    private static FeatureExpansionEvidence EvidenceFor(FeatureExpansionTrainer trainer, int operation) {
+        List<FeatureExpansionEvidence> evidence = trainer.Evidence();
+        for (int i = 0; i < evidence.Count; i = i + 1) {
+            if (evidence[i].operation == operation) { return evidence[i]; }
+        }
+        throw new ArgumentException("Missing completed expansion evidence in self-test");
+    }
+
+    private static double[] ModelWeights(FeatureExpansionTrainer trainer) {
+        double[] result = new double[24];
+        for (int mode = 0; mode < 2; mode = mode + 1) {
+            double[] weights = trainer.Model(mode).Snapshot();
+            Numeric.Require(weights.Length == 12, "Invalid expansion model snapshot shape");
+            for (int i = 0; i < weights.Length; i = i + 1) { result[mode * 12 + i] = weights[i]; }
+        }
+        return result;
+    }
+
+    private static int[] ModelStates(FeatureExpansionTrainer trainer) {
+        int[] result = new int[16];
+        for (int mode = 0; mode < 2; mode = mode + 1) {
+            int[] statuses = trainer.Model(mode).StatusSnapshot();
+            int[] features = trainer.Model(mode).FeatureSnapshot();
+            Numeric.Require(statuses.Length == 4 && features.Length == 4, "Invalid expansion status/feature snapshot shape");
+            for (int operation = 0; operation < 4; operation = operation + 1) {
+                int index = (mode * 4 + operation) * 2;
+                result[index] = statuses[operation];
+                result[index + 1] = features[operation];
+            }
+        }
+        return result;
+    }
+
+    private static double[] Predictions(FeatureExpansionTrainer trainer) {
+        double[] result = new double[24];
+        for (int mode = 0; mode < 2; mode = mode + 1) {
+            GuardedTransition model = trainer.Model(mode);
+            for (int operation = 0; operation < 4; operation = operation + 1) {
+                for (int i = 0; i < 3; i = i + 1) {
+                    double input = -0.625 + 0.5 * (double)i;
+                    bool available = model.CanPredict(input, operation);
+                    Numeric.Require(available == (model.Status(operation) == 1), "In-domain expansion availability disagrees with status");
+                    if (available) { result[(mode * 4 + operation) * 3 + i] = model.Predict(input, operation); }
+                }
+            }
+        }
+        return result;
+    }
+
+    private static void OtherOperationsUnchanged(FeatureExpansionTrainer trainer, int operation, double[] weights, int[] states, double[] predictions) {
+        double[] current = FeatureExpansionChecks.Predictions(trainer);
+        for (int mode = 0; mode < 2; mode = mode + 1) {
+            for (int other = 0; other < 4; other = other + 1) {
+                if (other != operation) {
+                    int stateIndex = (mode * 4 + other) * 2;
+                    Numeric.Require(trainer.Model(mode).Status(other) == states[stateIndex]
+                    && trainer.Model(mode).Feature(other) == states[stateIndex + 1], "Finish changed another operation status or feature");
+                    for (int i = 0; i < 3; i = i + 1) {
+                        int index = (mode * 4 + other) * 3 + i;
+                        Numeric.Require(BitConverter.DoubleToInt64Bits(trainer.Model(mode).Coefficient(other, i))
+                        == BitConverter.DoubleToInt64Bits(weights[index]), "Finish changed another operation coefficient bits");
+                        Numeric.Require(BitConverter.DoubleToInt64Bits(current[index])
+                        == BitConverter.DoubleToInt64Bits(predictions[index]), "Finish changed another operation prediction bits");
+                    }
+                }
+            }
+        }
+    }
+
+    private static int[] Counters(FeatureExpansionTrainer trainer) {
+        int[] result = new int[13];
+        result[0] = trainer.ObservedSamples();
+        result[1] = trainer.FitSamples();
+        result[2] = trainer.SelectionSamples();
+        result[3] = trainer.ConfirmationSamples();
+        result[4] = trainer.CandidateFitObservations();
+        result[5] = trainer.CandidateFitPointInsertions();
+        result[6] = trainer.SolveCount();
+        result[7] = trainer.SelectionPredictions();
+        result[8] = trainer.ConfirmationPredictions();
+        result[9] = trainer.RefitPointInsertions();
+        result[10] = trainer.ExpansionOperations();
+        result[11] = trainer.StateBytes();
+        result[12] = trainer.SolveScratchBytes();
+        return result;
+    }
+
+    private static void CheckCounters(FeatureExpansionTrainer trainer, int size, int fit, int selection, int confirmation) {
+        Numeric.Require(trainer.ObservedSamples() == fit + selection + confirmation && trainer.FitSamples() == fit
+        && trainer.SelectionSamples() == selection && trainer.ConfirmationSamples() == confirmation, "Expansion observation accounting mismatch");
+        List<FeatureExpansionEvidence> completed = trainer.Evidence();
+        int observations = 0;
+        int insertions = 0;
+        int solves = 0;
+        int selectionPredictions = 0;
+        int refitInsertions = 0;
+        int expanded = 0;
+        for (int i = 0; i < completed.Count; i = i + 1) {
+            FeatureExpansionEvidence evidence = completed[i];
+            int distinct = evidence.selectedFeatures[0] == evidence.selectedFeatures[1] ? 1 : 2;
+            observations = observations + evidence.candidateCount * evidence.fitSamples;
+            insertions = insertions + evidence.candidateCount * (size / 2);
+            solves = solves + evidence.candidateCount + distinct;
+            selectionPredictions = selectionPredictions + evidence.candidateCount * (size / 4);
+            // A winning fit is copied, so only selection points count as refit insertions.
+            refitInsertions = refitInsertions + distinct * (size / 4);
+            expanded = expanded + evidence.expanded;
+        }
+        Numeric.Require(trainer.CandidateFitObservations() == observations && trainer.CandidateFitPointInsertions() == insertions
+        && trainer.SolveCount() == solves && trainer.SelectionPredictions() == selectionPredictions
+        && trainer.ConfirmationPredictions() == 2 * (size / 4) * completed.Count
+        && trainer.RefitPointInsertions() == refitInsertions && trainer.ExpansionOperations() == expanded,
+        "Expansion successful-work accounting mismatch");
+        Numeric.Require(trainer.StateBytes() == 64 * size + 1816 && trainer.SolveScratchBytes() == 4 * size + 1352,
+        "Expansion fixed numeric payload accounting mismatch");
+    }
+
+    private static void Reject(Action<int> action, string message) {
+        bool rejected = false;
+        try {
+            action(0);
+        } catch (ArgumentException error) {
+            Numeric.Require(error.Message == message, "Expansion rejection had an unexpected diagnostic: " + error.Message);
+            rejected = true;
+        }
+        Numeric.Require(rejected, "Invalid expansion action was accepted");
+    }
+
+    private static void RejectTrainer(FeatureExpansionTrainer trainer, Action<int> action, string message) {
+        double[] weights = FeatureExpansionChecks.ModelWeights(trainer);
+        int[] states = FeatureExpansionChecks.ModelStates(trainer);
+        int[] counters = FeatureExpansionChecks.Counters(trainer);
+        List<FeatureExpansionEvidence> evidence = trainer.Evidence();
+        FeatureExpansionChecks.Reject(action, message);
+        FeatureExpansionChecks.SameDoubles(FeatureExpansionChecks.ModelWeights(trainer), weights, "Rejected action changed expansion model bits");
+        FeatureExpansionChecks.SameInts(FeatureExpansionChecks.ModelStates(trainer), states, "Rejected action changed expansion model state");
+        FeatureExpansionChecks.SameInts(FeatureExpansionChecks.Counters(trainer), counters, "Rejected action changed expansion counters or payload");
+        FeatureExpansionChecks.EvidencePreserved(trainer, evidence, true);
+    }
+
+    // Weighted residual orthogonality checks least squares without reproducing elimination.
+    private static double ResidualMagnitude(double[] coefficients, int start, int kind, double[] targets, int[] counts, bool fitOnly) {
+        double sum = 0.0;
+        double sumX = 0.0;
+        double sumFeature = 0.0;
+        double scale = 1.0;
+        for (int i = 0; i < targets.Length; i = i + 1) {
+            if (i % 4 >= 2 || (!fitOnly && i % 4 == 1)) {
+                double input = FeatureExpansionChecks.Input(i, targets.Length);
+                double feature = FeatureExpansionChecks.Feature(input, kind);
+                double prediction = coefficients[start] + coefficients[start + 1] * input + coefficients[start + 2] * feature;
+                double residual = (double)counts[i] * (prediction - targets[i]);
+                sum = sum + residual;
+                sumX = sumX + residual * input;
+                sumFeature = sumFeature + residual * feature;
+                scale = scale + (double)counts[i] * (1.0 + Math.Abs(prediction) + Math.Abs(targets[i]));
+            }
+        }
+        return (Math.Abs(sum) + Math.Abs(sumX) + Math.Abs(sumFeature)) / scale;
+    }
+
+    private static double[] Score(double[] coefficients, int start, int kind, double[] targets, int partition) {
+        double squared = 0.0;
+        double maximum = 0.0;
+        for (int i = partition; i < targets.Length; i = i + 4) {
+            double input = FeatureExpansionChecks.Input(i, targets.Length);
+            double prediction = coefficients[start] + coefficients[start + 1] * input
+            + coefficients[start + 2] * FeatureExpansionChecks.Feature(input, kind);
+            double error = prediction - targets[i];
+            squared = squared + error * error;
+            if (Math.Abs(error) > maximum) { maximum = Math.Abs(error); }
+        }
+        double[] result = new double[2];
+        result[0] = squared / (double)(targets.Length / 4);
+        result[1] = maximum;
+        return result;
+    }
+
+    private static bool Pass(double mse, double maximum) {
+        return mse <= FeatureExpansionChecks.MaximumMse && maximum <= FeatureExpansionChecks.MaximumAbsoluteError;
+    }
+
+    private static void CheckEvidence(FeatureExpansionEvidence evidence, int operation, double[] targets, int[] counts) {
+        Numeric.Require(evidence.operation == operation && evidence.gridCounts.Length == targets.Length
+        && evidence.selectedFeatures.Length == 2 && evidence.statuses.Length == 2 && evidence.reasons.Length == 2
+        && evidence.candidateCoefficients.Length == 18 && evidence.selectionMse.Length == 6
+        && evidence.selectionMaxError.Length == 6 && evidence.refitCoefficients.Length == 6
+        && evidence.confirmationMse.Length == 2 && evidence.confirmationMaxError.Length == 2,
+        "Invalid expansion evidence shape");
+        Numeric.Require(evidence.NumericPayloadBytes() == 4 * targets.Length + 368, "Expansion evidence payload mismatch");
+        FeatureExpansionChecks.SameInts(evidence.gridCounts, counts, "Expansion evidence omitted repeated observations");
+        int fit = 0;
+        int selection = 0;
+        int confirmation = 0;
+        for (int i = 0; i < counts.Length; i = i + 1) {
+            Numeric.Require(counts[i] > 0, "Completed expansion fixture omitted a grid point");
+            if (i % 4 == 0) { confirmation = confirmation + counts[i]; }
+            if (i % 4 == 1) { selection = selection + counts[i]; }
+            if (i % 4 >= 2) { fit = fit + counts[i]; }
+        }
+        Numeric.Require(evidence.fitSamples == fit && evidence.selectionSamples == selection
+        && evidence.confirmationSamples == confirmation, "Expansion evidence partition counts mismatch");
+        Numeric.Require((evidence.candidateCount == 3 && evidence.expanded == 0)
+        || (evidence.candidateCount == 6 && evidence.expanded == 1), "Expansion candidate bound or flag mismatch");
+        for (int kind = 0; kind < 6; kind = kind + 1) {
+            for (int i = 0; i < 3; i = i + 1) {
+                double coefficient = evidence.candidateCoefficients[kind * 3 + i];
+                Numeric.Require(Numeric.IsFinite(coefficient) && Math.Abs(coefficient) <= 1000.0, "Invalid expansion candidate coefficient");
+                if (kind >= evidence.candidateCount) {
+                    Numeric.Require(BitConverter.DoubleToInt64Bits(coefficient) == 0L, "Unattempted expansion candidate coefficient is not zero");
+                }
+            }
+            if (kind < evidence.candidateCount) {
+                Numeric.Require(FeatureExpansionChecks.ResidualMagnitude(evidence.candidateCoefficients, kind * 3, kind, targets, counts, true)
+                < FeatureExpansionChecks.Tolerance, "Expansion candidate did not fit counted fit-only observations");
+                double[] score = FeatureExpansionChecks.Score(evidence.candidateCoefficients, kind * 3, kind, targets, 1);
+                Numeric.Require(Math.Abs(evidence.selectionMse[kind] - score[0]) < 1e-12
+                && Math.Abs(evidence.selectionMaxError[kind] - score[1]) < 1e-12, "Expansion selection scoring is not equal-weight unique-point scoring");
+            } else {
+                Numeric.Require(BitConverter.DoubleToInt64Bits(evidence.selectionMse[kind]) == 0L
+                && BitConverter.DoubleToInt64Bits(evidence.selectionMaxError[kind]) == 0L, "Unattempted expansion scores are not zero");
+            }
+        }
+        int guarded = 0;
+        for (int kind = 1; kind < 3; kind = kind + 1) {
+            if (evidence.selectionMse[kind] < evidence.selectionMse[guarded] - 1e-12) { guarded = kind; }
+        }
+        bool expand = !FeatureExpansionChecks.Pass(evidence.selectionMse[guarded], evidence.selectionMaxError[guarded]);
+        Numeric.Require(evidence.expanded == (expand ? 1 : 0), "Expansion was not controlled only by the base selection gate");
+        int expanded = guarded;
+        for (int kind = 3; kind < evidence.candidateCount; kind = kind + 1) {
+            if (evidence.selectionMse[kind] < evidence.selectionMse[expanded] - 1e-12) { expanded = kind; }
+        }
+        for (int mode = 0; mode < 2; mode = mode + 1) {
+            int kind = mode == 0 ? guarded : expanded;
+            Numeric.Require(evidence.selectedFeatures[mode] == kind, "Expansion selection violated fixed MSE ordering or tie tolerance");
+            for (int i = 0; i < 3; i = i + 1) {
+                double coefficient = evidence.refitCoefficients[mode * 3 + i];
+                Numeric.Require(Numeric.IsFinite(coefficient) && Math.Abs(coefficient) <= 1000.0, "Invalid expansion refit coefficient");
+            }
+            Numeric.Require(FeatureExpansionChecks.ResidualMagnitude(evidence.refitCoefficients, mode * 3, kind, targets, counts, false)
+            < FeatureExpansionChecks.Tolerance, "Expansion refit did not use counted fit plus selection observations");
+            double[] score = FeatureExpansionChecks.Score(evidence.refitCoefficients, mode * 3, kind, targets, 0);
+            Numeric.Require(Math.Abs(evidence.confirmationMse[mode] - score[0]) < 1e-12
+            && Math.Abs(evidence.confirmationMaxError[mode] - score[1]) < 1e-12, "Expansion confirmation scoring is not equal-weight unique-point scoring");
+            bool selected = FeatureExpansionChecks.Pass(evidence.selectionMse[kind], evidence.selectionMaxError[kind]);
+            bool confirmed = FeatureExpansionChecks.Pass(score[0], score[1]);
+            Numeric.Require(evidence.statuses[mode] == (selected && confirmed ? 1 : 2)
+            && evidence.reasons[mode] == (!selected ? 1 : (confirmed ? 0 : 2)), "Expansion acceptance or refusal precedence mismatch");
+        }
+        if (guarded == expanded) {
+            for (int i = 0; i < 3; i = i + 1) {
+                Numeric.Require(BitConverter.DoubleToInt64Bits(evidence.refitCoefficients[i])
+                == BitConverter.DoubleToInt64Bits(evidence.refitCoefficients[3 + i]), "Identical winners did not share refit coefficient bits");
+            }
+        }
+    }
+
+    private static void CheckPublished(FeatureExpansionTrainer trainer, FeatureExpansionEvidence evidence) {
+        for (int mode = 0; mode < 2; mode = mode + 1) {
+            GuardedTransition model = trainer.Model(mode);
+            Numeric.Require(model.FeatureLimit() == (mode == 0 ? 3 : 6) && model.NumericPayloadBytes() == 132
+            && model.Status(evidence.operation) == evidence.statuses[mode], "Expansion model limit, payload or status mismatch");
+            Numeric.Require(model.Feature(evidence.operation) == (evidence.statuses[mode] == 1 ? evidence.selectedFeatures[mode] : -1),
+            "Expansion model feature disagrees with acceptance");
+            for (int i = 0; i < 3; i = i + 1) {
+                double expected = evidence.statuses[mode] == 1 ? evidence.refitCoefficients[mode * 3 + i] : 0.0;
+                Numeric.Require(BitConverter.DoubleToInt64Bits(model.Coefficient(evidence.operation, i))
+                == BitConverter.DoubleToInt64Bits(expected), "Published expansion model differs from accepted refit or canonical rejection");
+            }
+            Numeric.Require(model.CanPredict(0.25, evidence.operation) == (evidence.statuses[mode] == 1), "Published expansion availability mismatch");
+        }
+    }
+
+    private static void NonlinearCheck() {
+        int[] order = FeatureExpansionChecks.FinishOrder();
+        for (int kind = 0; kind < 6; kind = kind + 1) {
+            FeatureExpansionTrainer trainer = FeatureExpansionChecks.Trainer(FeatureExpansionChecks.GridSize);
+            int totalFit = 0;
+            int totalSelection = 0;
+            int totalConfirmation = 0;
+            for (int stage = 0; stage < order.Length; stage = stage + 1) {
+                int operation = order[stage];
+                double[] weights = FeatureExpansionChecks.ModelWeights(trainer);
+                int[] states = FeatureExpansionChecks.ModelStates(trainer);
+                double[] predictions = FeatureExpansionChecks.Predictions(trainer);
+                List<FeatureExpansionEvidence> previous = trainer.Evidence();
+                double[] targets = FeatureExpansionChecks.Targets(FeatureExpansionChecks.GridSize, operation, kind);
+                int[] counts = FeatureExpansionChecks.Counts(FeatureExpansionChecks.GridSize, operation, false);
+                FeatureExpansionChecks.ObservePoints(trainer, operation, targets, counts, -1);
+                FeatureExpansionChecks.SameDoubles(FeatureExpansionChecks.ModelWeights(trainer), weights, "Observe published expansion coefficients before Finish");
+                FeatureExpansionChecks.SameInts(FeatureExpansionChecks.ModelStates(trainer), states, "Observe published expansion state before Finish");
+                FeatureExpansionChecks.EvidencePreserved(trainer, previous, true);
+                trainer.Finish(operation);
+                FeatureExpansionEvidence evidence = FeatureExpansionChecks.EvidenceFor(trainer, operation);
+                FeatureExpansionChecks.CheckEvidence(evidence, operation, targets, counts);
+                Numeric.Require(evidence.candidateCount == (kind < 3 ? 3 : 6) && evidence.expanded == (kind < 3 ? 0 : 1)
+                && evidence.selectedFeatures[1] == kind && evidence.statuses[1] == 1 && evidence.reasons[1] == 0,
+                "Known feature did not use its bounded expansion path");
+                Numeric.Require(evidence.statuses[0] == (kind < 3 ? 1 : 2)
+                && evidence.reasons[0] == (kind < 3 ? 0 : 1), "Guarded fixture acceptance mismatch");
+                FeatureExpansionChecks.CheckPublished(trainer, evidence);
+                FeatureExpansionChecks.OtherOperationsUnchanged(trainer, operation, weights, states, predictions);
+                FeatureExpansionChecks.EvidencePreserved(trainer, previous, false);
+                for (int i = 0; i < 3; i = i + 1) {
+                    double input = -0.43 + 0.37 * (double)i;
+                    double expected = FeatureExpansionChecks.Target(input, operation, kind);
+                    Numeric.Require(Math.Abs(trainer.Model(1).Predict(input, operation) - expected) < 1e-10,
+                    "Expanded feature failed independent off-grid target");
+                    if (kind < 3) {
+                        Numeric.Require(Math.Abs(trainer.Model(0).Predict(input, operation) - expected) < 1e-10,
+                        "Guarded base feature failed independent off-grid target");
+                    }
+                }
+                totalFit = totalFit + evidence.fitSamples;
+                totalSelection = totalSelection + evidence.selectionSamples;
+                totalConfirmation = totalConfirmation + evidence.confirmationSamples;
+                FeatureExpansionChecks.CheckCounters(trainer, FeatureExpansionChecks.GridSize, totalFit, totalSelection, totalConfirmation);
+            }
+            FeatureExpansionChecks.CopyCheck(trainer);
+            FeatureExpansionChecks.EvaluationCheck(trainer);
+        }
+    }
+
+    private static void AffineAndMixtureCheck() {
+        for (int fixture = 0; fixture < 2; fixture = fixture + 1) {
+            FeatureExpansionTrainer trainer = FeatureExpansionChecks.Trainer(FeatureExpansionChecks.GridSize);
+            int kind = fixture == 0 ? -1 : 6;
+            double[] targets = FeatureExpansionChecks.Targets(FeatureExpansionChecks.GridSize, 1, kind);
+            int[] counts = FeatureExpansionChecks.Counts(FeatureExpansionChecks.GridSize, 1, false);
+            FeatureExpansionChecks.ObservePoints(trainer, 1, targets, counts, -1);
+            trainer.Finish(1);
+            FeatureExpansionEvidence evidence = FeatureExpansionChecks.EvidenceFor(trainer, 1);
+            FeatureExpansionChecks.CheckEvidence(evidence, 1, targets, counts);
+            Numeric.Require(evidence.expanded == fixture && evidence.candidateCount == (fixture == 0 ? 3 : 6),
+            "Affine tie or unrepresentable mixture used the wrong candidate bound");
+            for (int mode = 0; mode < 2; mode = mode + 1) {
+                Numeric.Require(evidence.statuses[mode] == (fixture == 0 ? 1 : 2)
+                && evidence.reasons[mode] == (fixture == 0 ? 0 : 1), "Affine tie or unrepresentable mixture acceptance mismatch");
+                if (fixture == 0) { Numeric.Require(evidence.selectedFeatures[mode] == 0, "Affine tie did not retain feature zero"); }
+            }
+            FeatureExpansionChecks.CheckPublished(trainer, evidence);
+            FeatureExpansionChecks.CheckCounters(trainer, FeatureExpansionChecks.GridSize, evidence.fitSamples, evidence.selectionSamples, evidence.confirmationSamples);
+        }
+    }
+
+    private static void ConfirmationSeparationCheck() {
+        int size = FeatureExpansionChecks.GridSize;
+        for (int fixture = 0; fixture < 2; fixture = fixture + 1) {
+            int kind = fixture == 0 ? 0 : 3;
+            FeatureExpansionTrainer original = FeatureExpansionChecks.Trainer(size);
+            FeatureExpansionTrainer changed = FeatureExpansionChecks.Trainer(size);
+            double[] targets = FeatureExpansionChecks.Targets(size, 0, kind);
+            double[] changedTargets = FeatureExpansionChecks.Targets(size, 0, kind);
+            int[] counts = FeatureExpansionChecks.Counts(size, 0, false);
+            counts[0] = 9;
+            for (int i = 0; i < size; i = i + 4) { changedTargets[i] = changedTargets[i] + 0.125; }
+            FeatureExpansionChecks.ObservePoints(original, 0, targets, counts, -1);
+            original.Finish(0);
+            double[] before = FeatureExpansionChecks.ModelWeights(changed);
+            FeatureExpansionChecks.ObservePoints(changed, 0, changedTargets, counts, 2);
+            FeatureExpansionChecks.ObservePoints(changed, 0, changedTargets, counts, 1);
+            FeatureExpansionChecks.SameDoubles(FeatureExpansionChecks.ModelWeights(changed), before, "Fit or selection labels mutated an unfinished model");
+            Numeric.Require(changed.Evidence().Count == 0, "Unfinished expansion leaked evidence");
+            FeatureExpansionChecks.ObservePoints(changed, 0, changedTargets, counts, 0);
+            changed.Finish(0);
+            FeatureExpansionEvidence first = FeatureExpansionChecks.EvidenceFor(original, 0);
+            FeatureExpansionEvidence second = FeatureExpansionChecks.EvidenceFor(changed, 0);
+            FeatureExpansionChecks.CheckEvidence(first, 0, targets, counts);
+            FeatureExpansionChecks.CheckEvidence(second, 0, changedTargets, counts);
+            FeatureExpansionChecks.SameDoubles(second.candidateCoefficients, first.candidateCoefficients, "Confirmation labels contaminated candidate fit bits");
+            FeatureExpansionChecks.SameDoubles(second.selectionMse, first.selectionMse, "Confirmation labels contaminated selection MSE bits");
+            FeatureExpansionChecks.SameDoubles(second.selectionMaxError, first.selectionMaxError, "Confirmation labels contaminated selection maximum bits");
+            FeatureExpansionChecks.SameDoubles(second.refitCoefficients, first.refitCoefficients, "Confirmation labels contaminated refit bits");
+            FeatureExpansionChecks.SameInts(second.selectedFeatures, first.selectedFeatures, "Confirmation failure retried feature selection");
+            Numeric.Require(first.statuses[1] == 1 && second.statuses[1] == 2 && second.reasons[1] == 2
+            && first.candidateCount == second.candidateCount && first.expanded == second.expanded,
+            "Confirmation perturbation failed to reject without retry or expansion");
+            if (fixture == 0) {
+                Numeric.Require(second.statuses[0] == 2 && second.reasons[0] == 2 && second.expanded == 0,
+                "Confirmation failure triggered base expansion or a guarded fallback");
+            }
+            FeatureExpansionChecks.SameInts(FeatureExpansionChecks.Counters(changed), FeatureExpansionChecks.Counters(original),
+            "Confirmation failure retried work or changed fixed capacity");
+            FeatureExpansionChecks.CheckPublished(changed, second);
+            FeatureExpansionChecks.CheckCounters(changed, size, second.fitSamples, second.selectionSamples, second.confirmationSamples);
+        }
+    }
+
+    private static void SelectionSeparationCheck() {
+        int size = FeatureExpansionChecks.GridSize;
+        FeatureExpansionTrainer original = FeatureExpansionChecks.Trainer(size);
+        FeatureExpansionTrainer changed = FeatureExpansionChecks.Trainer(size);
+        double[] targets = FeatureExpansionChecks.Targets(size, 0, 0);
+        double[] changedTargets = FeatureExpansionChecks.Targets(size, 0, 0);
+        int[] counts = FeatureExpansionChecks.Counts(size, 0, false);
+        counts[1] = 9;
+        FeatureExpansionChecks.ObservePoints(original, 0, targets, counts, -1);
+        original.Finish(0);
+        FeatureExpansionEvidence first = FeatureExpansionChecks.EvidenceFor(original, 0);
+        for (int i = 1; i < size; i = i + 4) {
+            double input = FeatureExpansionChecks.Input(i, size);
+            changedTargets[i] = first.candidateCoefficients[6] + first.candidateCoefficients[7] * input
+            + first.candidateCoefficients[8] * Math.Abs(input) + (i % 8 == 1 ? 0.0005 : -0.0005);
+        }
+        FeatureExpansionChecks.ObservePoints(changed, 0, changedTargets, counts, -1);
+        changed.Finish(0);
+        FeatureExpansionEvidence second = FeatureExpansionChecks.EvidenceFor(changed, 0);
+        FeatureExpansionChecks.CheckEvidence(first, 0, targets, counts);
+        FeatureExpansionChecks.CheckEvidence(second, 0, changedTargets, counts);
+        FeatureExpansionChecks.SameDoubles(second.candidateCoefficients, first.candidateCoefficients, "Selection labels contaminated fit-only coefficient bits");
+        Numeric.Require(first.selectedFeatures[0] == 0 && second.selectedFeatures[0] == 2
+        && first.expanded == 0 && second.expanded == 0 && second.selectionMse[2] > 0.0
+        && Math.Abs(first.selectionMse[0] - second.selectionMse[0]) > 1e-6,
+        "Selection-only perturbation did not change the selected base feature");
+        FeatureExpansionChecks.CheckPublished(changed, second);
+    }
+
+    private static void WeightedFitCheck() {
+        int size = FeatureExpansionChecks.GridSize;
+        FeatureExpansionTrainer trainer = FeatureExpansionChecks.Trainer(size);
+        double[] targets = FeatureExpansionChecks.Targets(size, 0, 0);
+        int[] counts = FeatureExpansionChecks.Counts(size, 0, false);
+        targets[2] = targets[2] + 0.15;
+        targets[1] = targets[1] - 0.07;
+        counts[2] = 11;
+        counts[1] = 9;
+        FeatureExpansionChecks.ObservePoints(trainer, 0, targets, counts, -1);
+        trainer.Finish(0);
+        FeatureExpansionEvidence evidence = FeatureExpansionChecks.EvidenceFor(trainer, 0);
+        FeatureExpansionChecks.CheckEvidence(evidence, 0, targets, counts);
+        int[] uniform = FeatureExpansionChecks.Counts(size, 0, true);
+        Numeric.Require(FeatureExpansionChecks.ResidualMagnitude(evidence.candidateCoefficients, 0, 0, targets, uniform, true) > 1e-5,
+        "Weighted candidate fixture cannot distinguish actual counts from unique points");
+        Numeric.Require(FeatureExpansionChecks.ResidualMagnitude(evidence.refitCoefficients, 0, evidence.selectedFeatures[0], targets, uniform, false) > 1e-5,
+        "Weighted refit fixture cannot distinguish actual counts from unique points");
+        FeatureExpansionChecks.CheckPublished(trainer, evidence);
+        FeatureExpansionChecks.CheckCounters(trainer, size, evidence.fitSamples, evidence.selectionSamples, evidence.confirmationSamples);
+    }
+
+    private static void MutateEvidence(FeatureExpansionEvidence evidence) {
+        evidence.operation = -1;
+        evidence.fitSamples = -1;
+        evidence.selectionSamples = -1;
+        evidence.confirmationSamples = -1;
+        evidence.candidateCount = -1;
+        evidence.expanded = -1;
+        for (int i = 0; i < evidence.gridCounts.Length; i = i + 1) { evidence.gridCounts[i] = -1; }
+        for (int i = 0; i < 2; i = i + 1) {
+            evidence.selectedFeatures[i] = -1;
+            evidence.statuses[i] = -1;
+            evidence.reasons[i] = -1;
+            evidence.confirmationMse[i] = 999.0;
+            evidence.confirmationMaxError[i] = 999.0;
+        }
+        for (int i = 0; i < 18; i = i + 1) { evidence.candidateCoefficients[i] = 999.0; }
+        for (int i = 0; i < 6; i = i + 1) {
+            evidence.selectionMse[i] = 999.0;
+            evidence.selectionMaxError[i] = 999.0;
+            evidence.refitCoefficients[i] = 999.0;
+        }
+    }
+
+    private static void CopyCheck(FeatureExpansionTrainer trainer) {
+        List<FeatureExpansionEvidence> expected = trainer.Evidence();
+        List<FeatureExpansionEvidence> detached = trainer.Evidence();
+        for (int i = 0; i < detached.Count; i = i + 1) {
+            FeatureExpansionChecks.MutateEvidence(detached[i].Copy());
+            FeatureExpansionChecks.SameEvidence(detached[i], expected[i]);
+            FeatureExpansionChecks.MutateEvidence(detached[i]);
+        }
+        detached.Clear();
+        FeatureExpansionChecks.EvidencePreserved(trainer, expected, true);
+        for (int mode = 0; mode < 2; mode = mode + 1) {
+            GuardedTransition model = trainer.Model(mode);
+            double[] weights = model.Snapshot();
+            int[] statuses = model.StatusSnapshot();
+            int[] features = model.FeatureSnapshot();
+            double[] changedWeights = model.Snapshot();
+            int[] changedStatuses = model.StatusSnapshot();
+            int[] changedFeatures = model.FeatureSnapshot();
+            for (int i = 0; i < 12; i = i + 1) { changedWeights[i] = 999.0; }
+            for (int i = 0; i < 4; i = i + 1) { changedStatuses[i] = -1; changedFeatures[i] = -1; }
+            FeatureExpansionChecks.SameDoubles(model.Snapshot(), weights, "Expansion Snapshot exposes internal coefficients");
+            FeatureExpansionChecks.SameInts(model.StatusSnapshot(), statuses, "StatusSnapshot exposes internal states");
+            FeatureExpansionChecks.SameInts(model.FeatureSnapshot(), features, "FeatureSnapshot exposes internal IDs");
+        }
+    }
+
+    private static void EvaluationCheck(FeatureExpansionTrainer trainer) {
+        double[] weights = FeatureExpansionChecks.ModelWeights(trainer);
+        int[] states = FeatureExpansionChecks.ModelStates(trainer);
+        int[] counters = FeatureExpansionChecks.Counters(trainer);
+        List<FeatureExpansionEvidence> evidence = trainer.Evidence();
+        int[] operations = FeatureExpansionChecks.FinishOrder();
+        for (int mode = 0; mode < 2; mode = mode + 1) {
+            for (int i = 0; i < 5; i = i + 1) {
+                SelectivePredictionTrace trace = SelectiveEvaluation.Predict(trainer.Model(mode), -0.8 + 0.4 * (double)i, operations);
+                Numeric.Require(trace.acceptedSteps >= 0 && trace.acceptedSteps <= operations.Length, "Selective evaluation prefix length out of range");
+            }
+        }
+        FeatureExpansionChecks.SameDoubles(FeatureExpansionChecks.ModelWeights(trainer), weights, "Safe evaluation mutated model coefficient bits");
+        FeatureExpansionChecks.SameInts(FeatureExpansionChecks.ModelStates(trainer), states, "Safe evaluation mutated model state");
+        FeatureExpansionChecks.SameInts(FeatureExpansionChecks.Counters(trainer), counters, "Safe evaluation mutated training counters");
+        FeatureExpansionChecks.EvidencePreserved(trainer, evidence, true);
+    }
+
+    private static void CapacityCheck() {
+        int size = FeatureExpansionChecks.GridSize;
+        FeatureExpansionTrainer trainer = FeatureExpansionChecks.Trainer(size);
+        double[] targets = FeatureExpansionChecks.Targets(size, 0, 0);
+        int[] counts = FeatureExpansionChecks.Counts(size, 0, true);
+        for (int round = 0; round < 32; round = round + 1) {
+            FeatureExpansionChecks.ObservePoints(trainer, 0, targets, counts, -1);
+            FeatureExpansionChecks.CheckCounters(trainer, size, (size / 2) * (round + 1), (size / 4) * (round + 1), (size / 4) * (round + 1));
+            Numeric.Require(trainer.Evidence().Count == 0, "Repeated samples grew completed expansion evidence");
+        }
+        for (int i = 0; i < size; i = i + 1) { counts[i] = 32; }
+        trainer.Finish(0);
+        FeatureExpansionEvidence evidence = FeatureExpansionChecks.EvidenceFor(trainer, 0);
+        FeatureExpansionChecks.CheckEvidence(evidence, 0, targets, counts);
+        FeatureExpansionChecks.CheckCounters(trainer, size, (size / 2) * 32, (size / 4) * 32, (size / 4) * 32);
+        FeatureExpansionChecks.CopyCheck(trainer);
+        FeatureExpansionChecks.RejectTrainer(trainer, (int ignored) => { trainer.Finish(0); }, "Feature expansion operation already completed");
+        FeatureExpansionChecks.CheckCounters(FeatureExpansionChecks.Trainer(8), 8, 0, 0, 0);
+        FeatureExpansionChecks.CheckCounters(FeatureExpansionChecks.Trainer(1024), 1024, 0, 0, 0);
+    }
+
+    private static JsonValue Ints(int[] values) {
+        JsonValue result = JsonValue.NewArray();
+        for (int i = 0; i < values.Length; i = i + 1) { result.AppendInt(values[i]); }
+        return result;
+    }
+
+    private static JsonValue Doubles(double[] values) {
+        JsonValue result = JsonValue.NewArray();
+        for (int i = 0; i < values.Length; i = i + 1) { result.AppendDouble(values[i]); }
+        return result;
+    }
+
+    private static JsonValue EvidenceJson(FeatureExpansionEvidence evidence) {
+        JsonValue result = JsonValue.NewObject();
+        result.PutInt("operation", evidence.operation);
+        result.PutInt("fitSamples", evidence.fitSamples);
+        result.PutInt("selectionSamples", evidence.selectionSamples);
+        result.PutInt("confirmationSamples", evidence.confirmationSamples);
+        result.PutInt("candidateCount", evidence.candidateCount);
+        result.PutInt("expanded", evidence.expanded);
+        result.Put("gridCounts", FeatureExpansionChecks.Ints(evidence.gridCounts));
+        result.Put("selectedFeatures", FeatureExpansionChecks.Ints(evidence.selectedFeatures));
+        result.Put("statuses", FeatureExpansionChecks.Ints(evidence.statuses));
+        result.Put("reasons", FeatureExpansionChecks.Ints(evidence.reasons));
+        result.Put("candidateCoefficients", FeatureExpansionChecks.Doubles(evidence.candidateCoefficients));
+        result.Put("selectionMse", FeatureExpansionChecks.Doubles(evidence.selectionMse));
+        result.Put("selectionMaxError", FeatureExpansionChecks.Doubles(evidence.selectionMaxError));
+        result.Put("refitCoefficients", FeatureExpansionChecks.Doubles(evidence.refitCoefficients));
+        result.Put("confirmationMse", FeatureExpansionChecks.Doubles(evidence.confirmationMse));
+        result.Put("confirmationMaxError", FeatureExpansionChecks.Doubles(evidence.confirmationMaxError));
+        return result;
+    }
+
+    private static JsonValue CounterJson(FeatureExpansionTrainer trainer) {
+        JsonValue result = JsonValue.NewObject();
+        result.PutInt("observedSamples", trainer.ObservedSamples());
+        result.PutInt("fitSamples", trainer.FitSamples());
+        result.PutInt("selectionSamples", trainer.SelectionSamples());
+        result.PutInt("confirmationSamples", trainer.ConfirmationSamples());
+        result.PutInt("candidateFitObservations", trainer.CandidateFitObservations());
+        result.PutInt("candidateFitPointInsertions", trainer.CandidateFitPointInsertions());
+        result.PutInt("solveCount", trainer.SolveCount());
+        result.PutInt("selectionPredictions", trainer.SelectionPredictions());
+        result.PutInt("confirmationPredictions", trainer.ConfirmationPredictions());
+        result.PutInt("refitPointInsertions", trainer.RefitPointInsertions());
+        result.PutInt("expansionOperations", trainer.ExpansionOperations());
+        result.PutInt("stateBytes", trainer.StateBytes());
+        result.PutInt("solveScratchBytes", trainer.SolveScratchBytes());
+        return result;
+    }
+
+    private static JsonValue Trace() {
+        int size = 8;
+        FeatureExpansionTrainer trainer = FeatureExpansionChecks.Trainer(size);
+        JsonValue samples = JsonValue.NewArray();
+        int[] order = FeatureExpansionChecks.FinishOrder();
+        for (int stage = 0; stage < order.Length; stage = stage + 1) {
+            int operation = order[stage];
+            int kind = operation == 0 ? 0 : (operation == 1 ? 3 : (operation == 2 ? 5 : 6));
+            double[] targets = FeatureExpansionChecks.Targets(size, operation, kind);
+            int[] counts = FeatureExpansionChecks.Counts(size, operation, false);
+            double[] weights = FeatureExpansionChecks.ModelWeights(trainer);
+            int[] states = FeatureExpansionChecks.ModelStates(trainer);
+            double[] predictions = FeatureExpansionChecks.Predictions(trainer);
+            List<FeatureExpansionEvidence> previous = trainer.Evidence();
+            FeatureExpansionChecks.ObservePoints(trainer, operation, targets, counts, -1);
+            trainer.Finish(operation);
+            FeatureExpansionEvidence evidence = FeatureExpansionChecks.EvidenceFor(trainer, operation);
+            FeatureExpansionChecks.CheckEvidence(evidence, operation, targets, counts);
+            FeatureExpansionChecks.CheckPublished(trainer, evidence);
+            FeatureExpansionChecks.OtherOperationsUnchanged(trainer, operation, weights, states, predictions);
+            FeatureExpansionChecks.EvidencePreserved(trainer, previous, false);
+            for (int i = 0; i < size; i = i + 1) {
+                JsonValue sample = JsonValue.NewObject();
+                sample.PutInt("operation", operation);
+                sample.PutInt("gridIndex", i);
+                sample.PutDouble("input", FeatureExpansionChecks.Input(i, size));
+                sample.PutDouble("target", targets[i]);
+                sample.PutInt("count", counts[i]);
+                samples.Append(sample);
+            }
+        }
+        List<FeatureExpansionEvidence> completed = trainer.Evidence();
+        Numeric.Require(completed.Count == 4, "Expansion trace omitted completed operations");
+        JsonValue evidenceJson = JsonValue.NewArray();
+        int fit = 0;
+        int selection = 0;
+        int confirmation = 0;
+        for (int i = 0; i < completed.Count; i = i + 1) {
+            Numeric.Require(completed[i].operation == i, "Expansion trace evidence is not sorted by operation");
+            evidenceJson.Append(FeatureExpansionChecks.EvidenceJson(completed[i]));
+            fit = fit + completed[i].fitSamples;
+            selection = selection + completed[i].selectionSamples;
+            confirmation = confirmation + completed[i].confirmationSamples;
+        }
+        FeatureExpansionChecks.CheckCounters(trainer, size, fit, selection, confirmation);
+        JsonValue models = JsonValue.NewArray();
+        for (int mode = 0; mode < 2; mode = mode + 1) {
+            GuardedTransition predictor = trainer.Model(mode);
+            JsonValue model = JsonValue.NewObject();
+            model.PutInt("mode", mode);
+            model.PutInt("featureLimit", predictor.FeatureLimit());
+            model.Put("statuses", FeatureExpansionChecks.Ints(predictor.StatusSnapshot()));
+            model.Put("features", FeatureExpansionChecks.Ints(predictor.FeatureSnapshot()));
+            model.Put("coefficients", FeatureExpansionChecks.Doubles(predictor.Snapshot()));
+            models.Append(model);
+        }
+        FeatureExpansionChecks.CopyCheck(trainer);
+        FeatureExpansionChecks.EvaluationCheck(trainer);
+        JsonValue result = JsonValue.NewObject();
+        result.PutInt("schemaVersion", 1);
+        result.PutInt("trainingGridSize", size);
+        result.PutDouble("maximumMse", FeatureExpansionChecks.MaximumMse);
+        result.PutDouble("maximumAbsoluteError", FeatureExpansionChecks.MaximumAbsoluteError);
+        result.Put("finishOrder", FeatureExpansionChecks.Ints(order));
+        result.Put("samples", samples);
+        result.Put("evidence", evidenceJson);
+        result.Put("models", models);
+        result.Put("counters", FeatureExpansionChecks.CounterJson(trainer));
+        return result;
+    }
+
+    public static JsonValue Run(ExperimentConfig config) {
+        Numeric.Require(config.Expansion(), "Feature expansion checks require protocol 5");
+        FeatureExpansionChecks.FeatureAndModelCheck();
+        FeatureExpansionChecks.NonlinearCheck();
+        FeatureExpansionChecks.AffineAndMixtureCheck();
+        FeatureExpansionChecks.ConfirmationSeparationCheck();
+        FeatureExpansionChecks.SelectionSeparationCheck();
+        FeatureExpansionChecks.WeightedFitCheck();
+        FeatureExpansionChecks.RejectionCheck();
+        FeatureExpansionChecks.FinishFailureCheck();
+        FeatureExpansionChecks.RankAndOverflowCheck();
+        FeatureExpansionChecks.SelectivePrefixCheck();
+        FeatureExpansionChecks.CapacityCheck();
+        return FeatureExpansionChecks.Trace();
+    }
+}

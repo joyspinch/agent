@@ -1,0 +1,140 @@
+using System;
+using System.IO;
+using System.Json;
+using System.Net.Http;
+using System.Net.Http.Client;
+using Growth.Core;
+using Growth.Application;
+
+namespace Growth.Infrastructure;
+
+public class ProgramCoach {
+    private static string Instructions() {
+        return "Create one JSON teaching course for a bounded structure-program student. "
+        + "Return only a JSON object with exactly schemaVersion:1 and lessons:[...]. "
+        + "There must be exactly 45 lessons: exactly three lessons for each action 0 through 14. "
+        + "Every lesson has exactly action, text, input, other, expected. "
+        + "All 45 text descriptions must differ, be nonempty short English, and have at most 512 characters. "
+        + "Describe the requested operation naturally; never put an action number or operation number in text. "
+        + "Do not include code, markdown, evaluation tasks, or additional fields. "
+        + "Integer values are objects with exactly type:0, scalar:<integer>. "
+        + "Integer-list values are objects with exactly type:1, items:[<integers>]. "
+        + "All integers and intermediate results must be within -1000000..1000000; lists have at most 64 items. "
+        + "Use small example numbers so every result is in range. "
+        + "For all unary actions, other is JSON null. Binary actions use an integer other value. "
+        + "expected must be the exact result of applying the indicated primitive to input and other. "
+        + "The primitives are: "
+        + "0 integer negate; 1 integer absolute value; 2 integer square; "
+        + "3 integer input plus other; 4 integer input minus other; 5 integer input times other; "
+        + "6 minimum of input and other; 7 maximum of input and other; "
+        + "8 negate each list item; 9 absolute value of each list item; 10 square each list item; "
+        + "11 keep only strictly positive list items; 12 keep only nonnegative list items; "
+        + "13 sum of list items returning an integer (empty sum is zero); "
+        + "14 number of list items returning an integer. "
+        + "Actions 0..2 consume and return integers; 3..7 consume two integers and return an integer; "
+        + "8..12 consume and return lists in original order; 13..14 consume a list and return an integer. "
+        + "Produce the entire course now in one response.";
+    }
+
+    private static JsonValue Request(ProgramLearningPlan plan) {
+        JsonValue root = JsonValue.NewObject();
+        root.PutStr("model", plan.model);
+        root.PutBool("stream", false);
+        root.PutInt("temperature", 0);
+        root.PutInt("max_tokens", 8192);
+        JsonValue format = JsonValue.NewObject();
+        format.PutStr("type", "text");
+        root.Put("response_format", format);
+        JsonValue template = JsonValue.NewObject();
+        template.PutBool("enable_thinking", false);
+        root.Put("chat_template_kwargs", template);
+        JsonValue messages = JsonValue.NewArray();
+        JsonValue system = JsonValue.NewObject();
+        system.PutStr("role", "system");
+        system.PutStr("content", "Return only the requested course JSON object. Do not output reasoning, thinking, markdown, or code.");
+        messages.Append(system);
+        JsonValue message = JsonValue.NewObject();
+        message.PutStr("role", "user");
+        message.PutStr("content", ProgramCoach.Instructions());
+        messages.Append(message);
+        root.Put("messages", messages);
+        return root;
+    }
+
+    private static void SaveResponseMeta(string path, int statusCode, int timeoutMs, bool timedOut, string error) {
+        JsonValue root = JsonValue.NewObject();
+        root.PutInt("schemaVersion", 1);
+        root.PutInt("statusCode", statusCode);
+        root.PutInt("timeoutMs", timeoutMs);
+        root.PutBool("timedOut", timedOut);
+        root.PutStr("error", error);
+        ProgramLearningFile.WriteNew(path, root.ToJson());
+    }
+
+    private static ProgramLesson[] ResponseCourse(string body) {
+        JsonValue root = JsonValue.Parse(body);
+        Numeric.Require(root.IsObject(), "Coach response must be a JSON object");
+        JsonValue choices = JsonFields.Array(root, "choices", 1);
+        JsonValue choice = choices.At(0);
+        Numeric.Require(choice != null && choice.IsObject(), "Invalid coach choice");
+        JsonValue finish = JsonFields.Field(choice, "finish_reason");
+        Numeric.Require(finish.IsString() && finish.AsString("") == "stop", "Coach response did not finish normally");
+        JsonValue message = JsonFields.Field(choice, "message");
+        Numeric.Require(message.IsObject(), "Invalid coach message");
+        JsonValue content = JsonFields.Field(message, "content");
+        Numeric.Require(content.IsString(), "Coach message content must be JSON text");
+        return ProgramLearningFile.ParseCourse(content.AsString(""));
+    }
+
+    public static async ProgramLesson[] Fetch(ProgramLearningPlan plan, string directory) {
+        Numeric.Require(plan != null, "Missing program learning plan");
+        plan.Validate();
+        Numeric.Require(Directory.Exists(directory), "Runner must prepare the program learning output directory");
+        string coursePath = Path.Combine(directory, "course.json");
+        ProgramLearningFile.AssertNewFile(coursePath);
+        if (plan.curriculumPath.Length > 0) {
+            ProgramLesson[] lessons = ProgramLearningFile.LoadCourse(plan.curriculumPath);
+            ProgramLearningFile.SaveCourse(coursePath, lessons);
+            return lessons;
+        }
+
+        string requestPath = Path.Combine(directory, "request.json");
+        string responsePath = Path.Combine(directory, "response.json");
+        string metaPath = Path.Combine(directory, "response-meta.json");
+        ProgramLearningFile.AssertNewFile(requestPath);
+        ProgramLearningFile.AssertNewFile(responsePath);
+        ProgramLearningFile.AssertNewFile(metaPath);
+        HttpClient client = new HttpClient(plan.host, plan.port);
+        client.SetTimeout(plan.timeoutMs);
+        client.SetHeader("Content-Type", "application/json");
+        client.SetHeader("Accept", "application/json");
+        try {
+            if (plan.apiKeyEnvironment.Length > 0) {
+                string token = Environment.GetEnvironmentVariable(plan.apiKeyEnvironment).Trim();
+                Numeric.Require(token.Length > 0, "Configured coach API key environment variable is empty");
+                Numeric.Require(token.IndexOf("\r") < 0 && token.IndexOf("\n") < 0, "Invalid coach API key header");
+                client.SetBearerToken(token);
+            }
+            string request = ProgramCoach.Request(plan).ToJson();
+            ProgramLearningFile.WriteNew(requestPath, request);
+            HttpResponse response;
+            try {
+                // No policy retry is enabled: one request, including failed courses.
+                response = await client.SendAsync("POST", plan.path, request);
+            } catch (HttpRequestException error) {
+                ProgramCoach.SaveResponseMeta(metaPath, 0, plan.timeoutMs,
+                error.Message.IndexOf("timed out") >= 0, error.Message);
+                throw error;
+            }
+            ProgramLearningFile.WriteNew(responsePath, response.body);
+            ProgramCoach.SaveResponseMeta(metaPath, response.statusCode, plan.timeoutMs, false, "");
+            Numeric.Require(response.statusCode >= 200 && response.statusCode < 300,
+            "Coach returned HTTP " + Convert.ToString(response.statusCode) + "; see response.json");
+            ProgramLesson[] lessons = ProgramCoach.ResponseCourse(response.body);
+            ProgramLearningFile.SaveCourse(coursePath, lessons);
+            return lessons;
+        } finally {
+            client.Dispose();
+        }
+    }
+}

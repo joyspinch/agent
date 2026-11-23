@@ -1,0 +1,10 @@
+# Project instructions
+
+- This is a Zan CPU research prototype for bounded continual learning, not a language model. Do not label toy-task accuracy as evidence of general intelligence, natural-language understanding, lower energy use or faster text generation.
+- Keep model prediction independent of `RuleWorld`, labels and replay. Only training/oracle and evaluator code may compute expected results.
+- Training may consume only the training grid. Evaluation uses a disjoint grid and never updates parameters or replay. Preserve seeds, phase orders and all baseline results, including failures.
+- No SDK edits or toolchain copies. Use the current SDK at `D:/project/zan-lang`; compiler calls run inside its shared build gate. Source/outputs belong to this project.
+- Use `scripts/run.ps1` as the canonical build/run entry point; `scripts/run.py` is a compatibility wrapper only. Daily development requires no Python: enumerate all project sources, invoke the SDK formatter, compile development and release variants through the shared gate, capture nonempty logs and run Zan self-tests in subprocesses. Independent Python oracle checks remain an explicit research verification step.
+- Keep only the latest daily build in `build/current/`. Full research experiments require an explicit name under `build/runs/`; never create automatic timestamp runs. Keep readable research summaries under `build/evidence/` and verified compressed history under `build/archive/`. Use `scripts/artifacts.ps1` to preview/archive/restore; remove expanded inputs only after every archived file and checksum is verified. Retain all seeds, orders and failure evidence in the archive. Scratch probes belong in `_scratch/`. No git commit/push unless the user requests it.
+- Before accepting training changes, run numerical gradient checks, fixed-capacity replay tests, independent Python oracle checks and cross-process checkpoint restore checks. Malformed checkpoint data must fail explicitly.
+- Resource reports distinguish fixed numeric payload estimates from observed process memory and artifact sizes. This version saves inference weights only, not exact training-resume state.

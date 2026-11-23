@@ -1,0 +1,79 @@
+using System.Collections.Generic;
+using Growth.Core;
+using Growth.Tasks;
+
+namespace Growth.Evaluation;
+
+public class ProgramTaskEvaluation {
+    public string id;
+    public int[] actions;
+    public int[] expectedActions;
+    public bool structureCorrect;
+    public int cases;
+    public int passed;
+    public string source;
+}
+
+public class ProgramEvaluationResult {
+    public int atomicTasks;
+    public int atomicCorrect;
+    public int compositeTasks;
+    public int compositeCorrect;
+    public int behaviorCases;
+    public int behaviorPassed;
+    public List<ProgramTaskEvaluation> tasks;
+}
+
+public class ProgramEvaluation {
+    private static bool Equal(ProgramValue actual, ProgramValue expected) {
+        if (actual.type != expected.type) { return false; }
+        if (actual.type == 0) { return actual.scalar == expected.scalar; }
+        if (actual.items.Length != expected.items.Length) { return false; }
+        for (int i = 0; i < actual.items.Length; i = i + 1) {
+            if (actual.items[i] != expected.items[i]) { return false; }
+        }
+        return true;
+    }
+
+    public static ProgramEvaluationResult Run(IProgramBuilder student) {
+        Numeric.Require(student != null, "Missing program builder");
+        ProgramEvaluationResult result = new ProgramEvaluationResult();
+        result.tasks = new List<ProgramTaskEvaluation>();
+        List<ProgramTask> tasks = ProgramTasks.All();
+        for (int index = 0; index < tasks.Count; index = index + 1) {
+            ProgramTask task = tasks[index];
+            // Freeze the student's choice before any expected behavior is evaluated.
+            StructuredProgram program = student.Build(task.graph);
+            int[] actions = program.ActionSnapshot();
+            bool correct = true;
+            for (int node = 0; node < actions.Length; node = node + 1) {
+                if (actions[node] != task.expectedActions[node]) { correct = false; }
+            }
+            ProgramTaskEvaluation row = new ProgramTaskEvaluation();
+            row.id = task.id;
+            row.actions = actions;
+            row.expectedActions = task.expectedActions;
+            row.structureCorrect = correct;
+            row.cases = 8;
+            row.source = program.PythonSource("solve");
+            StructuredProgram oracle = new StructuredProgram(task.graph, task.expectedActions);
+            for (int input = 0; input < row.cases; input = input + 1) {
+                int[] values = ProgramTasks.Values(input);
+                ProgramValue actual = program.Execute(ProgramTasks.X(input), ProgramTasks.Y(input), values);
+                ProgramValue expected = oracle.Execute(ProgramTasks.X(input), ProgramTasks.Y(input), values);
+                if (ProgramEvaluation.Equal(actual, expected)) { row.passed = row.passed + 1; }
+            }
+            if (index < 30) {
+                result.atomicTasks = result.atomicTasks + 1;
+                if (correct) { result.atomicCorrect = result.atomicCorrect + 1; }
+            } else {
+                result.compositeTasks = result.compositeTasks + 1;
+                if (correct) { result.compositeCorrect = result.compositeCorrect + 1; }
+            }
+            result.behaviorCases = result.behaviorCases + row.cases;
+            result.behaviorPassed = result.behaviorPassed + row.passed;
+            result.tasks.Add(row);
+        }
+        return result;
+    }
+}

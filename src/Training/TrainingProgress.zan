@@ -1,0 +1,6 @@
+namespace Growth.Training;
+
+public class TrainingProgress {
+    public int optimizerSteps;
+    public int sampleUpdates;
+}

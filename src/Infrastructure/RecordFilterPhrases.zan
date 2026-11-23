@@ -1,0 +1,30 @@
+using System.Collections.Generic;
+using Growth.Core;
+
+namespace Growth.Infrastructure;
+
+internal class RecordFilterPhrases {
+    private Dictionary<string, RecordFilterLesson> first = new Dictionary<string, RecordFilterLesson>();
+    private Dictionary<string, RecordFilterLesson> active = new Dictionary<string, RecordFilterLesson>();
+
+    public void Add(RecordFilterLesson lesson) {
+        RecordFilterLesson prior = null;
+        if (!this.first.TryGetValue(lesson.anchor, out prior)) {
+            this.first[lesson.anchor] = lesson;
+            return;
+        }
+        Numeric.Require(prior.pattern == lesson.pattern && prior.filter.SameDefinition(lesson.filter),
+        "Conflicting record phrase lesson: " + lesson.anchor);
+        if (!prior.context.SameDefinition(lesson.context)) { this.active[lesson.anchor] = prior; }
+    }
+
+    public RecordFilterLesson Match(string[] words, int start) {
+        RecordFilterLesson lesson = null;
+        if (!this.active.TryGetValue(words[start] + " " + words[start + 1], out lesson) ||
+        lesson.tokens.Length > words.Length - start) { return null; }
+        for (int i = 2; i < lesson.tokens.Length; i = i + 1) {
+            if (lesson.tokens[i] != "$" && lesson.tokens[i] != words[start + i]) { return null; }
+        }
+        return lesson;
+    }
+}

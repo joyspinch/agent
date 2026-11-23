@@ -1,0 +1,7 @@
+using Growth.Cli;
+
+public class Program {
+    public static async int Main() {
+        return await AgentCli.Run();
+    }
+}

@@ -1,0 +1,153 @@
+using System.Collections.Generic;
+using Growth.Core;
+
+namespace Growth.Tasks;
+
+public class RequirementTask {
+    public string id;
+    public string text;
+    public int kind;
+    public RequirementExpression expression;
+}
+
+public class RequirementTasks {
+    public const int AtomicKind = 0;
+    public const int CompositeKind = 1;
+    public const int RejectionKind = 2;
+
+    private static RequirementExpression Unary(int action, RequirementExpression operand) {
+        return RequirementExpression.Apply(action, operand, null);
+    }
+
+    private static RequirementExpression Binary(int action, RequirementExpression left, RequirementExpression right) {
+        return RequirementExpression.Apply(action, left, right);
+    }
+
+    public static RequirementTask Make(string id, string text, int kind, RequirementExpression expression) {
+        Numeric.Require(kind >= RequirementTasks.AtomicKind && kind <= RequirementTasks.RejectionKind,
+        "Invalid requirement task kind");
+        Numeric.Require((kind == RequirementTasks.RejectionKind) == (expression == null),
+        "Requirement task expectation does not match its kind");
+        RequirementTask task = new RequirementTask();
+        task.id = id;
+        task.text = text;
+        task.kind = kind;
+        task.expression = expression;
+        return task;
+    }
+
+    public static List<RequirementTask> All() {
+        // Fixed before requesting a course. These expectations are evaluator-only data.
+        RequirementExpression x = RequirementExpression.Leaf(-1);
+        RequirementExpression y = RequirementExpression.Leaf(-2);
+        RequirementExpression values = RequirementExpression.Leaf(-3);
+        List<RequirementTask> tasks = new List<RequirementTask>();
+        tasks.Add(RequirementTasks.Make("atomic-0", "negate x", RequirementTasks.AtomicKind,
+        RequirementTasks.Unary(0, x)));
+        tasks.Add(RequirementTasks.Make("atomic-1", "absolute value of x", RequirementTasks.AtomicKind,
+        RequirementTasks.Unary(1, x)));
+        tasks.Add(RequirementTasks.Make("atomic-2", "square of x", RequirementTasks.AtomicKind,
+        RequirementTasks.Unary(2, x)));
+        tasks.Add(RequirementTasks.Make("atomic-3", "add x and y", RequirementTasks.AtomicKind,
+        RequirementTasks.Binary(3, x, y)));
+        tasks.Add(RequirementTasks.Make("atomic-4", "subtract y from x", RequirementTasks.AtomicKind,
+        RequirementTasks.Binary(4, x, y)));
+        tasks.Add(RequirementTasks.Make("atomic-5", "multiply x and y", RequirementTasks.AtomicKind,
+        RequirementTasks.Binary(5, x, y)));
+        tasks.Add(RequirementTasks.Make("atomic-6", "minimum of x and y", RequirementTasks.AtomicKind,
+        RequirementTasks.Binary(6, x, y)));
+        tasks.Add(RequirementTasks.Make("atomic-7", "maximum of x and y", RequirementTasks.AtomicKind,
+        RequirementTasks.Binary(7, x, y)));
+        tasks.Add(RequirementTasks.Make("atomic-8", "negate values", RequirementTasks.AtomicKind,
+        RequirementTasks.Unary(8, values)));
+        tasks.Add(RequirementTasks.Make("atomic-9", "absolute value of values", RequirementTasks.AtomicKind,
+        RequirementTasks.Unary(9, values)));
+        tasks.Add(RequirementTasks.Make("atomic-10", "square of values", RequirementTasks.AtomicKind,
+        RequirementTasks.Unary(10, values)));
+        tasks.Add(RequirementTasks.Make("atomic-11", "positive items of values", RequirementTasks.AtomicKind,
+        RequirementTasks.Unary(11, values)));
+        tasks.Add(RequirementTasks.Make("atomic-12", "nonnegative items of values", RequirementTasks.AtomicKind,
+        RequirementTasks.Unary(12, values)));
+        tasks.Add(RequirementTasks.Make("atomic-13", "sum of values", RequirementTasks.AtomicKind,
+        RequirementTasks.Unary(13, values)));
+        tasks.Add(RequirementTasks.Make("atomic-14", "count of values", RequirementTasks.AtomicKind,
+        RequirementTasks.Unary(14, values)));
+
+        // Each adjacent a/b pair contrasts order, operand binding, or nesting.
+        tasks.Add(RequirementTasks.Make("composite-00-a", "return negate subtract x from y", RequirementTasks.CompositeKind,
+        RequirementTasks.Unary(0, RequirementTasks.Binary(4, y, x))));
+        tasks.Add(RequirementTasks.Make("composite-00-b", "return negate subtract y from x", RequirementTasks.CompositeKind,
+        RequirementTasks.Unary(0, RequirementTasks.Binary(4, x, y))));
+        tasks.Add(RequirementTasks.Make("composite-01-a", "square of sum of values", RequirementTasks.CompositeKind,
+        RequirementTasks.Unary(2, RequirementTasks.Unary(13, values))));
+        tasks.Add(RequirementTasks.Make("composite-01-b", "sum of square of values", RequirementTasks.CompositeKind,
+        RequirementTasks.Unary(13, RequirementTasks.Unary(10, values))));
+        tasks.Add(RequirementTasks.Make("composite-02-a", "absolute value of sum of values", RequirementTasks.CompositeKind,
+        RequirementTasks.Unary(1, RequirementTasks.Unary(13, values))));
+        tasks.Add(RequirementTasks.Make("composite-02-b", "sum of absolute value of values", RequirementTasks.CompositeKind,
+        RequirementTasks.Unary(13, RequirementTasks.Unary(9, values))));
+        tasks.Add(RequirementTasks.Make("composite-03-a", "return positive items of negate values", RequirementTasks.CompositeKind,
+        RequirementTasks.Unary(11, RequirementTasks.Unary(8, values))));
+        tasks.Add(RequirementTasks.Make("composite-03-b", "return negate positive items of values", RequirementTasks.CompositeKind,
+        RequirementTasks.Unary(8, RequirementTasks.Unary(11, values))));
+        tasks.Add(RequirementTasks.Make("composite-04-a", "compute nonnegative items of negate values", RequirementTasks.CompositeKind,
+        RequirementTasks.Unary(12, RequirementTasks.Unary(8, values))));
+        tasks.Add(RequirementTasks.Make("composite-04-b", "compute negate nonnegative items of values", RequirementTasks.CompositeKind,
+        RequirementTasks.Unary(8, RequirementTasks.Unary(12, values))));
+        tasks.Add(RequirementTasks.Make("composite-05-a", "subtract sum of values from square of x", RequirementTasks.CompositeKind,
+        RequirementTasks.Binary(4, RequirementTasks.Unary(2, x), RequirementTasks.Unary(13, values))));
+        tasks.Add(RequirementTasks.Make("composite-05-b", "subtract square of x from sum of values", RequirementTasks.CompositeKind,
+        RequirementTasks.Binary(4, RequirementTasks.Unary(13, values), RequirementTasks.Unary(2, x))));
+        tasks.Add(RequirementTasks.Make("composite-06-a", "compute subtract x from subtract y from sum of values", RequirementTasks.CompositeKind,
+        RequirementTasks.Binary(4, RequirementTasks.Binary(4, RequirementTasks.Unary(13, values), y), x)));
+        tasks.Add(RequirementTasks.Make("composite-06-b", "compute subtract subtract x from y from sum of values", RequirementTasks.CompositeKind,
+        RequirementTasks.Binary(4, RequirementTasks.Unary(13, values), RequirementTasks.Binary(4, y, x))));
+        tasks.Add(RequirementTasks.Make("composite-07-a", "square of add x and y", RequirementTasks.CompositeKind,
+        RequirementTasks.Unary(2, RequirementTasks.Binary(3, x, y))));
+        tasks.Add(RequirementTasks.Make("composite-07-b", "add square of x and y", RequirementTasks.CompositeKind,
+        RequirementTasks.Binary(3, RequirementTasks.Unary(2, x), y)));
+        tasks.Add(RequirementTasks.Make("composite-08-a", "absolute value of subtract x from y", RequirementTasks.CompositeKind,
+        RequirementTasks.Unary(1, RequirementTasks.Binary(4, y, x))));
+        tasks.Add(RequirementTasks.Make("composite-08-b", "subtract absolute value of x from y", RequirementTasks.CompositeKind,
+        RequirementTasks.Binary(4, y, RequirementTasks.Unary(1, x))));
+        tasks.Add(RequirementTasks.Make("composite-09-a", "sum of positive items of square of values", RequirementTasks.CompositeKind,
+        RequirementTasks.Unary(13, RequirementTasks.Unary(11, RequirementTasks.Unary(10, values)))));
+        tasks.Add(RequirementTasks.Make("composite-09-b", "sum of square of positive items of values", RequirementTasks.CompositeKind,
+        RequirementTasks.Unary(13, RequirementTasks.Unary(10, RequirementTasks.Unary(11, values)))));
+        tasks.Add(RequirementTasks.Make("composite-10-a", "count of positive items of negate values", RequirementTasks.CompositeKind,
+        RequirementTasks.Unary(14, RequirementTasks.Unary(11, RequirementTasks.Unary(8, values)))));
+        tasks.Add(RequirementTasks.Make("composite-10-b", "count of negate positive items of values", RequirementTasks.CompositeKind,
+        RequirementTasks.Unary(14, RequirementTasks.Unary(8, RequirementTasks.Unary(11, values)))));
+        tasks.Add(RequirementTasks.Make("composite-11-a", "maximum of minimum of x and y and sum of values", RequirementTasks.CompositeKind,
+        RequirementTasks.Binary(7, RequirementTasks.Binary(6, x, y), RequirementTasks.Unary(13, values))));
+        tasks.Add(RequirementTasks.Make("composite-11-b", "minimum of x and maximum of y and sum of values", RequirementTasks.CompositeKind,
+        RequirementTasks.Binary(6, x, RequirementTasks.Binary(7, y, RequirementTasks.Unary(13, values)))));
+
+        tasks.Add(RequirementTasks.Make("reject-0", "sort values", RequirementTasks.RejectionKind, null));
+        tasks.Add(RequirementTasks.Make("reject-1", "sum of x", RequirementTasks.RejectionKind, null));
+        tasks.Add(RequirementTasks.Make("reject-2", "subtract values from x", RequirementTasks.RejectionKind, null));
+        tasks.Add(RequirementTasks.Make("reject-3", "absolute value of", RequirementTasks.RejectionKind, null));
+        tasks.Add(RequirementTasks.Make("reject-4", "add x and values", RequirementTasks.RejectionKind, null));
+        tasks.Add(RequirementTasks.Make("reject-5", "positive items of y", RequirementTasks.RejectionKind, null));
+        tasks.Add(RequirementTasks.Make("reject-6", "multiply x and", RequirementTasks.RejectionKind, null));
+        tasks.Add(RequirementTasks.Make("reject-7", "divide x by y", RequirementTasks.RejectionKind, null));
+        Numeric.Require(tasks.Count == 47, "Requirement task fixture must contain 47 tasks");
+        return tasks;
+    }
+
+    public static int InputCount() { return 8; }
+
+    public static int X(int index) {
+        Numeric.Require(index >= 0 && index < RequirementTasks.InputCount(), "Invalid requirement input fixture");
+        int[] values = new int[] {-3, -2, 0, 1, 4, 3, -5, 2};
+        return values[index];
+    }
+
+    public static int Y(int index) {
+        Numeric.Require(index >= 0 && index < RequirementTasks.InputCount(), "Invalid requirement input fixture");
+        int[] values = new int[] {2, -4, 0, -1, 4, 0, 3, -2};
+        return values[index];
+    }
+
+    public static int[] Values(int index) { return ProgramTasks.Values(index); }
+}

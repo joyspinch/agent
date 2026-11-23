@@ -1,0 +1,171 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Json;
+using System.Text;
+using Growth.Application;
+using Growth.Core;
+using Growth.Evaluation;
+
+namespace Growth.Infrastructure;
+
+public class RecordProcessMeasurement {
+    private const string Protocol = "windows-record-working-set-v1";
+    private const int TimeoutMilliseconds = 30000;
+    private const int MaximumReceiptBytes = 16384;
+
+    #if WINDOWS
+    [DllImport("kernel32", EntryPoint = "GetCurrentProcess")]
+    private static extern nint CurrentProcess();
+
+    [DllImport("kernel32", EntryPoint = "K32GetProcessMemoryInfo")]
+    private static extern int ProcessMemoryInfo(nint process, byte[] counters, int size);
+    #endif
+
+    private static long PeakWorkingSet() {
+        #if WINDOWS
+        // PROCESS_MEMORY_COUNTERS: two DWORDs followed by eight SIZE_T fields.
+        int pointerSize = Environment.Is64BitProcess ? 8 : 4;
+        byte[] counters = new byte[8 + 8 * pointerSize];
+        counters[0] = (byte)counters.Length;
+        Numeric.Require(RecordProcessMeasurement.ProcessMemoryInfo(RecordProcessMeasurement.CurrentProcess(), counters, counters.Length) != 0,
+        "Could not read record worker peak working set");
+        long peak = pointerSize == 8 ? (long)BitConverter.ToUInt64(counters, 8) : (long)BitConverter.ToUInt32(counters, 8);
+        Numeric.Require(peak > 0L, "Invalid record worker peak working set");
+        return peak;
+        #else
+        throw new InvalidOperationException("Record working-set measurement requires Windows");
+        #endif
+    }
+
+    internal static void RequireAvailable() {
+        #if !WINDOWS
+        throw new InvalidOperationException("Record working-set measurement requires Windows");
+        #endif
+    }
+
+    public static void Run(string input, string output) {
+        RecordProcessMeasurement.RequireAvailable();
+        JsonValue job = TaskSnapshotFiles.Parse(TaskSnapshotFiles.Read(input, RecordTaskRun.MaximumRequestBytes));
+        RequirementFile.Fields(job, "|schema|method|binding|rows|strategy|hashPrefix|", 6);
+        string[] fields;
+        int[] types;
+        RecordTaskRun.ReadSchema(JsonFields.Field(job, "schema"), out fields, out types);
+        RecordMethod method = RecordTaskRun.ReadMethod(JsonFields.Field(job, "method"), true);
+        int[] binding = RecordTaskRun.ReadBinding(job, fields, method.SlotCount());
+        RecordProgram program = new RecordProgram(method, fields, types, binding);
+        int strategy = JsonFields.ExactInteger(job, "strategy", RecordProgram.Hash, RecordProgram.Hybrid);
+        int prefix = JsonFields.ExactInteger(job, "hashPrefix", 0, RecordMethod.MaxRows - 1);
+        int[][] rows = RecordTaskRun.ReadRows(JsonFields.Field(job, "rows"), fields, types);
+        Numeric.Require(rows.Length > 0, "Record measurement requires rows");
+        RecordGroupingWork work = new RecordGroupingWork();
+        long[][] actual = program.Execute(rows, strategy, work, prefix);
+        JsonValue batches = JsonValue.NewArray();
+        for (int i = 0; i < RecordMethodSelection.TimingBatches; i = i + 1) {
+            long duration = RecordWorkloadSelection.Time(program, rows, strategy, prefix);
+            Numeric.Require(duration >= 0L, "Invalid record worker duration");
+            batches.AppendInt(duration);
+        }
+        long peak = RecordProcessMeasurement.PeakWorkingSet();
+        RecordMethodEvaluation.RequireEqual(RecordMethodEvaluation.Reference(method, binding, rows), actual);
+        JsonValue report = JsonValue.NewObject();
+        report.PutStr("protocol", RecordProcessMeasurement.Protocol);
+        report.PutInt("peakWorkingSetBytes", peak);
+        report.PutInt("hashEntries", work.hashEntries);
+        report.PutInt("scanComparisons", work.scanComparisons);
+        report.Put("batchesMicroseconds", batches);
+        TaskSnapshotFiles.WriteNewDocument(output, report);
+    }
+
+    internal static JsonValue Measure(JsonValue request, JsonValue method, string[] fields, int[] binding,
+    int[] weights, int maxHashEntries, int maxScanComparisons, int hashPrefix, RecordGroupingWork[] limits,
+    int maxPeakWorkingSetBytes, out int chosen) {
+        long started = Stopwatch.GetMicroseconds();
+        string directory = Path.Combine(Path.GetTempPath(), "zan-record-measure-" + Guid.New());
+        Directory.CreateDirectory(directory);
+        string input = Path.Combine(directory, "profile.json");
+        string output = Path.Combine(directory, "measurement.json");
+        JsonValue evidence = JsonValue.NewArray();
+        RecordProfileMeasurement[][] profiles = new RecordProfileMeasurement[weights.Length][];
+        try {
+            JsonValue names = JsonValue.NewArray();
+            for (int i = 0; i < binding.Length; i = i + 1) { names.AppendStr(fields[binding[i]]); }
+            JsonValue workloads = JsonFields.Field(JsonFields.Field(request, "policy"), "workloads");
+            for (int i = 0; i < weights.Length; i = i + 1) {
+                int count = RecordWorkloadSelection.CandidateCount(hashPrefix);
+                profiles[i] = new RecordProfileMeasurement[count];
+                JsonValue reports = JsonValue.NewObject();
+                JsonValue rows = JsonFields.Field(workloads.At(i), "rows");
+                for (int offset = 0; offset < count; offset = offset + 1) {
+                    int strategy = (i + offset) % count;
+                    JsonValue job = JsonValue.NewObject();
+                    job.Put("schema", JsonFields.Field(request, "schema"));
+                    job.Put("method", method);
+                    job.Put("binding", names);
+                    job.Put("rows", rows);
+                    job.PutInt("strategy", strategy);
+                    job.PutInt("hashPrefix", strategy == RecordProgram.Hybrid ? hashPrefix : 0);
+                    profiles[i][strategy] = RecordProcessMeasurement.MeasureCandidate(input, output, job, reports,
+                    RecordWorkloadSelection.StrategyName(strategy));
+                }
+                evidence.Append(reports);
+            }
+        } finally {
+            if (File.Exists(input)) { File.Delete(input); }
+            if (File.Exists(output)) { File.Delete(output); }
+            Directory.Delete(directory);
+        }
+        RecordWorkloadSelection summary = RecordWorkloadSelection.Summarize(profiles, weights, hashPrefix);
+        chosen = summary.Choose(maxHashEntries, maxScanComparisons, limits, (long)maxPeakWorkingSetBytes);
+        Numeric.Require(chosen != RecordWorkloadSelection.NoFit, "No verified record grouping strategy meets the observed working-set and work limits");
+        JsonValue candidates = JsonValue.NewObject();
+        for (int i = 0; i < summary.metrics.Length; i = i + 1) {
+            RecordWorkloadMetrics metric = summary.metrics[i];
+            JsonValue candidate = JsonValue.NewObject();
+            candidate.PutInt("peakWorkingSetBytes", metric.peakWorkingSetBytes);
+            candidate.PutInt("peakHashEntries", metric.peakHashEntries);
+            candidate.PutInt("peakScanComparisons", metric.peakScanComparisons);
+            candidate.PutInt("sampleHashEntries", limits[i].hashEntries);
+            candidate.PutInt("sampleScanComparisons", limits[i].scanComparisons);
+            candidate.PutDouble("weightedMicroseconds", metric.weightedMicroseconds);
+            candidates.Put(RecordWorkloadSelection.StrategyName(i), candidate);
+        }
+        JsonValue result = JsonValue.NewObject();
+        result.PutStr("protocol", RecordProcessMeasurement.Protocol);
+        result.PutInt("maxObservedWorkingSetBytes", maxPeakWorkingSetBytes);
+        result.PutInt("hashPrefix", hashPrefix);
+        result.PutInt("roundsPerBatch", RecordMethodSelection.TimingRounds);
+        result.PutInt("measurementMicroseconds", Stopwatch.GetMicroseconds() - started);
+        result.Put("profiles", evidence);
+        result.Put("candidates", candidates);
+        return result;
+    }
+
+    private static RecordProfileMeasurement MeasureCandidate(string input, string output, JsonValue job, JsonValue reports, string name) {
+        TaskSnapshotFiles.Write(input, Encoding.GetBytes(job.ToJson()));
+        List<string> args = new List<string>();
+        args.Add("record-measure-worker");
+        args.Add(input);
+        args.Add(output);
+        ProcessResult child = Process.CaptureSafe(Environment.ProcessPath, args, RecordProcessMeasurement.TimeoutMilliseconds);
+        Numeric.Require(child.Ok(), "Record measurement worker failed for " + name + ": " + child.Text());
+        JsonValue report = TaskSnapshotFiles.Parse(TaskSnapshotFiles.Read(output, RecordProcessMeasurement.MaximumReceiptBytes));
+        File.Delete(output);
+        RequirementFile.Fields(report, "|protocol|peakWorkingSetBytes|hashEntries|scanComparisons|batchesMicroseconds|", 5);
+        Numeric.Require(RequirementFile.Text(report, "protocol") == RecordProcessMeasurement.Protocol, "Incompatible record measurement protocol");
+        RecordProfileMeasurement result = new RecordProfileMeasurement();
+        result.peakWorkingSetBytes = JsonFields.Field(report, "peakWorkingSetBytes").AsLong(0L);
+        Numeric.Require(result.peakWorkingSetBytes > 0L, "Missing record worker peak working set");
+        result.hashEntries = JsonFields.ExactInteger(report, "hashEntries", 0, RecordMethod.MaxRows);
+        result.scanComparisons = JsonFields.ExactInteger(report, "scanComparisons", 0, RecordWorkloadSelection.MaximumComparisons);
+        long[] timings = new long[RecordMethodSelection.TimingBatches];
+        JsonValue batches = JsonFields.Array(report, "batchesMicroseconds", timings.Length);
+        for (int i = 0; i < timings.Length; i = i + 1) {
+            timings[i] = JsonFields.ExactInteger(batches.At(i), 0, RecordProcessMeasurement.TimeoutMilliseconds * 1000);
+        }
+        result.medianBatchMicroseconds = RecordMethodSelection.Median(timings);
+        reports.Put(name, report);
+        return result;
+    }
+}

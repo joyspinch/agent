@@ -1,0 +1,65 @@
+using System;
+using System.IO;
+using System.Json;
+using Growth.Core;
+using Growth.Evaluation;
+
+namespace Growth.Infrastructure;
+
+public class ListPrefixMethodFile {
+    private const string Architecture = "bounded-list-prefix-method-v1";
+
+    public static ListPrefixMethod Load(string path) {
+        return ListPrefixMethodFile.Parse(ListLearningFile.Read(path, 2048));
+    }
+
+    internal static ListPrefixMethod Parse(JsonValue root) {
+        int schema = JsonFields.Integer(root, "schemaVersion", 1, 4);
+        bool induced = schema >= 2;
+        ListLearningFile.Fields(root, induced ? "|schemaVersion|architecture|version|counterBits|" : "|schemaVersion|architecture|version|",
+        induced ? 4 : 3);
+        JsonValue architecture = JsonFields.Field(root, "architecture");
+        Numeric.Require(architecture.IsString() && architecture.AsString("") == ListPrefixMethodFile.Architecture,
+        "Unsupported list prefix method architecture");
+        int version = JsonFields.Integer(root, "version", ListPrefixMethod.Scan, ListPrefixMethod.ReuseAdjacent);
+        Numeric.Require(schema == ListPrefixMethodFile.SchemaFor(version), "List prefix method version does not match its schema");
+        int bits = induced ? JsonFields.Integer(root, "counterBits", 1, ListPrefixMethod.MaximumCounterBits) : 0;
+        return new ListPrefixMethod(version, bits);
+    }
+
+    private static int SchemaFor(int version) {
+        if (version == ListPrefixMethod.ReuseAdjacent) { return 4; }
+        if (version == ListPrefixMethod.ActualLength) { return 3; }
+        return version == ListPrefixMethod.Induced ? 2 : 1;
+    }
+
+    public static void Publish(string path, ListPrefixMethod method) {
+        ProgramLearningFile.AssertNewFile(path);
+        ListPrefixMethodEvaluation.RequirePassed(method);
+        JsonValue root = JsonValue.NewObject();
+        int schema = ListPrefixMethodFile.SchemaFor(method.Version());
+        root.PutInt("schemaVersion", schema);
+        root.PutStr("architecture", ListPrefixMethodFile.Architecture);
+        root.PutInt("version", method.Version());
+        if (schema >= 2) { root.PutInt("counterBits", method.CounterBits()); }
+        string destination = Path.GetFullPath(path);
+        string nonce = Guid.New();
+        Numeric.Require(nonce != "", "Could not create a list method staging name");
+        string staging = Path.Combine(Path.GetDirectoryName(destination), ".list-prefix-method-" + nonce);
+        Directory.CreateDirectory(staging);
+        string pending = Path.Combine(staging, "method.json");
+        try {
+            File.WriteAllText(pending, root.ToJson());
+            File.FlushToDisk(pending);
+            if (!File.CreateHardLink(destination, pending)) {
+                throw new IOException("Could not publish new list prefix method: " + destination);
+            }
+        } finally {
+            try {
+                if (File.Exists(pending)) { File.Delete(pending); }
+            } finally {
+                Directory.Delete(staging);
+            }
+        }
+    }
+}

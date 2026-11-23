@@ -1,0 +1,12 @@
+namespace Growth.Application;
+
+public class ModelResource {
+    public string mode;
+    public string architecture;
+    public int parameterCount;
+    public int activeParameterCount;
+    public int hiddenSize;
+    public bool reportOptimizer;
+    public string optimizer;
+    public int optimizerStateNumericPayload;
+}

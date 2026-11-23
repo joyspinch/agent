@@ -1,0 +1,12 @@
+using System.Collections.Generic;
+
+namespace Growth.Application;
+
+public class StageResult {
+    public int stage;
+    public int operation;
+    public List<ModelMeasurement> models;
+    public FeatureSelectionReport featureSelection;
+    public FeatureExpansionReport expansion;
+    public List<SelectiveModelMeasurement> selectiveModels;
+}

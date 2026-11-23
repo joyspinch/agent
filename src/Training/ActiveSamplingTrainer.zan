@@ -1,0 +1,227 @@
+using System;
+using Growth.Core;
+using Growth.Models;
+
+namespace Growth.Training;
+
+public class ActiveSamplingTrainer {
+    private int gridSize;
+    private int fitBudget;
+    private int selectionBudget;
+    private int mode;
+    private Random random;
+    private BasisTransition model;
+    private bool[] completed;
+    private int operation;
+    private int fitCount;
+    private int selectionCount;
+    private int pendingIndex;
+    private int[] membership;
+    private int[] fitIndices;
+    private int[] selectionIndices;
+    private double[] selectionTargets;
+    private BasisFit[] fits;
+    private double[] candidateCoefficients;
+
+    public ActiveSamplingTrainer(int gridSize, int fitBudget, int selectionBudget, int mode, int seed) {
+        Numeric.Require(gridSize >= 16 && gridSize <= TransitionSpace.MaximumTrainingGridSize, "Invalid active sampling grid");
+        Numeric.Require(selectionBudget >= 4 && selectionBudget <= gridSize / 4, "Invalid active selection budget");
+        Numeric.Require(fitBudget >= 4 && fitBudget <= gridSize - selectionBudget, "Invalid active fit budget");
+        Numeric.Require(mode >= 0 && mode < 3, "Invalid active sampling mode");
+        Numeric.Require(seed >= 1 && seed <= 1000000, "Invalid active sampling seed");
+        this.gridSize = gridSize;
+        this.fitBudget = fitBudget;
+        this.selectionBudget = selectionBudget;
+        this.mode = mode;
+        this.random = Random.Seeded(seed + 1000);
+        this.model = new BasisTransition(0);
+        this.completed = new bool[TransitionSpace.OperationCount];
+        this.operation = -1;
+        this.pendingIndex = -1;
+        this.membership = new int[gridSize];
+        this.fitIndices = new int[fitBudget];
+        this.selectionIndices = new int[selectionBudget];
+        this.selectionTargets = new double[selectionBudget];
+        this.fits = new BasisFit[FeatureBasis.Count()];
+        this.candidateCoefficients = new double[FeatureBasis.Count() * 3];
+        for (int i = 0; i < selectionBudget; i = i + 1) {
+            this.selectionIndices[i] = (2 * i + 1) * gridSize / (2 * selectionBudget);
+        }
+    }
+
+    public static string Mode(int mode) {
+        Numeric.Require(mode >= 0 && mode < 3, "Invalid active sampling mode");
+        if (mode == 0) { return "uniform"; }
+        return mode == 1 ? "coverage" : "disagreement";
+    }
+
+    public BasisTransition Model() { return this.model; }
+
+    public void Begin(int operation) {
+        Numeric.Require(operation >= 0 && operation < TransitionSpace.OperationCount, "Invalid active sampling operation");
+        Numeric.Require(this.operation == -1 && !this.completed[operation], "Active sampling operation is active or completed");
+        for (int i = 0; i < this.gridSize; i = i + 1) { this.membership[i] = 0; }
+        for (int i = 0; i < this.selectionBudget; i = i + 1) {
+            this.membership[this.selectionIndices[i]] = 1;
+            this.selectionTargets[i] = 0.0;
+        }
+        for (int i = 0; i < this.fitBudget; i = i + 1) { this.fitIndices[i] = -1; }
+        for (int i = 0; i < this.fits.Length; i = i + 1) { this.fits[i] = new BasisFit(); }
+        for (int i = 0; i < this.candidateCoefficients.Length; i = i + 1) { this.candidateCoefficients[i] = 0.0; }
+        this.fitCount = 0;
+        this.selectionCount = 0;
+        this.pendingIndex = -1;
+        this.operation = operation;
+    }
+
+    private double Input(int index) {
+        return -1.0 + 2.0 * (double)index / (double)(this.gridSize - 1);
+    }
+
+    private double CandidatePrediction(int feature, double input) {
+        int start = feature * 3;
+        double value = this.candidateCoefficients[start] + this.candidateCoefficients[start + 1] * input
+        + this.candidateCoefficients[start + 2] * FeatureBasis.Value(input, feature);
+        Numeric.Require(Numeric.IsFinite(value), "Non-finite active candidate prediction");
+        return value;
+    }
+
+    private int NearestDistance(int index) {
+        int distance = this.gridSize;
+        for (int i = 0; i < this.fitCount; i = i + 1) {
+            int candidate = index - this.fitIndices[i];
+            if (candidate < 0) { candidate = -candidate; }
+            if (candidate < distance) { distance = candidate; }
+        }
+        return distance;
+    }
+
+    public int NextFitIndex() {
+        Numeric.Require(this.operation >= 0 && this.fitCount < this.fitBudget, "No active fitting query remains");
+        if (this.pendingIndex >= 0) { return this.pendingIndex; }
+        int selected = -1;
+        if (this.fitCount < 4) {
+            int target = this.fitCount * (this.gridSize - 1) / 3;
+            int bestDistance = this.gridSize;
+            for (int index = 0; index < this.gridSize; index = index + 1) {
+                int distance = index - target;
+                if (distance < 0) { distance = -distance; }
+                if (this.membership[index] == 0 && distance < bestDistance) {
+                    selected = index;
+                    bestDistance = distance;
+                }
+            }
+        } else if (this.mode == 0) {
+            int rank = this.random.NextBelow(this.gridSize - this.selectionBudget - this.fitCount);
+            for (int index = 0; index < this.gridSize; index = index + 1) {
+                if (this.membership[index] == 0) {
+                    if (rank == 0) { selected = index; break; }
+                    rank = rank - 1;
+                }
+            }
+        } else {
+            double bestScore = -1.0;
+            for (int index = 0; index < this.gridSize; index = index + 1) {
+                if (this.membership[index] != 0) { continue; }
+                double score = (double)this.NearestDistance(index);
+                if (this.mode == 2) {
+                    double input = this.Input(index);
+                    double minimum = this.CandidatePrediction(0, input);
+                    double maximum = minimum;
+                    for (int feature = 1; feature < FeatureBasis.Count(); feature = feature + 1) {
+                        double prediction = this.CandidatePrediction(feature, input);
+                        if (prediction < minimum) { minimum = prediction; }
+                        if (prediction > maximum) { maximum = prediction; }
+                    }
+                    score = maximum - minimum;
+                }
+                if (score > bestScore + 1e-12) {
+                    selected = index;
+                    bestScore = score;
+                }
+            }
+        }
+        Numeric.Require(selected >= 0, "Active sampling pool exhausted");
+        this.pendingIndex = selected;
+        return selected;
+    }
+
+    private void CheckSample(Sample sample, int index) {
+        Numeric.Require(sample != null && this.operation >= 0, "No active sampling operation");
+        Numeric.Require(sample.operation == this.operation && sample.gridIndex == index, "Unexpected active sampling query");
+        Numeric.Require(sample.input == this.Input(index) && Numeric.IsFinite(sample.target), "Invalid active sampling label");
+    }
+
+    public void ObserveFit(Sample sample) {
+        Numeric.Require(this.operation >= 0 && this.pendingIndex >= 0 && this.fitCount < this.fitBudget, "No pending active fitting query");
+        this.CheckSample(sample, this.pendingIndex);
+        // Validate every fit and solution before consuming the pending query.
+        BasisFit[] nextFits = new BasisFit[FeatureBasis.Count()];
+        double[] nextCoefficients = new double[FeatureBasis.Count() * 3];
+        for (int feature = 0; feature < FeatureBasis.Count(); feature = feature + 1) {
+            BasisFit fit = this.fits[feature].Copy();
+            fit.Insert(sample.input, FeatureBasis.Value(sample.input, feature), sample.target, 1);
+            if (this.fitCount + 1 >= 4) {
+                double[] coefficients = fit.Solve();
+                for (int i = 0; i < 3; i = i + 1) { nextCoefficients[feature * 3 + i] = coefficients[i]; }
+            }
+            nextFits[feature] = fit;
+        }
+        this.fits = nextFits;
+        this.candidateCoefficients = nextCoefficients;
+        this.fitIndices[this.fitCount] = this.pendingIndex;
+        this.membership[this.pendingIndex] = 2;
+        this.fitCount = this.fitCount + 1;
+        this.pendingIndex = -1;
+    }
+
+    public int NextSelectionIndex() {
+        Numeric.Require(this.operation >= 0 && this.fitCount == this.fitBudget
+        && this.selectionCount < this.selectionBudget, "No active selection query remains");
+        return this.selectionIndices[this.selectionCount];
+    }
+
+    public void ObserveSelection(Sample sample) {
+        int index = this.NextSelectionIndex();
+        this.CheckSample(sample, index);
+        this.selectionTargets[this.selectionCount] = sample.target;
+        this.selectionCount = this.selectionCount + 1;
+    }
+
+    public ActiveSamplingDecision Finish() {
+        Numeric.Require(this.operation >= 0 && this.fitCount == this.fitBudget
+        && this.selectionCount == this.selectionBudget, "Active sampling label budget is incomplete");
+        double[] scores = new double[FeatureBasis.Count()];
+        int selected = 0;
+        for (int feature = 0; feature < FeatureBasis.Count(); feature = feature + 1) {
+            double squaredError = 0.0;
+            for (int i = 0; i < this.selectionBudget; i = i + 1) {
+                double error = this.CandidatePrediction(feature, this.Input(this.selectionIndices[i])) - this.selectionTargets[i];
+                squaredError = squaredError + error * error;
+            }
+            scores[feature] = squaredError / (double)this.selectionBudget;
+            Numeric.Require(Numeric.IsFinite(scores[feature]), "Non-finite active selection score");
+            if (scores[feature] < scores[selected] - 1e-12) { selected = feature; }
+        }
+        ActiveSamplingDecision decision = new ActiveSamplingDecision();
+        decision.operation = this.operation;
+        decision.fitIndices = new int[this.fitBudget];
+        decision.selectionIndices = new int[this.selectionBudget];
+        decision.selectionMse = scores;
+        decision.selectedFeature = selected;
+        decision.coefficients = new double[3];
+        for (int i = 0; i < this.fitBudget; i = i + 1) { decision.fitIndices[i] = this.fitIndices[i]; }
+        for (int i = 0; i < this.selectionBudget; i = i + 1) { decision.selectionIndices[i] = this.selectionIndices[i]; }
+        int[] features = this.model.BasisSnapshot();
+        double[] coefficients = this.model.Snapshot();
+        features[this.operation] = selected;
+        for (int i = 0; i < 3; i = i + 1) {
+            decision.coefficients[i] = this.candidateCoefficients[selected * 3 + i];
+            coefficients[this.operation * 3 + i] = decision.coefficients[i];
+        }
+        this.model.Restore(features, coefficients);
+        this.completed[this.operation] = true;
+        this.operation = -1;
+        return decision;
+    }
+}

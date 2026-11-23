@@ -1,0 +1,153 @@
+using System;
+using System.IO;
+using System.Json;
+using Growth.Application;
+using Growth.Core;
+using Growth.Tasks;
+using Growth.Evaluation;
+
+namespace Growth.Infrastructure;
+
+public class ConfigFile {
+    public static ExperimentConfig Load(string path) {
+        JsonValue root = JsonValue.Parse(File.ReadAllText(path));
+        Numeric.Require(root.IsObject(), "Configuration must be an object");
+        Numeric.Require(JsonFields.Integer(root, "schemaVersion", 1, 1) == 1, "Unsupported config");
+        ExperimentConfig config = new ExperimentConfig();
+        config.protocolVersion = root.Has("protocolVersion") ? JsonFields.Integer(root, "protocolVersion", 1, 5) : 1;
+        config.hiddenSize = JsonFields.Integer(root, "hiddenSize", 2, 256);
+        if (config.Extended()) {
+            config.localHiddenSize = JsonFields.Integer(root, "localHiddenSize", 2, 256);
+        }
+        if (config.Diagnostics()) {
+            config.squareHiddenSize = JsonFields.Integer(root, "squareHiddenSize", 2, 256);
+            config.adagradEpsilon = JsonFields.Number(root, "adagradEpsilon");
+        }
+        if (config.Expansion()) {
+            if (root.Has("expansionMaximumMse")) {
+                config.expansionMaximumMse = JsonFields.Number(root, "expansionMaximumMse");
+            }
+            if (root.Has("expansionMaximumAbsoluteError")) {
+                config.expansionMaximumAbsoluteError = JsonFields.Number(root, "expansionMaximumAbsoluteError");
+            }
+        }
+        config.updatesPerStage = JsonFields.Integer(root, "updatesPerStage", 1, 10000);
+        config.batchSize = JsonFields.Integer(root, "batchSize", 2, 256);
+        Numeric.Require(config.batchSize % 2 == 0, "batchSize must be even");
+        config.learningRate = JsonFields.Number(root, "learningRate");
+        Numeric.Require(config.learningRate > 0.0 && config.learningRate <= 0.1, "Invalid learningRate");
+        config.replayCapacity = JsonFields.Integer(root, "replayCapacity", 4, 4096);
+        TaskDefinition task = new TaskDefinition();
+        task.trainingGridSize = JsonFields.Integer(root, "trainingGridSize", 8, TransitionSpace.MaximumTrainingGridSize);
+        if (root.Has("activeSampling")) {
+            JsonValue activeSampling = JsonFields.Field(root, "activeSampling");
+            Numeric.Require(activeSampling.IsObject(), "activeSampling must be an object");
+            Numeric.Require(activeSampling.Count() == 2, "activeSampling must contain exactly two fields");
+            for (int i = 0; i < activeSampling.Count(); i = i + 1) {
+                string key = activeSampling.KeyAt(i);
+                Numeric.Require(key == "fitLabelsPerOperation" || key == "selectionLabelsPerOperation", "Unknown activeSampling field: " + key);
+            }
+            ActiveSamplingPlan plan = new ActiveSamplingPlan();
+            plan.fitLabelsPerOperation = JsonFields.Integer(activeSampling, "fitLabelsPerOperation", 4, TransitionSpace.MaximumTrainingGridSize);
+            plan.selectionLabelsPerOperation = JsonFields.Integer(activeSampling, "selectionLabelsPerOperation", 4, TransitionSpace.MaximumTrainingGridSize);
+            config.activeSampling = plan;
+        }
+        Numeric.Require(config.replayCapacity >= TransitionSpace.OperationCount, "Replay capacity too small");
+        task.evaluationGridSize = JsonFields.Integer(root, "evaluationGridSize", 4, 1024);
+        int maximumCompositionLength = JsonFields.Integer(root, "maximumCompositionLength", 2, 8);
+        int compositionsPerLength = JsonFields.Integer(root, "compositionsPerLength", 8, 2048);
+        double successTolerance = JsonFields.Number(root, "successTolerance");
+        config.gradientTolerance = JsonFields.Number(root, "gradientTolerance");
+        config.predictionRestoreTolerance = JsonFields.Number(root, "predictionRestoreTolerance");
+        Numeric.Require(successTolerance > 0.0 && successTolerance < 1.0, "Invalid tolerance");
+        Numeric.Require(config.gradientTolerance > 0.0 && config.gradientTolerance < 0.01, "Invalid gradient tolerance");
+        Numeric.Require(config.predictionRestoreTolerance > 0.0 && config.predictionRestoreTolerance < 0.001, "Invalid restore tolerance");
+        config.benchmarkIterations = JsonFields.Integer(root, "benchmarkIterations", 100, 1000000);
+        JsonValue seedValues = JsonFields.Field(root, "seeds");
+        Numeric.Require(seedValues.IsArray() && seedValues.Count() > 0 && seedValues.Count() <= 32, "Invalid seeds");
+        config.seeds = new int[seedValues.Count()];
+        for (int i = 0; i < config.seeds.Length; i = i + 1) {
+            double value = JsonFields.ArrayNumber(seedValues, i);
+            Numeric.Require(value >= 1 && value <= 1000000 && (double)(int)value == value, "Invalid seed");
+            config.seeds[i] = (int)value;
+            for (int j = 0; j < i; j = j + 1) {
+                Numeric.Require(config.seeds[i] != config.seeds[j], "Seeds must be distinct");
+            }
+        }
+        ConfigFile.ReadRules(JsonFields.Array(root, "rules", TransitionSpace.OperationCount), task);
+        config.task = task;
+        config.evaluation = new EvaluationPlan(task.evaluationGridSize, maximumCompositionLength, compositionsPerLength, successTolerance);
+        if (root.Has("knowledgeRevision")) {
+            config.knowledgeRevision = ConfigFile.ReadKnowledgeRevision(JsonFields.Field(root, "knowledgeRevision"), task);
+        }
+        config.Validate();
+        return config;
+    }
+
+    private static void ReadRules(JsonValue rules, TaskDefinition task) {
+        task.slopes = new double[TransitionSpace.OperationCount];
+        task.offsets = new double[TransitionSpace.OperationCount];
+        task.quadratic = new double[TransitionSpace.OperationCount];
+        string[] names = new string[TransitionSpace.OperationCount];
+        for (int i = 0; i < TransitionSpace.OperationCount; i = i + 1) {
+            JsonValue rule = rules.At(i);
+            Numeric.Require(rule != null && rule.IsObject(), "Missing rule");
+            JsonValue nameValue = JsonFields.Field(rule, "name");
+            Numeric.Require(nameValue.IsString(), "Invalid rule name");
+            string name = nameValue.AsString("");
+            Numeric.Require(name.Length > 0, "Invalid rule name");
+            for (int j = 0; j < i; j = j + 1) {
+                Numeric.Require(names[j] != name, "Rule names must be distinct");
+            }
+            names[i] = name;
+            task.slopes[i] = JsonFields.Number(rule, "slope");
+            task.offsets[i] = JsonFields.Number(rule, "offset");
+            task.quadratic[i] = rule.Has("quadratic") ? JsonFields.Number(rule, "quadratic") : 0.0;
+            task.sine[i] = rule.Has("sine") ? JsonFields.Number(rule, "sine") : 0.0;
+            task.absolute[i] = rule.Has("absolute") ? JsonFields.Number(rule, "absolute") : 0.0;
+            task.cubic[i] = rule.Has("cubic") ? JsonFields.Number(rule, "cubic") : 0.0;
+            task.inputSine[i] = rule.Has("inputSine") ? JsonFields.Number(rule, "inputSine") : 0.0;
+            task.inputAbsolute[i] = rule.Has("inputAbsolute") ? JsonFields.Number(rule, "inputAbsolute") : 0.0;
+        }
+    }
+
+    private static KnowledgeRevisionPlan ReadKnowledgeRevision(JsonValue value, TaskDefinition initial) {
+        Numeric.Require(value.IsObject(), "knowledgeRevision must be an object");
+        Numeric.Require(value.Count() == 1 && value.KeyAt(0) == "rounds", "knowledgeRevision must contain only rounds");
+        JsonValue rounds = JsonFields.Field(value, "rounds");
+        Numeric.Require(rounds.IsArray() && rounds.Count() >= 1 && rounds.Count() <= 7, "Invalid knowledgeRevision rounds");
+        KnowledgeRevisionPlan plan = new KnowledgeRevisionPlan();
+        plan.names = new string[rounds.Count()];
+        plan.revisions = new TaskDefinition[rounds.Count()];
+        for (int i = 0; i < rounds.Count(); i = i + 1) {
+            JsonValue round = rounds.At(i);
+            Numeric.Require(round != null && round.IsObject(), "Invalid knowledgeRevision round");
+            Numeric.Require(round.Count() == 2, "knowledgeRevision round must contain name and rules");
+            for (int field = 0; field < round.Count(); field = field + 1) {
+                string key = round.KeyAt(field);
+                Numeric.Require(key == "name" || key == "rules", "Unknown knowledgeRevision round field: " + key);
+            }
+            JsonValue name = JsonFields.Field(round, "name");
+            Numeric.Require(name.IsString(), "Invalid knowledgeRevision round name");
+            plan.names[i] = name.AsString("");
+            JsonValue rules = JsonFields.Array(round, "rules", TransitionSpace.OperationCount);
+            for (int operation = 0; operation < TransitionSpace.OperationCount; operation = operation + 1) {
+                JsonValue rule = rules.At(operation);
+                Numeric.Require(rule != null && rule.IsObject(), "Missing knowledgeRevision rule");
+                for (int field = 0; field < rule.Count(); field = field + 1) {
+                    string key = rule.KeyAt(field);
+                    Numeric.Require(key == "name" || key == "slope" || key == "offset" || key == "quadratic" || key == "sine" || key == "absolute" || key == "cubic" || key == "inputSine" || key == "inputAbsolute", "Unknown knowledgeRevision rule field: " + key);
+                    for (int previous = 0; previous < field; previous = previous + 1) {
+                        Numeric.Require(key != rule.KeyAt(previous), "Duplicate knowledgeRevision rule field: " + key);
+                    }
+                }
+            }
+            TaskDefinition task = new TaskDefinition();
+            task.trainingGridSize = initial.trainingGridSize;
+            task.evaluationGridSize = initial.evaluationGridSize;
+            ConfigFile.ReadRules(rules, task);
+            plan.revisions[i] = task;
+        }
+        return plan;
+    }
+}

@@ -1,0 +1,24 @@
+using Growth.Models;
+using Growth.Training;
+
+namespace Growth.Application;
+
+public class NeuralLearner {
+    public string mode;
+    public NeuralModel model;
+    public TrainingProgress progress;
+    public double[] initialWeights;
+    public bool train;
+    public bool useReplay;
+    public IGradientOptimizer optimizer;
+
+    public NeuralLearner(string mode, NeuralModel model, bool train, bool useReplay) {
+        this.mode = mode;
+        this.model = model;
+        this.train = train;
+        this.useReplay = useReplay;
+        this.progress = new TrainingProgress();
+        this.initialWeights = model.Snapshot();
+        this.optimizer = new SgdOptimizer();
+    }
+}

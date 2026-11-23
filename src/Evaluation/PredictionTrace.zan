@@ -1,0 +1,18 @@
+namespace Growth.Evaluation;
+
+public class PredictionTrace {
+    public double input;
+    public double[] expected;
+    public double[] predicted;
+    public int[] operations;
+
+    public PredictionTrace(double input, int[] operations) {
+        this.input = input;
+        this.expected = new double[operations.Length];
+        this.predicted = new double[operations.Length];
+        this.operations = new int[operations.Length];
+        for (int step = 0; step < operations.Length; step = step + 1) {
+            this.operations[step] = operations[step];
+        }
+    }
+}

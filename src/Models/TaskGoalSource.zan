@@ -1,0 +1,35 @@
+using System;
+
+namespace Growth.Models;
+
+public class TaskGoalSource {
+    public readonly string path;
+    public readonly int start;
+    public readonly int end;
+
+    public TaskGoalSource(string path, int start = -1, int end = -1) {
+        this.path = path;
+        this.start = start;
+        this.end = end;
+    }
+}
+
+public class TaskGoalIssue : ArgumentException {
+    public readonly string kind;
+    public readonly string clause;
+    public readonly TaskGoalSource[] sources;
+
+    public TaskGoalIssue(string kind, string clause, string detail, TaskGoalSource[] sources) : base(detail) {
+        this.kind = kind;
+        this.clause = clause;
+        this.sources = sources;
+    }
+
+    public static void Require(bool condition, bool report, string kind, string clause, string detail,
+    TaskGoalSource source, TaskGoalSource other = null) {
+        if (condition) { return; }
+        if (!report) { throw new ArgumentException(detail); }
+        TaskGoalSource[] origins = other == null ? new TaskGoalSource[]{ source } : new TaskGoalSource[]{ source, other };
+        throw new TaskGoalIssue(kind, clause, detail, origins);
+    }
+}

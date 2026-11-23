@@ -1,0 +1,231 @@
+using System;
+using System.Collections.Generic;
+using Growth.Core;
+using Growth.Models;
+
+namespace Growth.Training;
+
+public class KnowledgeRevisionTrainer {
+    private int trainingGridSize;
+    private double maximumMse;
+    private double maximumAbsoluteError;
+    private GuardedTransition model;
+    private GuardedTransition storedModel;
+    private int[] versions;
+    private int[] attempts;
+    private KnowledgeRevisionDecision[] latest;
+    private int operation;
+    private FeatureExpansionTrainer candidate;
+    private bool candidateFinished;
+    private bool[] seen;
+    private double[] targets;
+    private int observed;
+
+    public KnowledgeRevisionTrainer(int trainingGridSize, double maximumMse, double maximumAbsoluteError) {
+        Numeric.Require(trainingGridSize >= 8 && trainingGridSize <= TransitionSpace.MaximumTrainingGridSize
+        && trainingGridSize % 4 == 0, "Invalid knowledge revision training grid");
+        Numeric.Require(Numeric.IsFinite(maximumMse) && maximumMse >= 0.0
+        && Numeric.IsFinite(maximumAbsoluteError) && maximumAbsoluteError >= 0.0,
+        "Invalid knowledge revision thresholds");
+        this.trainingGridSize = trainingGridSize;
+        this.maximumMse = maximumMse;
+        this.maximumAbsoluteError = maximumAbsoluteError;
+        this.model = new GuardedTransition(ExpansionFeature.Count());
+        this.storedModel = new GuardedTransition(ExpansionFeature.Count());
+        this.versions = new int[TransitionSpace.OperationCount];
+        this.attempts = new int[TransitionSpace.OperationCount];
+        this.latest = new KnowledgeRevisionDecision[TransitionSpace.OperationCount];
+        this.operation = -1;
+    }
+
+    public GuardedTransition Model() { return this.model; }
+    public GuardedTransition StoredModel() { return this.storedModel; }
+
+    public int Version(int operation) {
+        Numeric.Require(operation >= 0 && operation < TransitionSpace.OperationCount, "Invalid knowledge revision operation");
+        return this.versions[operation];
+    }
+
+    public int Attempts(int operation) {
+        Numeric.Require(operation >= 0 && operation < TransitionSpace.OperationCount, "Invalid knowledge revision operation");
+        return this.attempts[operation];
+    }
+
+    public int MaxEvidenceCount() { return TransitionSpace.OperationCount; }
+
+    public List<KnowledgeRevisionDecision> Evidence() {
+        List<KnowledgeRevisionDecision> result = new List<KnowledgeRevisionDecision>();
+        for (int operation = 0; operation < this.latest.Length; operation = operation + 1) {
+            KnowledgeRevisionDecision decision = this.latest[operation];
+            if (decision != null) {
+                result.Add(decision.Copy());
+            }
+        }
+        return result;
+    }
+
+    public void Begin(int operation) {
+        Numeric.Require(operation >= 0 && operation < TransitionSpace.OperationCount, "Invalid knowledge revision operation");
+        Numeric.Require(this.operation == -1, "Knowledge revision operation already active");
+        FeatureExpansionTrainer nextCandidate = new FeatureExpansionTrainer(this.trainingGridSize,
+        this.maximumMse, this.maximumAbsoluteError);
+        bool[] nextSeen = new bool[this.trainingGridSize];
+        double[] nextTargets = new double[this.trainingGridSize];
+        this.candidate = nextCandidate;
+        this.seen = nextSeen;
+        this.targets = nextTargets;
+        this.observed = 0;
+        this.candidateFinished = false;
+        this.operation = operation;
+    }
+
+    private double TrainingInput(int gridIndex) {
+        return -1.0 + 2.0 * (double)gridIndex / (double)(this.trainingGridSize - 1);
+    }
+
+    public void Observe(Sample sample) {
+        Numeric.Require(this.operation >= 0, "No active knowledge revision operation");
+        Numeric.Require(sample != null, "Missing knowledge revision sample");
+        TransitionSpace.CheckInput(sample.input, sample.operation);
+        Numeric.Require(sample.operation == this.operation, "Knowledge revision sample operation mismatch");
+        Numeric.Require(sample.gridIndex >= 0 && sample.gridIndex < this.trainingGridSize,
+        "Knowledge revision grid index out of range");
+        Numeric.Require(sample.input == this.TrainingInput(sample.gridIndex), "Sample does not match the knowledge revision training grid");
+        Numeric.Require(Numeric.IsFinite(sample.target), "Knowledge revision target must be finite");
+        Numeric.Require(!this.seen[sample.gridIndex], "Duplicate knowledge revision training grid point");
+        Numeric.Require(this.observed < this.trainingGridSize, "Knowledge revision observation count overflow");
+        // The candidate must accept the label before any local membership or count changes.
+        this.candidate.Observe(sample);
+        this.targets[sample.gridIndex] = sample.target;
+        this.seen[sample.gridIndex] = true;
+        this.observed = this.observed + 1;
+    }
+
+    private bool Passes(double mse, double maximumError) {
+        return mse <= this.maximumMse && maximumError <= this.maximumAbsoluteError;
+    }
+
+    private void ScoreIncumbent(KnowledgeRevisionDecision decision, int split) {
+        double squaredError = 0.0;
+        double largestError = 0.0;
+        for (int gridIndex = split; gridIndex < this.trainingGridSize; gridIndex = gridIndex + 4) {
+            double prediction = this.storedModel.Predict(this.TrainingInput(gridIndex), this.operation);
+            double error = prediction - this.targets[gridIndex];
+            Numeric.Require(Numeric.IsFinite(error), "Non-finite knowledge revision incumbent error");
+            double next = squaredError + error * error;
+            Numeric.Require(Numeric.IsFinite(next), "Non-finite knowledge revision incumbent squared error");
+            squaredError = next;
+            double magnitude = Math.Abs(error);
+            if (magnitude > largestError) {
+                largestError = magnitude;
+            }
+        }
+        double mse = squaredError / (double)(this.trainingGridSize / 4);
+        Numeric.Require(Numeric.IsFinite(mse) && mse >= 0.0
+        && Numeric.IsFinite(largestError) && largestError >= 0.0, "Invalid knowledge revision incumbent score");
+        if (split == 1) {
+            decision.incumbentSelectionMse = mse;
+            decision.incumbentSelectionMaxError = largestError;
+        } else {
+            decision.incumbentConfirmationMse = mse;
+            decision.incumbentConfirmationMaxError = largestError;
+        }
+    }
+
+    private static void CopyBlock(GuardedTransition source, int operation, int[] statuses,
+    int[] features, double[] coefficients) {
+        statuses[operation] = source.Status(operation);
+        features[operation] = source.Feature(operation);
+        for (int index = 0; index < 3; index = index + 1) {
+            coefficients[operation * 3 + index] = source.Coefficient(operation, index);
+        }
+    }
+
+    public KnowledgeRevisionDecision Finish() {
+        Numeric.Require(this.operation >= 0, "No active knowledge revision operation");
+        Numeric.Require(this.observed == this.trainingGridSize, "Missing knowledge revision training grid point");
+        int operation = this.operation;
+        Numeric.Require(this.attempts[operation] < 2147483647, "Knowledge revision attempt overflow");
+        for (int gridIndex = 0; gridIndex < this.trainingGridSize; gridIndex = gridIndex + 1) {
+            Numeric.Require(this.seen[gridIndex], "Missing knowledge revision training grid point");
+            Numeric.Require(Numeric.IsFinite(this.targets[gridIndex]), "Non-finite cached knowledge revision target");
+        }
+        if (!this.candidateFinished) {
+            this.candidate.Finish(operation);
+            // Later staging may fail; retry must reuse this completed fit and retain the labels.
+            this.candidateFinished = true;
+        }
+        List<FeatureExpansionEvidence> evidence = this.candidate.Evidence();
+        Numeric.Require(evidence.Count == 1, "Invalid knowledge revision candidate evidence count");
+        FeatureExpansionEvidence candidateEvidence = evidence[0];
+        Numeric.Require(candidateEvidence.operation == operation, "Knowledge revision candidate operation mismatch");
+        GuardedTransition candidateModel = this.candidate.Model(1);
+        int candidateStatus = candidateModel.Status(operation);
+        Numeric.Require((candidateStatus == 1 || candidateStatus == 2)
+        && candidateEvidence.statuses[1] == candidateStatus, "Invalid knowledge revision candidate status");
+        KnowledgeRevisionDecision next = new KnowledgeRevisionDecision();
+        next.operation = operation;
+        next.attempt = this.attempts[operation] + 1;
+        next.previousVersion = this.versions[operation];
+        next.version = next.previousVersion;
+        next.hadIncumbent = this.storedModel.Status(operation) == 1;
+        next.candidate = candidateEvidence;
+        if (next.hadIncumbent) {
+            this.ScoreIncumbent(next, 1);
+            this.ScoreIncumbent(next, 0);
+        }
+        if (next.hadIncumbent
+        && this.Passes(next.incumbentSelectionMse, next.incumbentSelectionMaxError)
+        && this.Passes(next.incumbentConfirmationMse, next.incumbentConfirmationMaxError)) {
+            next.outcome = 0;
+        } else if (candidateStatus == 1) {
+            Numeric.Require(next.previousVersion < 2147483647, "Knowledge revision version overflow");
+            next.version = next.previousVersion + 1;
+            next.outcome = next.previousVersion == 0 ? 1 : 2;
+        } else {
+            next.outcome = 3;
+        }
+        int[] servingStatuses = this.model.StatusSnapshot();
+        int[] servingFeatures = this.model.FeatureSnapshot();
+        double[] servingCoefficients = this.model.Snapshot();
+        int[] storedStatuses = this.storedModel.StatusSnapshot();
+        int[] storedFeatures = this.storedModel.FeatureSnapshot();
+        double[] storedCoefficients = this.storedModel.Snapshot();
+        bool replaceStored = next.outcome == 1 || next.outcome == 2;
+        if (next.outcome == 0) {
+            KnowledgeRevisionTrainer.CopyBlock(this.storedModel, operation,
+            servingStatuses, servingFeatures, servingCoefficients);
+        } else if (replaceStored) {
+            KnowledgeRevisionTrainer.CopyBlock(candidateModel, operation,
+            storedStatuses, storedFeatures, storedCoefficients);
+            KnowledgeRevisionTrainer.CopyBlock(candidateModel, operation,
+            servingStatuses, servingFeatures, servingCoefficients);
+        } else {
+            servingStatuses[operation] = 2;
+            servingFeatures[operation] = -1;
+            for (int index = 0; index < 3; index = index + 1) {
+                servingCoefficients[operation * 3 + index] = 0.0;
+            }
+        }
+        GuardedTransition validator = new GuardedTransition(ExpansionFeature.Count());
+        validator.Restore(storedStatuses, storedFeatures, storedCoefficients);
+        validator.Restore(servingStatuses, servingFeatures, servingCoefficients);
+        next.servingStatus = servingStatuses[operation];
+        // Prepare the caller's deep copy too: no allocation remains after the first live restore.
+        KnowledgeRevisionDecision result = next.Copy();
+        if (replaceStored) {
+            this.storedModel.Restore(storedStatuses, storedFeatures, storedCoefficients);
+        }
+        this.model.Restore(servingStatuses, servingFeatures, servingCoefficients);
+        this.versions[operation] = next.version;
+        this.attempts[operation] = next.attempt;
+        this.latest[operation] = next;
+        this.candidate = null;
+        this.seen = null;
+        this.targets = null;
+        this.observed = 0;
+        this.candidateFinished = false;
+        this.operation = -1;
+        return result;
+    }
+}

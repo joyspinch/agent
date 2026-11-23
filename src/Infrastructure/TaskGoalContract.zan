@@ -1,0 +1,97 @@
+using System;
+using System.Json;
+using Growth.Models;
+
+namespace Growth.Infrastructure;
+
+internal class TaskGoalContract {
+    private const string Architecture = "typed-task-goal-v2";
+
+    public static JsonValue Describe(TaskGoalIntent intent, JsonValue acceptance, JsonValue solution,
+    JsonValue structuredPolicy = null, JsonValue policy = null) {
+        JsonValue contract = JsonValue.NewObject();
+        contract.PutStr("domain", intent.records ? "records" : "integer-list");
+        contract.Put("domainSource", TaskGoalContract.Source(intent.domainSource));
+        contract.Put("domainSources", TaskGoalContract.Sources(intent.DomainSources()));
+        contract.Put("input", intent.records
+        ? TaskGoalContract.Sources(new TaskGoalSource[]{ new TaskGoalSource("/input/schema"), new TaskGoalSource("/input/rows") })
+        : TaskGoalContract.Sources(new TaskGoalSource[]{ new TaskGoalSource("/input/values") }));
+        JsonValue goal = JsonValue.NewObject();
+        goal.PutStr("text", intent.text);
+        goal.Put("sources", TaskGoalContract.Sources(intent.ProgramSources(0, intent.text.Length)));
+        contract.Put("goal", goal);
+        JsonValue resultValue = solution.Get("value");
+        if (intent.resultSource != null || intent.records || resultValue != null) {
+            JsonValue output = JsonValue.NewObject();
+            int type = intent.resultSource != null || intent.records ? intent.resultType : JsonFields.Integer(resultValue, "type", 0, 1);
+            output.PutStr("type", intent.records ? "groups" : (type == TaskGoalIntent.Integer ? "integer" : "integer-list"));
+            if (intent.resultSource != null) {
+                output.Put("sources", TaskGoalContract.Sources(intent.ResultSources()));
+            } else if (intent.records) {
+                output.Put("sources", goal.Get("sources"));
+            } else {
+                JsonValue stages = JsonFields.Field(solution, "stages");
+                output.Put("sources", JsonFields.Field(stages.At(stages.Count() - 1), "sources"));
+            }
+            contract.Put("output", output);
+        }
+        if (policy != null) {
+            JsonValue limits = JsonValue.NewObject();
+            limits.Put("maxHashEntries", TaskGoalContract.Limit(policy, structuredPolicy, "maxHashEntries", intent.HashSources()));
+            limits.Put("maxScanComparisons", TaskGoalContract.Limit(policy, structuredPolicy, "maxScanComparisons", intent.ScanSources()));
+            JsonValue enforcement = structuredPolicy.Get("enforceRuntimeLimits");
+            if (enforcement != null) { limits.Put("enforceRuntimeLimits", TaskGoalContract.Limit(policy, structuredPolicy, "enforceRuntimeLimits", new TaskGoalSource[0])); }
+            if (structuredPolicy.Get("maxObservedWorkingSetBytes") != null) {
+                limits.Put("maxObservedWorkingSetBytes", TaskGoalContract.Limit(policy, structuredPolicy, "maxObservedWorkingSetBytes", new TaskGoalSource[0]));
+            }
+            contract.Put("limits", limits);
+        }
+        JsonValue cases = JsonValue.NewArray();
+        for (int i = 0; i < acceptance.Count(); i = i + 1) { cases.Append(TaskGoalContract.Source(TaskGoalContract.AcceptanceSource(intent, i))); }
+        contract.Put("acceptance", cases);
+        return contract;
+    }
+
+    public static TaskGoalSource AcceptanceSource(TaskGoalIntent intent, int index) {
+        return intent.ExampleCount() > 0 ? intent.ExampleSource(index) : new TaskGoalSource("/acceptance/" + Convert.ToString(index));
+    }
+
+    private static JsonValue Limit(JsonValue policy, JsonValue structuredPolicy, string key, TaskGoalSource[] textSources) {
+        JsonValue result = JsonValue.NewObject();
+        result.Put("value", JsonFields.Field(policy, key));
+        JsonValue sources = TaskGoalContract.Sources(textSources);
+        if (structuredPolicy.Get(key) != null) { sources.Append(TaskGoalContract.Source(new TaskGoalSource("/policy/" + key))); }
+        result.Put("sources", sources);
+        return result;
+    }
+
+    public static JsonValue Failure(TaskGoalIssue issue) {
+        JsonValue result = TaskGraphRun.Result(1, -1, issue.Message, null, TaskGoalContract.Architecture);
+        TaskGoalContract.Clarify(result, issue.kind, issue.clause, issue.sources);
+        return result;
+    }
+
+    public static void Clarify(JsonValue result, string kind, string clause, TaskGoalSource[] sources) {
+        JsonValue issue = JsonValue.NewObject();
+        issue.PutStr("kind", kind);
+        issue.PutStr("clause", clause);
+        issue.Put("sources", TaskGoalContract.Sources(sources));
+        result.Put("clarification", issue);
+    }
+
+    public static JsonValue Sources(TaskGoalSource[] sources) {
+        JsonValue result = JsonValue.NewArray();
+        for (int i = 0; i < sources.Length; i = i + 1) { result.Append(TaskGoalContract.Source(sources[i])); }
+        return result;
+    }
+
+    private static JsonValue Source(TaskGoalSource source) {
+        JsonValue result = JsonValue.NewObject();
+        result.PutStr("path", source.path);
+        if (source.start >= 0) {
+            result.PutInt("startByte", source.start);
+            result.PutInt("endByte", source.end);
+        }
+        return result;
+    }
+}

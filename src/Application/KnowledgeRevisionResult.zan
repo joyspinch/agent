@@ -1,0 +1,8 @@
+using System.Collections.Generic;
+
+namespace Growth.Application;
+
+public class KnowledgeRevisionResult {
+    public int trainingGridSize;
+    public List<KnowledgeRevisionRunResult> runs;
+}

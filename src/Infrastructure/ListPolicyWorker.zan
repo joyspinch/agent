@@ -1,0 +1,113 @@
+using System;
+using System.Threading;
+using Growth.Core;
+using Growth.Training;
+
+namespace Growth.Infrastructure;
+
+public class ListPolicyWorker {
+    private const int WaitMilliseconds = 5000;
+
+    private readonly ListKnowledge stable;
+    private readonly bool active;
+    private readonly object sync;
+    private readonly Semaphore completion;
+    private bool waiting;
+    private bool ready;
+    private long workerThreadId;
+    private ListPolicyTraining result;
+    private ListActiveTraining activeResult;
+    private Exception failure;
+
+    private ListPolicyWorker(ListKnowledge stable, bool active) {
+        this.stable = stable;
+        this.active = active;
+        this.sync = new object();
+        this.completion = new Semaphore(0, 1);
+        if (this.completion.Handle == 0) {
+            throw new InvalidOperationException("Could not create list policy completion semaphore");
+        }
+    }
+
+    public static ListPolicyWorker Start(ListKnowledge stable, bool active) {
+        Numeric.Require(stable != null, "Missing stable list knowledge");
+        ListPolicyWorker worker = new ListPolicyWorker(stable, active);
+        if (!Thread.Start(worker.Execute)) {
+            worker.completion.Dispose();
+            throw new InvalidOperationException("Could not start list policy worker");
+        }
+        return worker;
+    }
+
+    public ListPolicyTraining Finish() {
+        Numeric.Require(!this.active, "List policy worker is running active training");
+        this.AwaitResult();
+        return this.result;
+    }
+
+    public ListActiveTraining FinishActive() {
+        Numeric.Require(this.active, "List policy worker is running fixed training");
+        this.AwaitResult();
+        return this.activeResult;
+    }
+
+    private void AwaitResult() {
+        bool wait = false;
+        lock (this.sync) {
+            if (this.waiting) {
+                throw new InvalidOperationException("Another call is waiting for the list policy worker");
+            }
+            if (!this.ready) {
+                this.waiting = true;
+                wait = true;
+            }
+        }
+
+        if (wait) {
+            bool signaled = false;
+            try {
+                signaled = this.completion.WaitOne(ListPolicyWorker.WaitMilliseconds);
+            } finally {
+                lock (this.sync) {
+                    this.waiting = false;
+                    if (this.ready) { this.completion.Dispose(); }
+                }
+            }
+            if (!signaled) { throw new TimeoutException("List policy worker did not complete in time"); }
+        }
+        Exception error = this.failure;
+        if (error != null) { throw error; }
+    }
+
+    public long WorkerThread() {
+        lock (this.sync) {
+            if (!this.ready) { throw new InvalidOperationException("List policy worker has not completed"); }
+            return this.workerThreadId;
+        }
+    }
+
+    private void Execute() {
+        long id = Thread.CurrentId();
+        ListPolicyTraining trained = null;
+        ListActiveTraining activeTraining = null;
+        Exception error = null;
+        try {
+            if (this.active) { activeTraining = ListActiveTrainer.Train(this.stable); }
+            else { trained = ListPolicyTrainer.Train(this.stable); }
+        } catch (Exception caught) {
+            error = caught;
+        }
+
+        lock (this.sync) {
+            this.workerThreadId = id;
+            this.result = trained;
+            this.activeResult = activeTraining;
+            this.failure = error;
+            this.ready = true;
+            // A waiter owns cleanup once it has stopped using the native handle.
+            if (this.waiting) { this.completion.Release(); }
+            else { this.completion.Dispose(); }
+        }
+    }
+
+}

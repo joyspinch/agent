@@ -1,0 +1,81 @@
+using System;
+using Growth.Core;
+
+namespace Growth.Models;
+
+public class BasisTransition : ITransitionPredictor {
+    private int[] bases;
+    private double[] coefficients;
+
+    public BasisTransition(int initialBasis) {
+        Numeric.Require(initialBasis >= 0 && initialBasis < FeatureBasis.Count(), "Invalid initial feature basis");
+        this.bases = new int[TransitionSpace.OperationCount];
+        this.coefficients = new double[TransitionSpace.OperationCount * 3];
+        for (int operation = 0; operation < TransitionSpace.OperationCount; operation = operation + 1) {
+            this.bases[operation] = initialBasis;
+            this.coefficients[operation * 3 + 1] = 1.0;
+        }
+    }
+
+    public string Architecture() { return "selected-basis-transition-v1"; }
+
+    public double Predict(double input, int operation) {
+        TransitionSpace.CheckInput(input, operation);
+        int start = operation * 3;
+        double output = this.coefficients[start] + this.coefficients[start + 1] * input
+        + this.coefficients[start + 2] * FeatureBasis.Value(input, this.bases[operation]);
+        Numeric.Require(Numeric.IsFinite(output), "Non-finite basis prediction");
+        return output;
+    }
+
+    public int Basis(int operation) {
+        Numeric.Require(operation >= 0 && operation < TransitionSpace.OperationCount, "Invalid operation");
+        return this.bases[operation];
+    }
+
+    public double Coefficient(int operation, int index) {
+        Numeric.Require(operation >= 0 && operation < TransitionSpace.OperationCount, "Invalid operation");
+        Numeric.Require(index >= 0 && index < 3, "Coefficient index out of range");
+        return this.coefficients[operation * 3 + index];
+    }
+
+    public int[] BasisSnapshot() {
+        int[] result = new int[TransitionSpace.OperationCount];
+        for (int i = 0; i < result.Length; i = i + 1) {
+            result[i] = this.bases[i];
+        }
+        return result;
+    }
+
+    public double[] Snapshot() {
+        double[] result = new double[TransitionSpace.OperationCount * 3];
+        for (int i = 0; i < result.Length; i = i + 1) {
+            result[i] = this.coefficients[i];
+        }
+        return result;
+    }
+
+    public void Restore(int[] bases, double[] coefficients) {
+        Numeric.Require(bases != null && coefficients != null, "Missing basis checkpoint arrays");
+        Numeric.Require(bases.Length == TransitionSpace.OperationCount
+        && coefficients.Length == TransitionSpace.OperationCount * 3, "Basis checkpoint shape mismatch");
+        for (int i = 0; i < bases.Length; i = i + 1) {
+            Numeric.Require(bases[i] >= 0 && bases[i] < FeatureBasis.Count(), "Invalid checkpoint feature basis");
+        }
+        for (int i = 0; i < coefficients.Length; i = i + 1) {
+            Numeric.Require(Numeric.IsFinite(coefficients[i]) && Math.Abs(coefficients[i]) <= 1000.0,
+            "Checkpoint basis coefficient out of bounds");
+        }
+        // Validate the complete checkpoint before the first mutation; never retain caller arrays.
+        for (int i = 0; i < bases.Length; i = i + 1) {
+            this.bases[i] = bases[i];
+        }
+        for (int i = 0; i < coefficients.Length; i = i + 1) {
+            this.coefficients[i] = coefficients[i];
+        }
+    }
+
+    public int NumericPayloadBytes() {
+        return TransitionSpace.OperationCount * (4 + 3 * 8);
+    }
+}

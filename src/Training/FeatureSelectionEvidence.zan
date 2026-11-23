@@ -1,0 +1,51 @@
+using Growth.Core;
+
+namespace Growth.Training;
+
+public class FeatureSelectionEvidence {
+    public int operation;
+    public int fitSamples;
+    public int selectionSamples;
+    public int selectedBasis;
+    public int[] gridCounts;
+    public double[] candidateCoefficients;
+    public double[] selectionMse;
+    public double[] refitCoefficients;
+    public double runnerUpGap;
+
+    public FeatureSelectionEvidence() : this(0) { }
+
+    public FeatureSelectionEvidence(int trainingGridSize) {
+        Numeric.Require(trainingGridSize >= 0 && trainingGridSize <= TransitionSpace.MaximumTrainingGridSize,
+        "Invalid evidence grid size");
+        this.gridCounts = new int[trainingGridSize];
+        this.candidateCoefficients = new double[FeatureBasis.Count() * 3];
+        this.selectionMse = new double[FeatureBasis.Count()];
+        this.refitCoefficients = new double[FeatureBasis.Count() * 3];
+    }
+
+    public FeatureSelectionEvidence Copy() {
+        FeatureSelectionEvidence result = new FeatureSelectionEvidence(this.gridCounts.Length);
+        result.operation = this.operation;
+        result.fitSamples = this.fitSamples;
+        result.selectionSamples = this.selectionSamples;
+        result.selectedBasis = this.selectedBasis;
+        result.runnerUpGap = this.runnerUpGap;
+        for (int i = 0; i < this.gridCounts.Length; i = i + 1) {
+            result.gridCounts[i] = this.gridCounts[i];
+        }
+        for (int i = 0; i < this.candidateCoefficients.Length; i = i + 1) {
+            result.candidateCoefficients[i] = this.candidateCoefficients[i];
+            result.refitCoefficients[i] = this.refitCoefficients[i];
+        }
+        for (int i = 0; i < this.selectionMse.Length; i = i + 1) {
+            result.selectionMse[i] = this.selectionMse[i];
+        }
+        return result;
+    }
+
+    public int NumericPayloadBytes() {
+        return 4 * 4 + this.gridCounts.Length * 4
+        + (this.candidateCoefficients.Length + this.selectionMse.Length + this.refitCoefficients.Length + 1) * 8;
+    }
+}

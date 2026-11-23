@@ -1,0 +1,33 @@
+using System;
+
+namespace Growth.Core;
+
+public class ExpansionFeature {
+    public static int BaseCount() { return 3; }
+    public static int Count() { return 6; }
+
+    public static double Value(double input, int kind) {
+        Numeric.Require(kind >= 0 && kind < ExpansionFeature.Count(), "Invalid expansion feature");
+        if (kind < ExpansionFeature.BaseCount()) {
+            return FeatureBasis.Value(input, kind);
+        }
+        // Exactly one multiplication layer; feature generation has no task-dependent inputs.
+        double value = input * FeatureBasis.Value(input, kind - ExpansionFeature.BaseCount());
+        Numeric.Require(Numeric.IsFinite(value), "Non-finite expansion feature value");
+        return value;
+    }
+
+    public static string Name(int kind) {
+        Numeric.Require(kind >= 0 && kind < ExpansionFeature.Count(), "Invalid expansion feature");
+        if (kind < ExpansionFeature.BaseCount()) {
+            return FeatureBasis.Name(kind);
+        }
+        if (kind == 3) {
+            return "cubic";
+        }
+        if (kind == 4) {
+            return "input-sine";
+        }
+        return "input-absolute";
+    }
+}

@@ -1,0 +1,156 @@
+using System;
+
+namespace Growth.Core;
+
+// A typed expression over formal slots. Instances are immutable and hold no examples.
+public class RequirementMethodTerm {
+    private int opcode;
+    private int type;
+    private int operations;
+    private int nodes;
+    private int mask;
+    private RequirementMethodTerm left;
+    private RequirementMethodTerm right;
+
+    private RequirementMethodTerm(int opcode, int type, RequirementMethodTerm left, RequirementMethodTerm right) {
+        this.opcode = opcode;
+        this.type = type;
+        this.left = left;
+        this.right = right;
+        this.nodes = 1;
+        if (opcode < 0) { this.mask = opcode == -1 ? 1 : 2; }
+        else {
+            this.operations = 1 + left.operations;
+            this.nodes = this.nodes + left.nodes;
+            this.mask = left.mask;
+            if (right != null) {
+                this.operations = this.operations + right.operations;
+                this.nodes = this.nodes + right.nodes;
+                this.mask = this.mask | right.mask;
+            }
+        }
+    }
+
+    public int Type() { return this.type; }
+    public int Operations() { return this.operations; }
+    public int SlotMask() { return this.mask; }
+
+    public bool IsSameSlot(RequirementMethodTerm other) {
+        return this.opcode < 0 && this.opcode == other.opcode && this.type == other.type;
+    }
+
+    public const int MaximumBodyLength = 7;
+
+    public bool OrderedBeforeOrEqual(RequirementMethodTerm other) {
+        return this.Compare(other) <= 0;
+    }
+
+    private int Compare(RequirementMethodTerm other) {
+        if (this.operations != other.operations) { return this.operations - other.operations; }
+        if (this.opcode != other.opcode) { return other.opcode - this.opcode; }
+        if (this.left == null) { return 0; }
+        int leftOrder = this.left.Compare(other.left);
+        if (leftOrder != 0 || this.right == null) { return leftOrder; }
+        return this.right.Compare(other.right);
+    }
+
+    internal void ValidateSignature(int[] slots, int type) {
+        bool supported = this.operations == 2 || (this.operations == 3 && slots.Length == 2 &&
+        slots[0] == 0 && slots[1] == 0 && type == 0);
+        Numeric.Require(slots.Length >= 1 && slots.Length <= 2 && supported && this.type == type &&
+        this.mask == (slots.Length == 1 ? 1 : 3) && this.Binds(slots),
+        "Method body does not match the grammar signature");
+    }
+
+    internal bool MatchFragment(RequirementExpression expression, RequirementExpression[] operands) {
+        if (expression.type != this.type) { return false; }
+        if (this.opcode < 0) {
+            int slot = -this.opcode - 1;
+            if (operands[slot] == null) { operands[slot] = expression; }
+            return operands[slot].key == expression.key;
+        }
+        return this.opcode == expression.Action() && this.left.MatchFragment(expression.Left(), operands) &&
+        (this.right == null || this.right.MatchFragment(expression.Right(), operands));
+    }
+
+    public static RequirementMethodTerm Slot(int index, int type) {
+        Numeric.Require(index >= 0 && index < 2 && type >= 0 && type <= 1, "Invalid method slot");
+        return new RequirementMethodTerm(-index - 1, type, null, null);
+    }
+
+    public static RequirementMethodTerm Apply(int action, RequirementMethodTerm left, RequirementMethodTerm right) {
+        Numeric.Require(left != null, "Missing method operand");
+        int bank = ProgramOperations.Bank(action);
+        int outputType = bank == 2 ? 1 : 0;
+        int rightType = right == null ? -1 : right.type;
+        Numeric.Require(ProgramOperations.BankFor(left.type, rightType, outputType) == bank,
+        "Method operation types do not match");
+        int operations = 1 + left.operations + (right == null ? 0 : right.operations);
+        Numeric.Require(operations <= 3, "Method search allows at most three operations");
+        return new RequirementMethodTerm(action, outputType, left, right);
+    }
+
+    public static RequirementMethodTerm ReadBody(int[] body, int[] slots, int type) {
+        Numeric.Require(slots != null && slots.Length >= 1 && slots.Length <= 2,
+        "A method must declare one or two slots");
+        Numeric.Require(body != null && body.Length >= 3 && body.Length <= RequirementMethodTerm.MaximumBodyLength,
+        "Invalid method body length");
+        RequirementMethodTerm[] stack = new RequirementMethodTerm[body.Length];
+        int size = 0;
+        for (int i = 0; i < body.Length; i = i + 1) {
+            int opcode = body[i];
+            if (opcode < 0) {
+                Numeric.Require(opcode >= -slots.Length, "Method body references an undeclared slot");
+                int slot = -opcode - 1;
+                stack[size] = RequirementMethodTerm.Slot(slot, slots[slot]);
+                size = size + 1;
+                continue;
+            }
+            int arity = ProgramOperations.Bank(opcode) == 1 ? 2 : 1;
+            Numeric.Require(size >= arity, "Method body stack underflow");
+            RequirementMethodTerm left = stack[size - arity];
+            RequirementMethodTerm right = arity == 2 ? stack[size - 1] : null;
+            size = size - arity;
+            stack[size] = RequirementMethodTerm.Apply(opcode, left, right);
+            size = size + 1;
+        }
+        Numeric.Require(size == 1, "Method body must produce one result");
+        stack[0].ValidateSignature(slots, type);
+        return stack[0];
+    }
+
+    private int WriteBody(int[] body, int offset) {
+        if (this.left != null) { offset = this.left.WriteBody(body, offset); }
+        if (this.right != null) { offset = this.right.WriteBody(body, offset); }
+        body[offset] = this.opcode;
+        return offset + 1;
+    }
+
+    public int[] Body() {
+        int[] body = new int[this.nodes];
+        this.WriteBody(body, 0);
+        return body;
+    }
+
+    private bool Binds(int[] slots) {
+        if (this.opcode < 0) {
+            int slot = -this.opcode - 1;
+            return slot < slots.Length && slots[slot] == this.type;
+        }
+        return this.left.Binds(slots) && (this.right == null || this.right.Binds(slots));
+    }
+
+    public ProgramValue Execute(ProgramValue[] inputs) {
+        if (this.opcode < 0) { return inputs[-this.opcode - 1]; }
+        ProgramValue left = this.left.Execute(inputs);
+        ProgramValue right = this.right == null ? null : this.right.Execute(inputs);
+        return ProgramOperations.Apply(this.opcode, left, right);
+    }
+
+    public RequirementExpression Bind(RequirementExpression first, RequirementExpression second) {
+        if (this.opcode < 0) { return this.opcode == -1 ? first : second; }
+        RequirementExpression left = this.left.Bind(first, second);
+        RequirementExpression right = this.right == null ? null : this.right.Bind(first, second);
+        return RequirementExpression.Apply(this.opcode, left, right);
+    }
+}

@@ -1,0 +1,15 @@
+using System.Collections.Generic;
+using Growth.Training;
+
+namespace Growth.Application;
+
+public class ActiveSamplingRunResult {
+    public string id;
+    public int seed;
+    public string order;
+    public string mode;
+    public int oracleQueries;
+    public List<StageResult> stages;
+    public List<ActiveSamplingDecision> decisions;
+    public ModelMeasurement finalModel;
+}

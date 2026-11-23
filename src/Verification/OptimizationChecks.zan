@@ -1,0 +1,249 @@
+using System;
+using System.Json;
+using System.Collections.Generic;
+using Growth.Core;
+using Growth.Models;
+using Growth.Training;
+using Growth.Application;
+
+namespace Growth.Verification;
+
+public class OptimizationChecks {
+    private static void SetFixtureParameters(NeuralModel model) {
+        for (int i = 0; i < model.ParameterCount(); i = i + 1) {
+            model.SetParameter(i, 0.025 * (double)((i % 7) - 3));
+        }
+    }
+
+    private static JsonValue Doubles(double[] values) {
+        JsonValue result = JsonValue.NewArray();
+        for (int i = 0; i < values.Length; i = i + 1) {
+            result.AppendDouble(values[i]);
+        }
+        return result;
+    }
+
+    private static void RequireEqual(double[] actual, double[] expected, string message) {
+        Numeric.Require(actual.Length == expected.Length, message);
+        for (int i = 0; i < actual.Length; i = i + 1) {
+            Numeric.Require(BitConverter.DoubleToInt64Bits(actual[i]) == BitConverter.DoubleToInt64Bits(expected[i]), message);
+        }
+    }
+
+    private static double[] OptimizerSnapshot(IGradientOptimizer optimizer) {
+        if (optimizer is AdaGradOptimizer) {
+            AdaGradOptimizer adagrad = (AdaGradOptimizer)optimizer;
+            return adagrad.Snapshot();
+        }
+        Numeric.Require(optimizer.Name() == "sgd" && optimizer.StateBytes() == 0, "Unexpected optimizer in isolation check");
+        return new double[0];
+    }
+
+    public static double SquareGradientCheck(ExperimentConfig config) {
+        LocalTransitionCell model = new LocalTransitionCell(config.squareHiddenSize, 17, true);
+        Numeric.Require(model.Architecture() == "square-local-residual-tanh-transition-v1", "Invalid square architecture");
+        Numeric.Require(model.ParameterCount() == TransitionSpace.OperationCount * (4 * config.squareHiddenSize + 1), "Invalid square parameter count");
+        return SelfTests.GradientCheck(model, true, config.gradientTolerance);
+    }
+
+    private static void CheckIsolation(LocalTransitionCell model, IGradientOptimizer optimizer, double learningRate) {
+        OptimizationChecks.SetFixtureParameters(model);
+        int stride = model.ParameterCount() / TransitionSpace.OperationCount;
+        TrainingProgress progress = new TrainingProgress();
+        for (int operation = 0; operation < TransitionSpace.OperationCount; operation = operation + 1) {
+            double[] before = model.Snapshot();
+            double[] stateBefore = OptimizationChecks.OptimizerSnapshot(optimizer);
+            Numeric.Require(stateBefore.Length * 8 == optimizer.StateBytes(), "Optimizer state payload mismatch");
+            double[] predictions = new double[TransitionSpace.OperationCount * 3];
+            for (int other = 0; other < TransitionSpace.OperationCount; other = other + 1) {
+                for (int i = 0; i < 3; i = i + 1) {
+                    predictions[other * 3 + i] = model.Predict(-0.6 + 0.6 * (double)i, other);
+                }
+            }
+            List<Sample> batch = new List<Sample>();
+            batch.Add(new Sample(operation, 0, 0.4, -0.2));
+            BatchTrainer.Update(model, batch, learningRate, progress, optimizer);
+            double[] stateAfter = OptimizationChecks.OptimizerSnapshot(optimizer);
+            Numeric.Require(stateAfter.Length == stateBefore.Length, "Optimizer state shape changed");
+            bool changed = false;
+            bool stateChanged = false;
+            for (int i = 0; i < model.ParameterCount(); i = i + 1) {
+                if (i / stride != operation) {
+                    Numeric.Require(model.Parameter(i) == before[i], "Optimizer update changed another module");
+                    if (stateAfter.Length > 0) {
+                        Numeric.Require(stateAfter[i] == stateBefore[i], "AdaGrad update changed another module state");
+                    }
+                } else {
+                    if (model.Parameter(i) != before[i]) {
+                        changed = true;
+                    }
+                    if (stateAfter.Length > 0 && stateAfter[i] != stateBefore[i]) {
+                        stateChanged = true;
+                    }
+                }
+            }
+            Numeric.Require(changed, "Optimizer isolation update was a no-op");
+            Numeric.Require(stateAfter.Length == 0 || stateChanged, "AdaGrad current module state did not change");
+            for (int other = 0; other < TransitionSpace.OperationCount; other = other + 1) {
+                if (other != operation) {
+                    for (int i = 0; i < 3; i = i + 1) {
+                        Numeric.Require(model.Predict(-0.6 + 0.6 * (double)i, other) == predictions[other * 3 + i], "Optimizer update changed another prediction");
+                    }
+                }
+            }
+        }
+        Numeric.Require(progress.optimizerSteps == TransitionSpace.OperationCount && progress.sampleUpdates == TransitionSpace.OperationCount, "Invalid isolation update counters");
+    }
+
+    public static void ModuleIsolationCheck(ExperimentConfig config) {
+        for (int architecture = 0; architecture < 2; architecture = architecture + 1) {
+            bool squareInput = architecture == 1;
+            int width = squareInput ? config.squareHiddenSize : config.localHiddenSize;
+            LocalTransitionCell sgdModel = new LocalTransitionCell(width, 37, squareInput);
+            LocalTransitionCell adagradModel = new LocalTransitionCell(width, 37, squareInput);
+            OptimizationChecks.CheckIsolation(sgdModel, new SgdOptimizer(), config.learningRate);
+            OptimizationChecks.CheckIsolation(adagradModel, new AdaGradOptimizer(adagradModel.ParameterCount(), config.adagradEpsilon), config.learningRate);
+        }
+    }
+
+    private static List<Sample> TraceBatch(NeuralModel model, int step) {
+        List<Sample> batch = new List<Sample>();
+        if (step == 0) {
+            batch.Add(new Sample(0, 0, -0.6, 0.15));
+            batch.Add(new Sample(0, 1, 0.4, -0.2));
+        } else {
+            // Both targets are captured before the zero-gradient batch updates any weights.
+            double firstTarget = step == 2 ? model.Predict(0.2, 0) : -0.1;
+            double secondTarget = step == 2 ? model.Predict(-0.3, 2) : 0.25;
+            batch.Add(new Sample(0, 0, 0.2, firstTarget));
+            batch.Add(new Sample(2, 1, -0.3, secondTarget));
+        }
+        return batch;
+    }
+
+    private static JsonValue TraceStep(List<Sample> batch, double[] weights, double[] sumSquares) {
+        JsonValue inputs = JsonValue.NewArray();
+        JsonValue operations = JsonValue.NewArray();
+        JsonValue targets = JsonValue.NewArray();
+        for (int i = 0; i < batch.Count; i = i + 1) {
+            Sample sample = batch[i];
+            inputs.AppendDouble(sample.input);
+            operations.Append(JsonValue.NewInt(sample.operation));
+            targets.AppendDouble(sample.target);
+        }
+        JsonValue result = JsonValue.NewObject();
+        result.Put("inputs", inputs);
+        result.Put("operations", operations);
+        result.Put("targets", targets);
+        result.Put("weights", OptimizationChecks.Doubles(weights));
+        result.Put("sumSquares", OptimizationChecks.Doubles(sumSquares));
+        return result;
+    }
+
+    private static void RejectedApplyCheck(NeuralModel model, AdaGradOptimizer optimizer, int count, double learningRate, string expectedMessage) {
+        double[] weights = model.Snapshot();
+        double[] state = optimizer.Snapshot();
+        bool rejected = false;
+        try {
+            optimizer.Apply(model, count, learningRate);
+        } catch (ArgumentException error) {
+            Numeric.Require(error.Message == expectedMessage, "Unexpected AdaGrad rejection");
+            rejected = true;
+        }
+        Numeric.Require(rejected, "AdaGrad accepted invalid update arguments");
+        OptimizationChecks.RequireEqual(model.Snapshot(), weights, "Rejected AdaGrad update changed weights");
+        OptimizationChecks.RequireEqual(optimizer.Snapshot(), state, "Rejected AdaGrad update changed state");
+    }
+
+    private static void NumericRejectionCheck(ExperimentConfig config) {
+        OptimizerGradientFixture model = new OptimizerGradientFixture();
+        OptimizationChecks.SetFixtureParameters(model);
+        model.SetParameter(1, -0.0);
+        int last = model.ParameterCount() - 1;
+        AdaGradOptimizer optimizer = new AdaGradOptimizer(model.ParameterCount(), config.adagradEpsilon);
+        model.SetGradient(0, 0.5);
+        model.SetGradient(last, 1.0);
+        optimizer.Apply(model, 1, config.learningRate);
+        double[] state = optimizer.Snapshot();
+        Numeric.Require(state[0] > 0.0 && state[last] > 0.0, "Rejection fixture state was not warmed");
+
+        // A valid early coordinate must not commit when a later coordinate is rejected.
+        model.SetGradient(last, double.NaN);
+        OptimizationChecks.RejectedApplyCheck(model, optimizer, 1, config.learningRate, "Non-finite AdaGrad gradient");
+        model.SetGradient(last, double.PositiveInfinity);
+        OptimizationChecks.RejectedApplyCheck(model, optimizer, 1, config.learningRate, "Non-finite AdaGrad gradient");
+        model.SetGradient(last, double.NegativeInfinity);
+        OptimizationChecks.RejectedApplyCheck(model, optimizer, 1, config.learningRate, "Non-finite AdaGrad gradient");
+        model.SetGradient(last, 1e200);
+        OptimizationChecks.RejectedApplyCheck(model, optimizer, 1, config.learningRate, "Invalid AdaGrad state update");
+
+        model.SetGradient(last, 1.0);
+        model.SetParameter(last, -1000.0);
+        OptimizationChecks.RejectedApplyCheck(model, optimizer, 1, config.learningRate, "Invalid AdaGrad weight update");
+
+        model.SetParameter(last, 0.0);
+        model.SetGradient(0, 1e-200);
+        model.SetGradient(last, 1e120);
+        OptimizationChecks.RejectedApplyCheck(model, optimizer, 1, 1e200, "Invalid AdaGrad weight update");
+    }
+
+    public static JsonValue AdaGradCheck(ExperimentConfig config) {
+        LocalTransitionCell model = new LocalTransitionCell(2, 1, true);
+        OptimizationChecks.SetFixtureParameters(model);
+        AdaGradOptimizer optimizer = new AdaGradOptimizer(model.ParameterCount(), config.adagradEpsilon);
+        Numeric.Require(optimizer.Name() == "adagrad" && optimizer.StateBytes() == model.ParameterCount() * 8, "Invalid AdaGrad metadata");
+        double[] initialState = optimizer.Snapshot();
+        for (int i = 0; i < initialState.Length; i = i + 1) {
+            Numeric.Require(initialState[i] == 0.0, "AdaGrad state did not start at zero");
+        }
+        JsonValue result = JsonValue.NewObject();
+        result.PutStr("architecture", model.Architecture());
+        result.PutInt("hiddenSize", model.HiddenSize());
+        result.PutDouble("learningRate", config.learningRate);
+        result.PutDouble("epsilon", config.adagradEpsilon);
+        result.Put("initialWeights", OptimizationChecks.Doubles(model.Snapshot()));
+        JsonValue steps = JsonValue.NewArray();
+        TrainingProgress progress = new TrainingProgress();
+        for (int step = 0; step < 3; step = step + 1) {
+            List<Sample> batch = OptimizationChecks.TraceBatch(model, step);
+            double[] before = model.Snapshot();
+            double[] stateBefore = optimizer.Snapshot();
+            double loss = BatchTrainer.Update(model, batch, config.learningRate, progress, optimizer);
+            double[] weights = model.Snapshot();
+            double[] state = optimizer.Snapshot();
+            bool weightsChanged = false;
+            bool stateChanged = false;
+            for (int i = 0; i < model.ParameterCount(); i = i + 1) {
+                if (step == 2) {
+                    Numeric.Require(model.Gradient(i) == 0.0, "AdaGrad third batch must have strictly zero gradients");
+                }
+                if (model.Gradient(i) == 0.0) {
+                    Numeric.Require(weights[i] == before[i] && state[i] == stateBefore[i], "Zero gradient changed AdaGrad weights or state");
+                }
+                if (weights[i] != before[i]) {
+                    weightsChanged = true;
+                }
+                if (state[i] != stateBefore[i]) {
+                    stateChanged = true;
+                }
+            }
+            if (step == 2) {
+                Numeric.Require(loss == 0.0 && !weightsChanged && !stateChanged, "Zero-loss AdaGrad batch changed weights or state");
+            } else {
+                Numeric.Require(weightsChanged && stateChanged, "AdaGrad trace update was degenerate");
+            }
+            steps.Append(OptimizationChecks.TraceStep(batch, weights, state));
+        }
+        Numeric.Require(progress.optimizerSteps == 3 && progress.sampleUpdates == 6, "Invalid AdaGrad trace counters");
+        result.Put("steps", steps);
+        OptimizationChecks.RejectedApplyCheck(model, optimizer, 0, config.learningRate, "Cannot apply empty gradient");
+        OptimizationChecks.RejectedApplyCheck(model, optimizer, 1, 0.0, "Invalid learning rate");
+        OptimizationChecks.RejectedApplyCheck(model, optimizer, 1, -config.learningRate, "Invalid learning rate");
+        OptimizationChecks.RejectedApplyCheck(model, optimizer, 1, double.NaN, "Invalid learning rate");
+        OptimizationChecks.RejectedApplyCheck(model, optimizer, 1, double.PositiveInfinity, "Invalid learning rate");
+        OptimizationChecks.RejectedApplyCheck(model, optimizer, 1, double.NegativeInfinity, "Invalid learning rate");
+        OptimizationChecks.RejectedApplyCheck(model, new AdaGradOptimizer(model.ParameterCount() + 1, config.adagradEpsilon), 1, config.learningRate, "AdaGrad parameter shape mismatch");
+        OptimizationChecks.NumericRejectionCheck(config);
+        return result;
+    }
+}

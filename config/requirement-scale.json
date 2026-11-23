@@ -1,0 +1,5 @@
+{
+  "schemaVersion": 1,
+  "baseCheckpoint": "build/evidence/requirement-method-learning-v2/student.json",
+  "capacities": [46, 1024, 16384, 250000]
+}

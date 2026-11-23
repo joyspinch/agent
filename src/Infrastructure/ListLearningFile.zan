@@ -1,0 +1,230 @@
+using System.IO;
+using System.Json;
+using Growth.Core;
+using Growth.Application;
+
+namespace Growth.Infrastructure;
+
+public class ListRequest {
+    public string id;
+    public string text;
+    public ListRequirement requirement;
+    public int[] values;
+}
+
+public class ListLearningFile {
+    private const string Architecture = "bounded-list-policy-v1";
+    private const string ActiveArchitecture = "bounded-list-policy-v2";
+
+    internal static JsonValue Read(string path, int maximumBytes) {
+        int size = File.GetSize(path);
+        Numeric.Require(size > 0 && size <= maximumBytes, "List JSON file is missing, empty or too large");
+        return JsonValue.Parse(File.ReadAllText(path));
+    }
+
+    internal static void Fields(JsonValue value, string allowed, int count) {
+        Numeric.Require(value.IsObject() && value.Count() == count, "Invalid list JSON object shape");
+        for (int i = 0; i < count; i = i + 1) {
+            string key = value.KeyAt(i);
+            Numeric.Require(key.IndexOf("|") < 0 && allowed.IndexOf("|" + key + "|") >= 0, "Unknown list JSON field: " + key);
+            for (int j = 0; j < i; j = j + 1) {
+                Numeric.Require(key != value.KeyAt(j), "Duplicate list JSON field: " + key);
+            }
+        }
+    }
+
+    private static string Text(JsonValue value, string key) {
+        JsonValue field = JsonFields.Field(value, key);
+        Numeric.Require(field.IsString(), "Expected string: " + key);
+        return field.AsString("");
+    }
+
+    private static int[] ReadIntegers(JsonValue array, int minimum, int maximum) {
+        int[] values = new int[array.Count()];
+        for (int i = 0; i < values.Length; i = i + 1) {
+            double value = JsonFields.ArrayNumber(array, i);
+            Numeric.Require(value >= minimum && value <= maximum && value == (double)((int)value), "Invalid list JSON integer");
+            values[i] = (int)value;
+        }
+        return values;
+    }
+
+    internal static int[] InputValues(JsonValue row) {
+        JsonValue values = JsonFields.Field(row, "values");
+        Numeric.Require(values.IsArray() && values.Count() <= ListRequirement.MaximumItems, "Invalid list input array");
+        return ListLearningFile.ReadIntegers(values, ListPlan.MinimumValue, ListPlan.MaximumValue);
+    }
+
+    private static ListRequest Request(JsonValue row) {
+        ListRequest result = new ListRequest();
+        result.text = ListLearningFile.Text(row, "text");
+        result.values = ListLearningFile.InputValues(row);
+        return result;
+    }
+
+    internal static ListRequirement PrefixRequirement(JsonValue spec) {
+        JsonValue range = spec.Get("valueRange");
+        ListLearningFile.Fields(spec, "|filter|output|target|maxItems|workspaceBytes|frequency|valueRange|", range == null ? 6 : 7);
+        ListValueRange predicate = null;
+        if (range != null) {
+            ListLearningFile.Fields(range, "|minimum|maximum|", 2);
+            predicate = new ListValueRange(JsonFields.Integer(range, "minimum", ListPlan.MinimumValue, ListPlan.MaximumValue),
+            JsonFields.Integer(range, "maximum", ListPlan.MinimumValue, ListPlan.MaximumValue));
+        }
+        JsonValue frequency = JsonFields.Field(spec, "frequency");
+        ListLearningFile.Fields(frequency, "|scope|minimum|maximum|", 3);
+        Numeric.Require(ListLearningFile.Text(frequency, "scope") == "prefix", "Structured list requests require prefix count scope");
+        int maximumRank = ListRequirement.MaximumItems;
+        int minimum = JsonFields.Integer(frequency, "minimum", 1, maximumRank);
+        int maximum = JsonFields.Integer(frequency, "maximum", 1, maximumRank);
+        return new ListRequirement(JsonFields.Integer(spec, "filter", 0, 7),
+        JsonFields.Integer(spec, "output", 0, 1), JsonFields.Integer(spec, "maxItems", 1, maximumRank),
+        JsonFields.Integer(spec, "workspaceBytes", 0, ListRequirement.MaximumWorkspaceBytes),
+        JsonFields.Integer(spec, "target", 0, 1), ListRequirement.FirstOccurrence,
+        new ListFrequency(minimum, maximum, ListCountScope.Prefix), predicate);
+    }
+
+    public static ListRequirement LoadPrefixRequirement(string path) {
+        return ListLearningFile.PrefixRequirement(ListLearningFile.Read(path, 2048));
+    }
+
+    public static ListRequest LoadRequest(string path) {
+        JsonValue row = ListLearningFile.Read(path, 32768);
+        JsonValue spec = row.Get("requirement");
+        if (spec == null) {
+            ListLearningFile.Fields(row, "|text|values|", 2);
+            return ListLearningFile.Request(row);
+        }
+        ListLearningFile.Fields(row, "|requirement|values|", 2);
+        ListRequest result = new ListRequest();
+        result.requirement = ListLearningFile.PrefixRequirement(spec);
+        result.values = ListLearningFile.InputValues(row);
+        return result;
+    }
+
+    public static ListRequest[] LoadCases(string path, out int schema) {
+        JsonValue root = ListLearningFile.Read(path, 524288);
+        ListLearningFile.Fields(root, "|schemaVersion|cases|", 2);
+        schema = JsonFields.Integer(root, "schemaVersion", 1, 2);
+        JsonValue rows = JsonFields.Field(root, "cases");
+        Numeric.Require(rows.IsArray() && rows.Count() >= 1 && rows.Count() <= 32, "List evaluation requires one to 32 cases");
+        ListRequest[] results = new ListRequest[rows.Count()];
+        for (int i = 0; i < results.Length; i = i + 1) {
+            JsonValue row = rows.At(i);
+            ListLearningFile.Fields(row, "|id|text|values|", 3);
+            ListRequest request = ListLearningFile.Request(row);
+            request.id = ListLearningFile.Text(row, "id");
+            Numeric.Require(request.id.Length > 0 && request.id.Length <= 64, "Invalid list case id");
+            for (int j = 0; j < i; j = j + 1) {
+                Numeric.Require(request.id != results[j].id, "Duplicate list case id");
+            }
+            results[i] = request;
+        }
+        return results;
+    }
+
+    public static ListKnowledge LoadKnowledge(string path) {
+        return ListLearningFile.ParseKnowledge(ListLearningFile.Read(path, 2048));
+    }
+
+    internal static ListKnowledge ParseKnowledge(JsonValue root) {
+        ListLearningFile.Fields(root, "|schemaVersion|architecture|version|choices|trainingResumeSupported|", 5);
+        int schema = JsonFields.Integer(root, "schemaVersion", 1, 2);
+        string architecture = schema == 1 ? ListLearningFile.Architecture : ListLearningFile.ActiveArchitecture;
+        Numeric.Require(ListLearningFile.Text(root, "architecture") == architecture, "Unsupported list checkpoint architecture");
+        JsonValue resume = JsonFields.Field(root, "trainingResumeSupported");
+        Numeric.Require(resume.IsBool() && !resume.AsBool(true), "List checkpoint must be inference only");
+        int version = JsonFields.Integer(root, "version", 0, ListKnowledge.MaximumVersion);
+        JsonValue choices = JsonFields.Array(root, "choices", ListKnowledge.BucketCount);
+        int[] parsed = ListLearningFile.ReadIntegers(choices, 0, schema);
+        Numeric.Require(schema == (ListLearningFile.UsesLazyBitmap(parsed) ? 2 : 1), "List checkpoint schema does not match its choices");
+        return new ListKnowledge(version, parsed);
+    }
+
+    private static bool UsesLazyBitmap(int[] choices) {
+        for (int i = 0; i < choices.Length; i = i + 1) {
+            if (choices[i] == 2) { return true; }
+        }
+        return false;
+    }
+
+    public static void SaveKnowledge(string path, ListKnowledge knowledge) {
+        int[] choices = knowledge.Choices();
+        bool active = ListLearningFile.UsesLazyBitmap(choices);
+        JsonValue root = JsonValue.NewObject();
+        root.PutInt("schemaVersion", active ? 2 : 1);
+        root.PutStr("architecture", active ? ListLearningFile.ActiveArchitecture : ListLearningFile.Architecture);
+        root.PutInt("version", knowledge.Version());
+        root.Put("choices", ListLearningFile.Integers(choices));
+        root.PutBool("trainingResumeSupported", false);
+        ProgramLearningFile.WriteNew(path, root.ToJson());
+    }
+
+    public static JsonValue Integers(int[] values) {
+        JsonValue result = JsonValue.NewArray();
+        for (int i = 0; i < values.Length; i = i + 1) { result.AppendInt(values[i]); }
+        return result;
+    }
+
+    public static JsonValue Solution(ListSolutionResult solution) {
+        JsonValue result = JsonValue.NewObject();
+        result.PutInt("status", solution.status);
+        result.PutStr("detail", solution.detail);
+        result.PutInt("version", solution.version);
+        result.PutStr("source", solution.source);
+        if (solution.plan == null) {
+            result.Put("plan", JsonValue.NewNull());
+            result.Put("execution", JsonValue.NewNull());
+            return result;
+        }
+        if (solution.method != null) {
+            result.PutInt("methodVersion", solution.method.Version());
+        }
+        ListPlan plan = solution.plan;
+        JsonValue planJson = JsonValue.NewObject();
+        planJson.PutInt("filter", plan.Filter());
+        ListValueRange range = plan.ValueRange();
+        if (range != null) {
+            JsonValue bounds = JsonValue.NewObject();
+            bounds.PutInt("minimum", range.Minimum());
+            bounds.PutInt("maximum", range.Maximum());
+            planJson.Put("valueRange", bounds);
+        }
+        planJson.PutInt("output", plan.Output());
+        planJson.PutInt("maxItems", plan.MaxItems());
+        planJson.PutInt("workspaceBytes", plan.WorkspaceBytes());
+        planJson.PutInt("target", plan.Target());
+        planJson.PutInt("algorithm", plan.Algorithm());
+        if (plan.Occurrence() == ListRequirement.LastOccurrence) {
+            planJson.PutInt("occurrence", plan.Occurrence());
+        }
+        ListFrequencyPlan frequency = plan.Frequency();
+        if (frequency != null) {
+            JsonValue frequencyJson = JsonValue.NewObject();
+            frequencyJson.PutInt("minimum", frequency.Interval().Minimum());
+            frequencyJson.PutInt("maximum", frequency.Interval().Maximum());
+            frequencyJson.PutInt("saturation", frequency.Saturation());
+            frequencyJson.PutStr("counter", ListLearningFile.CounterName(frequency));
+            if (frequency.UsesPackedTable()) { frequencyJson.PutInt("counterBits", frequency.CounterBits()); }
+            if (frequency.IsPrefix()) { frequencyJson.PutStr("scope", "prefix"); }
+            planJson.Put("frequency", frequencyJson);
+        }
+        result.Put("plan", planJson);
+        result.Put("execution", ListLearningFile.Execution(solution.execution));
+        return result;
+    }
+
+    internal static string CounterName(ListFrequencyPlan frequency) {
+        if (frequency.UsesPackedTable()) { return "packed-table"; }
+        return frequency.UsesTable() ? "byte-table" : "scan";
+    }
+
+    internal static JsonValue Execution(ListExecution execution) {
+        JsonValue result = JsonValue.NewObject();
+        result.Put("items", ListLearningFile.Integers(execution.items));
+        result.PutInt("count", execution.count);
+        result.PutInt("work", execution.work);
+        result.PutInt("workspaceBytes", execution.workspaceBytes);
+        return result;
+    }
+}

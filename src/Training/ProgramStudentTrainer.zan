@@ -1,0 +1,69 @@
+using System;
+using System.Numerics;
+using Growth.Core;
+using Growth.Models;
+
+namespace Growth.Training;
+
+public class ProgramStudentTrainer {
+    private ProgramStudent student;
+
+    public ProgramStudentTrainer(ProgramStudent student) {
+        Numeric.Require(student != null, "Program student must not be null");
+        this.student = student;
+    }
+
+    public double Observe(int action, string text, double learningRate) {
+        Numeric.Require(Numeric.IsFinite(learningRate) && learningRate > 0.0 && learningRate <= 1.0,
+        "Program learning rate must be finite and in (0,1]");
+        int bank = ProgramOperations.Bank(action);
+        int first = ProgramOperations.FirstAction(bank);
+        int count = ProgramOperations.BankActionCount(bank);
+        int target = action - first;
+        int width = ProgramTextFeatures.Width();
+        double[] features = ProgramTextFeatures.Encode(text);
+        double[] coefficients = this.student.BankSnapshot(bank);
+        double[] scores = new double[count];
+        for (int local = 0; local < count; local = local + 1) {
+            double score = 0.0;
+            int start = local * width;
+            for (int feature = 0; feature < width; feature = feature + 1) {
+                score = score + coefficients[start + feature] * features[feature];
+            }
+            Numeric.Require(Numeric.IsFinite(score), "Non-finite program training score");
+            scores[local] = score;
+        }
+        double maximum = scores[0];
+        for (int local = 1; local < count; local = local + 1) {
+            if (scores[local] > maximum) { maximum = scores[local]; }
+        }
+        double[] probabilities = new double[count];
+        double total = 0.0;
+        for (int local = 0; local < count; local = local + 1) {
+            double value = MathUtil.Exp(scores[local] - maximum);
+            Numeric.Require(Numeric.IsFinite(value) && value >= 0.0, "Invalid program softmax exponential");
+            probabilities[local] = value;
+            total = total + value;
+        }
+        Numeric.Require(Numeric.IsFinite(total) && total > 0.0, "Invalid program softmax total");
+        // Log-sum-exp keeps the target loss finite even when its probability underflows.
+        double loss = (maximum - scores[target]) + MathUtil.Log(total);
+        Numeric.Require(Numeric.IsFinite(loss) && loss >= 0.0, "Invalid program cross entropy loss");
+        for (int local = 0; local < count; local = local + 1) {
+            double residual = probabilities[local] / total;
+            if (local == target) { residual = residual - 1.0; }
+            Numeric.Require(Numeric.IsFinite(residual) && Math.Abs(residual) <= 1.0,
+            "Invalid program softmax gradient");
+            int start = local * width;
+            for (int feature = 0; feature < width; feature = feature + 1) {
+                int index = start + feature;
+                double nextWeight = coefficients[index] - learningRate * residual * features[feature];
+                Numeric.Require(Numeric.IsFinite(nextWeight) && Math.Abs(nextWeight) <= 1000.0,
+                "Invalid program SGD update");
+                coefficients[index] = nextWeight;
+            }
+        }
+        this.student.ReplaceBank(bank, coefficients);
+        return loss;
+    }
+}

@@ -1,0 +1,19 @@
+namespace Growth.Core;
+
+// Evaluators depend only on this inference contract, never on grammar storage or training evidence.
+public abstract class RequirementPredictor {
+    public abstract RequirementPrediction Predict(string text);
+
+    // Entries in ports are -1 for grammar words or 0=x, 1=y, 2=values for bound operands.
+    public abstract RequirementAlternatives PredictBound(string[] words, int[] ports);
+}
+
+public class RequirementAlternatives {
+    public bool exhausted;
+    public RequirementExpression[] expressions;
+
+    public RequirementAlternatives(bool exhausted, RequirementExpression[] expressions) {
+        this.exhausted = exhausted;
+        this.expressions = expressions;
+    }
+}

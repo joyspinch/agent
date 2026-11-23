@@ -1,0 +1,75 @@
+using System.Collections.Generic;
+using Growth.Core;
+using Growth.Models;
+using Growth.Training;
+using Growth.Tasks;
+using Growth.Evaluation;
+
+namespace Growth.Application;
+
+public class FeatureSelectionRun {
+    private FeatureSelectionTrainer trainer;
+    private IArtifactStore artifacts;
+
+    public FeatureSelectionRun(int trainingGridSize, IArtifactStore artifacts) {
+        this.trainer = new FeatureSelectionTrainer(trainingGridSize);
+        this.artifacts = artifacts;
+    }
+
+    public static string Mode(int index) {
+        Numeric.Require(index >= 0 && index <= FeatureBasis.Count(), "Invalid feature mode");
+        return index == FeatureBasis.Count() ? "basis-selected" : "basis-" + FeatureBasis.Name(index);
+    }
+
+    public void Observe(Sample sample) {
+        this.trainer.Observe(sample);
+    }
+
+    public void Finish(int operation) {
+        this.trainer.Finish(operation);
+    }
+
+    public FeatureSelectionReport Report() {
+        FeatureSelectionReport report = new FeatureSelectionReport();
+        report.operations = this.trainer.Evidence();
+        report.observedSamples = this.trainer.ObservedSamples();
+        report.fitSamples = this.trainer.FitSamples();
+        report.selectionSamples = this.trainer.SelectionSamples();
+        report.candidateFitObservations = this.trainer.CandidateFitObservations();
+        report.solveCount = this.trainer.SolveCount();
+        report.selectionPredictions = this.trainer.SelectionPredictions();
+        report.refitPointInsertions = this.trainer.RefitPointInsertions();
+        report.trainerStateNumericPayloadBound = this.trainer.StateBytes();
+        report.solveTemporaryNumericPayloadBound = this.trainer.SolveScratchBytes();
+        return report;
+    }
+
+    public void Measure(List<ModelMeasurement> result, ExperimentConfig config, string prefix) {
+        RuleWorld world = new RuleWorld(config.task);
+        Evaluation evaluator = new Evaluation(world, config.evaluation);
+        for (int i = 0; i <= FeatureBasis.Count(); i = i + 1) {
+            BasisTransition model = this.trainer.Model(i);
+            int[] bases = model.BasisSnapshot();
+            double[] coefficients = model.Snapshot();
+            ModelMeasurement measurement = new ModelMeasurement();
+            measurement.mode = FeatureSelectionRun.Mode(i);
+            measurement.evaluation = evaluator.Run(model, prefix != "");
+            for (int operation = 0; operation < TransitionSpace.OperationCount; operation = operation + 1) {
+                Numeric.Require(model.Basis(operation) == bases[operation], "Evaluation changed selected feature");
+                for (int j = 0; j < 3; j = j + 1) {
+                    Numeric.Require(model.Coefficient(operation, j) == coefficients[operation * 3 + j], "Evaluation changed feature coefficients");
+                }
+            }
+            result.Add(measurement);
+            if (prefix != "") {
+                this.artifacts.SavePredictions(prefix + "-" + measurement.mode + "-predictions.json", measurement.evaluation);
+            }
+        }
+    }
+
+    public void Save(string prefix) {
+        for (int i = 0; i <= FeatureBasis.Count(); i = i + 1) {
+            this.artifacts.SaveBasisCheckpoint(prefix + "-" + FeatureSelectionRun.Mode(i) + ".json", this.trainer.Model(i));
+        }
+    }
+}

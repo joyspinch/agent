@@ -1,0 +1,110 @@
+using System;
+using Growth.Core;
+
+namespace Growth.Models;
+
+public class ProgramStudent : IProgramBuilder {
+    private const double MaximumCoefficient = 1000.0;
+
+    private double[] weights;
+
+    public ProgramStudent() {
+        this.weights = new double[ProgramStudent.ParameterCount()];
+    }
+
+    public static int ParameterCount() {
+        return ProgramOperations.ActionCount() * ProgramTextFeatures.Width();
+    }
+
+    public int ActiveParameterCount(int bank) {
+        return ProgramOperations.BankActionCount(bank) * ProgramTextFeatures.Width();
+    }
+
+    public double[] Scores(int bank, string text) {
+        int first = ProgramOperations.FirstAction(bank);
+        int count = ProgramOperations.BankActionCount(bank);
+        int width = ProgramTextFeatures.Width();
+        double[] features = ProgramTextFeatures.Encode(text);
+        double[] scores = new double[count];
+        for (int local = 0; local < count; local = local + 1) {
+            int start = (first + local) * width;
+            double score = 0.0;
+            for (int feature = 0; feature < width; feature = feature + 1) {
+                score = score + this.weights[start + feature] * features[feature];
+            }
+            Numeric.Require(Numeric.IsFinite(score), "Non-finite program action score");
+            scores[local] = score;
+        }
+        return scores;
+    }
+
+    public int Choose(int bank, string text) {
+        double[] scores = this.Scores(bank, text);
+        int best = 0;
+        for (int local = 1; local < scores.Length; local = local + 1) {
+            if (scores[local] > scores[best]) { best = local; }
+        }
+        return ProgramOperations.FirstAction(bank) + best;
+    }
+
+    public StructuredProgram Build(ProgramGraph graph) {
+        Numeric.Require(graph != null, "Program graph must not be null");
+        graph.Validate();
+        int[] actions = new int[graph.nodes.Length];
+        for (int i = 0; i < graph.nodes.Length; i = i + 1) {
+            ProgramNode node = graph.nodes[i];
+            actions[i] = -1;
+            if (node.kind == 4) {
+                int leftType = graph.nodes[node.left].type;
+                int rightType = -1;
+                if (node.right != -1) { rightType = graph.nodes[node.right].type; }
+                int bank = ProgramOperations.BankFor(leftType, rightType, node.type);
+                actions[i] = this.Choose(bank, node.text);
+            }
+        }
+        return new StructuredProgram(graph, actions);
+    }
+
+    public double[] Snapshot() {
+        double[] result = new double[this.weights.Length];
+        for (int i = 0; i < result.Length; i = i + 1) {
+            result[i] = this.weights[i];
+        }
+        return result;
+    }
+
+    public double[] BankSnapshot(int bank) {
+        int start = ProgramOperations.FirstAction(bank) * ProgramTextFeatures.Width();
+        double[] result = new double[this.ActiveParameterCount(bank)];
+        for (int i = 0; i < result.Length; i = i + 1) {
+            result[i] = this.weights[start + i];
+        }
+        return result;
+    }
+
+    private static void ValidateCoefficients(double[] coefficients, int count) {
+        Numeric.Require(coefficients != null, "Program student coefficients must not be null");
+        Numeric.Require(coefficients.Length == count, "Program student parameter shape mismatch");
+        for (int i = 0; i < coefficients.Length; i = i + 1) {
+            Numeric.Require(Numeric.IsFinite(coefficients[i])
+            && Math.Abs(coefficients[i]) <= ProgramStudent.MaximumCoefficient,
+            "Program student coefficient out of bounds");
+        }
+    }
+
+    public void Restore(double[] weights) {
+        ProgramStudent.ValidateCoefficients(weights, ProgramStudent.ParameterCount());
+        for (int i = 0; i < weights.Length; i = i + 1) {
+            this.weights[i] = weights[i];
+        }
+    }
+
+    public void ReplaceBank(int bank, double[] coefficients) {
+        int start = ProgramOperations.FirstAction(bank) * ProgramTextFeatures.Width();
+        ProgramStudent.ValidateCoefficients(coefficients, this.ActiveParameterCount(bank));
+        // Publish only this bank after the complete candidate passes validation.
+        for (int i = 0; i < coefficients.Length; i = i + 1) {
+            this.weights[start + i] = coefficients[i];
+        }
+    }
+}

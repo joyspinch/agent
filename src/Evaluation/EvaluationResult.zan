@@ -1,0 +1,20 @@
+using System.Collections.Generic;
+using Growth.Core;
+
+namespace Growth.Evaluation;
+
+public class EvaluationResult {
+    public double[] singleMae;
+    public double compositionMae;
+    public double compositionMaxError;
+    public double trajectoryMae;
+    public double successRate;
+    public int outOfRange;
+    public int compositionCount;
+    public List<PredictionTrace> records;
+
+    public EvaluationResult() {
+        this.singleMae = new double[TransitionSpace.OperationCount];
+        this.records = new List<PredictionTrace>();
+    }
+}

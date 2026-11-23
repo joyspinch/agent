@@ -1,0 +1,14 @@
+using Growth.Core;
+
+namespace Growth.Application;
+
+public class ActiveSamplingPlan {
+    public int fitLabelsPerOperation;
+    public int selectionLabelsPerOperation;
+
+    public void Validate(int gridSize) {
+        Numeric.Require(gridSize >= 16 && gridSize <= TransitionSpace.MaximumTrainingGridSize, "Invalid active sampling training grid");
+        Numeric.Require(this.selectionLabelsPerOperation >= 4 && this.selectionLabelsPerOperation <= gridSize / 4, "Invalid active sampling selection budget");
+        Numeric.Require(this.fitLabelsPerOperation >= 4 && this.fitLabelsPerOperation <= gridSize - this.selectionLabelsPerOperation, "Invalid active sampling fit budget");
+    }
+}

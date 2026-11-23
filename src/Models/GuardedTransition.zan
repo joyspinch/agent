@@ -1,0 +1,121 @@
+using System;
+using Growth.Core;
+
+namespace Growth.Models;
+
+public class GuardedTransition : SelectiveTransitionPredictor {
+    private int featureLimit;
+    private int[] statuses;
+    private int[] features;
+    private double[] coefficients;
+
+    public GuardedTransition(int featureLimit) {
+        Numeric.Require(featureLimit == ExpansionFeature.BaseCount() || featureLimit == ExpansionFeature.Count(),
+        "Guarded feature limit must be 3 or 6");
+        this.featureLimit = featureLimit;
+        this.statuses = new int[TransitionSpace.OperationCount];
+        this.features = new int[TransitionSpace.OperationCount];
+        this.coefficients = new double[TransitionSpace.OperationCount * 3];
+        for (int operation = 0; operation < this.features.Length; operation = operation + 1) {
+            this.features[operation] = -1;
+        }
+    }
+
+    public override string Architecture() { return "guarded-expansion-transition-v1"; }
+    public int FeatureLimit() { return this.featureLimit; }
+
+    public override int Status(int operation) {
+        Numeric.Require(operation >= 0 && operation < TransitionSpace.OperationCount, "Invalid operation");
+        return this.statuses[operation];
+    }
+
+    public int Feature(int operation) {
+        Numeric.Require(operation >= 0 && operation < TransitionSpace.OperationCount, "Invalid operation");
+        return this.features[operation];
+    }
+
+    public double Coefficient(int operation, int index) {
+        Numeric.Require(operation >= 0 && operation < TransitionSpace.OperationCount, "Invalid operation");
+        Numeric.Require(index >= 0 && index < 3, "Coefficient index out of range");
+        return this.coefficients[operation * 3 + index];
+    }
+
+    public override bool CanPredict(double input, int operation) {
+        // Input errors stay visible even for pending or rejected operations.
+        TransitionSpace.CheckInput(input, operation);
+        return input >= -1.0 && input <= 1.0 && this.statuses[operation] == 1;
+    }
+
+    public override double Predict(double input, int operation) {
+        Numeric.Require(this.CanPredict(input, operation),
+        "Guarded prediction refused: operation pending/rejected or input outside [-1,1]");
+        int start = operation * 3;
+        double output = this.coefficients[start] + this.coefficients[start + 1] * input
+        + this.coefficients[start + 2] * ExpansionFeature.Value(input, this.features[operation]);
+        Numeric.Require(Numeric.IsFinite(output), "Non-finite guarded prediction");
+        return output;
+    }
+
+    public int[] StatusSnapshot() {
+        int[] result = new int[TransitionSpace.OperationCount];
+        for (int i = 0; i < result.Length; i = i + 1) {
+            result[i] = this.statuses[i];
+        }
+        return result;
+    }
+
+    public int[] FeatureSnapshot() {
+        int[] result = new int[TransitionSpace.OperationCount];
+        for (int i = 0; i < result.Length; i = i + 1) {
+            result[i] = this.features[i];
+        }
+        return result;
+    }
+
+    public double[] Snapshot() {
+        double[] result = new double[TransitionSpace.OperationCount * 3];
+        for (int i = 0; i < result.Length; i = i + 1) {
+            result[i] = this.coefficients[i];
+        }
+        return result;
+    }
+
+    public void Restore(int[] statuses, int[] features, double[] coefficients) {
+        Numeric.Require(statuses != null && features != null && coefficients != null,
+        "Missing guarded checkpoint arrays");
+        Numeric.Require(statuses.Length == TransitionSpace.OperationCount
+        && features.Length == TransitionSpace.OperationCount
+        && coefficients.Length == TransitionSpace.OperationCount * 3, "Guarded checkpoint shape mismatch");
+        for (int operation = 0; operation < statuses.Length; operation = operation + 1) {
+            int status = statuses[operation];
+            Numeric.Require(status >= 0 && status <= 2, "Invalid guarded checkpoint status");
+            if (status == 1) {
+                Numeric.Require(features[operation] >= 0 && features[operation] < this.featureLimit,
+                "Guarded checkpoint feature out of range");
+            } else {
+                Numeric.Require(features[operation] == -1, "Inactive guarded checkpoint feature must be -1");
+            }
+            for (int index = 0; index < 3; index = index + 1) {
+                double coefficient = coefficients[operation * 3 + index];
+                if (status == 1) {
+                    Numeric.Require(Numeric.IsFinite(coefficient) && Math.Abs(coefficient) <= 1000.0,
+                    "Guarded checkpoint coefficient out of bounds");
+                } else {
+                    Numeric.Require(coefficient == 0.0, "Inactive guarded checkpoint coefficients must be zero");
+                }
+            }
+        }
+        // No validation or caller-owned storage remains after the first live assignment.
+        for (int operation = 0; operation < statuses.Length; operation = operation + 1) {
+            this.statuses[operation] = statuses[operation];
+            this.features[operation] = features[operation];
+        }
+        for (int i = 0; i < coefficients.Length; i = i + 1) {
+            this.coefficients[i] = coefficients[i];
+        }
+    }
+
+    public int NumericPayloadBytes() {
+        return 4 + TransitionSpace.OperationCount * (2 * 4 + 3 * 8);
+    }
+}

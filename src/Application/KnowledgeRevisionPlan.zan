@@ -1,0 +1,45 @@
+using Growth.Core;
+using Growth.Tasks;
+
+namespace Growth.Application;
+
+public class KnowledgeRevisionPlan {
+    public string[] names;
+    public TaskDefinition[] revisions;
+
+    public void Validate(ExperimentConfig config) {
+        Numeric.Require(config != null && config.task != null, "Missing knowledge revision configuration");
+        Numeric.Require(config.protocolVersion == 5, "Knowledge revision requires protocol 5");
+        Numeric.Require(config.activeSampling == null, "Knowledge revision and active sampling are mutually exclusive");
+        Numeric.Require(this.names != null && this.revisions != null, "Missing knowledge revision rounds");
+        Numeric.Require(this.names.Length >= 1 && this.names.Length <= 7 && this.names.Length == this.revisions.Length, "Invalid knowledge revision round count");
+        // Reuse protocol validation without recursively validating this plan.
+        ExperimentConfig validation = new ExperimentConfig();
+        validation.protocolVersion = config.protocolVersion;
+        validation.hiddenSize = config.hiddenSize;
+        validation.localHiddenSize = config.localHiddenSize;
+        validation.squareHiddenSize = config.squareHiddenSize;
+        validation.adagradEpsilon = config.adagradEpsilon;
+        validation.expansionMaximumMse = config.expansionMaximumMse;
+        validation.expansionMaximumAbsoluteError = config.expansionMaximumAbsoluteError;
+        validation.updatesPerStage = config.updatesPerStage;
+        validation.batchSize = config.batchSize;
+        validation.learningRate = config.learningRate;
+        validation.replayCapacity = config.replayCapacity;
+        validation.seeds = config.seeds;
+        validation.evaluation = config.evaluation;
+        for (int i = 0; i < this.revisions.Length; i = i + 1) {
+            string name = this.names[i];
+            Numeric.Require(name != null && name.Length >= 1 && name.Length <= 64 && name != "initial", "Invalid knowledge revision round name");
+            for (int j = 0; j < i; j = j + 1) {
+                Numeric.Require(name != this.names[j], "Knowledge revision round names must be distinct");
+            }
+            TaskDefinition task = this.revisions[i];
+            Numeric.Require(task != null, "Missing knowledge revision task");
+            Numeric.Require(task.trainingGridSize == config.task.trainingGridSize && task.evaluationGridSize == config.task.evaluationGridSize, "Knowledge revision grids must match the initial task");
+            Numeric.Require(task.slopes != null && task.offsets != null && task.quadratic != null && task.sine != null && task.absolute != null && task.cubic != null && task.inputSine != null && task.inputAbsolute != null, "Missing knowledge revision rule arrays");
+            validation.task = task;
+            validation.Validate();
+        }
+    }
+}

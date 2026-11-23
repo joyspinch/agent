@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "protocolVersion": 5,
+  "hiddenSize": 21,
+  "localHiddenSize": 12,
+  "squareHiddenSize": 9,
+  "adagradEpsilon": 0.00000001,
+  "expansionMaximumMse": 0.000001,
+  "expansionMaximumAbsoluteError": 0.003,
+  "updatesPerStage": 256,
+  "batchSize": 16,
+  "learningRate": 0.025,
+  "replayCapacity": 128,
+  "trainingGridSize": 64,
+  "evaluationGridSize": 60,
+  "maximumCompositionLength": 8,
+  "compositionsPerLength": 320,
+  "successTolerance": 0.05,
+  "gradientTolerance": 0.000001,
+  "predictionRestoreTolerance": 0.000000000001,
+  "benchmarkIterations": 10000,
+  "seeds": [101, 202, 303, 404, 505],
+  "rules": [
+    {"name": "alpha", "slope": 0.20, "offset": 0.05, "quadratic": 0.22},
+    {"name": "beta", "slope": -0.15, "offset": 0.10, "cubic": 0.24},
+    {"name": "gamma", "slope": 0.10, "offset": -0.05, "sine": 0.16},
+    {"name": "delta", "slope": 0.20, "offset": 0.05, "absolute": -0.20}
+  ],
+  "knowledgeRevision": {
+    "rounds": [
+      {
+        "name": "stable",
+        "rules": [
+          {"name": "alpha", "slope": 0.20, "offset": 0.05, "quadratic": 0.22},
+          {"name": "beta", "slope": -0.15, "offset": 0.10, "cubic": 0.24},
+          {"name": "gamma", "slope": 0.10, "offset": -0.05, "sine": 0.16},
+          {"name": "delta", "slope": 0.20, "offset": 0.05, "absolute": -0.20}
+        ]
+      },
+      {
+        "name": "drift",
+        "rules": [
+          {"name": "alpha", "slope": -0.10, "offset": -0.05, "inputSine": 0.18},
+          {"name": "beta", "slope": -0.15, "offset": 0.10, "cubic": 0.24},
+          {"name": "gamma", "slope": 0.10, "offset": 0.05, "quadratic": 0.20, "sine": 0.15},
+          {"name": "delta", "slope": 0.10, "offset": -0.05, "inputAbsolute": -0.22}
+        ]
+      },
+      {
+        "name": "recovery",
+        "rules": [
+          {"name": "alpha", "slope": -0.10, "offset": -0.05, "inputSine": 0.18},
+          {"name": "beta", "slope": -0.15, "offset": 0.10, "cubic": 0.24},
+          {"name": "gamma", "slope": 0.10, "offset": -0.05, "sine": 0.16},
+          {"name": "delta", "slope": 0.10, "offset": -0.05, "inputAbsolute": -0.22}
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,529 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Json;
+using System.Text;
+using System.Threading;
+using Growth.Application;
+using Growth.Core;
+
+namespace Growth.Infrastructure;
+
+internal class RecordPolicyLibrary : IRecordFilterSource {
+    private const int Capacity = 16;
+    private const int MaximumBytes = 524288;
+    private const string Architecture = "verified-record-catalog-v1";
+    private string root;
+    private string path;
+    private JsonValue method;
+    private JsonValue policy;
+    private int width;
+    private int maxHashEntries;
+    private int maxScanComparisons;
+    private int hashPrefix;
+    private string methodKey;
+    private string key;
+    private string filterName = "";
+    private RecordFilter publishedFilter;
+    private RecordFilterLesson lesson;
+    private RecordFilterPhrases phrases;
+    private RecordMethod witness;
+    private RecordMethod[] witnesses;
+    private Dictionary<string, RecordFilter> filters;
+    private RecordMethod[] filterWitnesses;
+    private RecordFilterDiscovery discoveries;
+    private List<string> reusedFilters = new List<string>();
+
+    public RecordPolicyLibrary(string directory) {
+        this.root = Path.GetFullPath(directory);
+        Numeric.Require(Directory.Exists(this.root) && !File.IsReparsePoint(this.root), "Expected a regular record method library directory");
+        this.path = Path.Combine(this.root, ".record-policy.json");
+    }
+
+    public void Configure(JsonValue method, JsonValue policy, int width, string filterName, RecordFilter publishedFilter,
+    RecordMethod witness, RecordFilterLesson lesson) {
+        this.method = method;
+        this.policy = policy;
+        this.width = width;
+        this.maxHashEntries = JsonFields.ExactInteger(policy, "maxHashEntries", 0, RecordMethod.MaxRows);
+        this.maxScanComparisons = JsonFields.ExactInteger(policy, "maxScanComparisons", 0, RecordWorkloadSelection.MaximumComparisons);
+        this.hashPrefix = RecordWorkloadSelection.HashPrefix(this.maxHashEntries);
+        this.methodKey = RecordPolicyLibrary.Digest("typed-record-method-v1\n" + method.ToJson());
+        this.filterName = filterName;
+        this.publishedFilter = publishedFilter;
+        this.witness = witness;
+        this.lesson = lesson;
+        this.key = RecordPolicyLibrary.EntryKey(this.methodKey, policy, width, filterName, lesson == null ? null : lesson.document);
+    }
+
+    private void LoadFilters() {
+        if (this.filters != null) { return; }
+        this.filters = new Dictionary<string, RecordFilter>();
+        this.filterWitnesses = new RecordMethod[RecordPolicyLibrary.Capacity];
+        this.phrases = new RecordFilterPhrases();
+        this.ReadEntries(null, this.filters, this.filterWitnesses, this.phrases);
+    }
+
+    public RecordFilter ResolvePhrase(string[] words, int start, out string[] pattern) {
+        this.LoadFilters();
+        RecordFilterLesson found = this.phrases.Match(words, start);
+        pattern = found == null ? null : found.tokens;
+        if (found == null) { return null; }
+        this.NoteFilter(found.pattern);
+        return found.filter;
+    }
+
+    private RecordFilterDiscovery Discoveries() {
+        this.LoadFilters();
+        if (this.discoveries == null) { this.discoveries = new RecordFilterDiscovery(this.filterWitnesses); }
+        return this.discoveries;
+    }
+
+    public RecordMethod ReuseFilters(RecordMethod method) {
+        if (this.reusedFilters.Count > 0 || method.Postfix().Length == 0) { return method; }
+        return this.Discoveries().Reuse(method, this.reusedFilters);
+    }
+
+    public RecordFilter Resolve(string name) {
+        this.LoadFilters();
+        RecordFilter filter = null;
+        if (RecordFilter.IsLearnedName(name)) {
+            filter = this.Discoveries().Resolve(name);
+        } else if (this.filters.ContainsKey(name)) {
+            filter = this.filters[name];
+        }
+        if (filter != null) { this.NoteFilter(name); }
+        return filter;
+    }
+
+    private void NoteFilter(string name) {
+        if (!this.reusedFilters.Contains(name)) { this.reusedFilters.Add(name); }
+    }
+
+    public string[] ReusedFilters() { return this.reusedFilters.ToArray(); }
+
+    public bool NeedsWitness(JsonValue entry) {
+        return this.witness != null && entry.Get("profiles") != null && entry.Get("filterWitness") == null;
+    }
+
+    public JsonValue LearnedFilters() {
+        if (this.witness == null) { return null; }
+        RecordFilterDiscovery discovery = new RecordFilterDiscovery(this.witnesses);
+        return discovery.Describe(this.witness);
+    }
+
+    public void RequireSeparatePath(string file) {
+        string directory = Path.GetDirectoryName(Path.GetFullPath(file));
+        string library = Path.GetDirectoryName(this.path);
+        #if WINDOWS
+        directory = directory.ToLower();
+        library = library.ToLower();
+        #endif
+        Numeric.Require(directory != library, "Record request and output must be outside the method library directory");
+    }
+
+    public JsonValue Load(out RecordProfileMeasurement[][] profiles) {
+        Dictionary<string, RecordProfileMeasurement[]> index = new Dictionary<string, RecordProfileMeasurement[]>();
+        Dictionary<string, RecordFilter> names = new Dictionary<string, RecordFilter>();
+        if (this.witness != null) { this.witnesses = new RecordMethod[RecordPolicyLibrary.Capacity]; }
+        RecordFilterPhrases currentPhrases = new RecordFilterPhrases();
+        JsonValue entries = this.ReadEntries(index, names, this.witnesses, currentPhrases);
+        if (this.lesson != null) { currentPhrases.Add(this.lesson); }
+        int found = this.Find(entries);
+        this.RequireCompatibleFilter(names, this.filterName, this.publishedFilter);
+        JsonValue workloads = JsonFields.Field(this.policy, "workloads");
+        profiles = new RecordProfileMeasurement[workloads.Count()][];
+        if (found >= 0) { return entries.At(found); }
+        for (int i = 0; i < profiles.Length; i = i + 1) {
+            string key = RecordPolicyLibrary.ProfileKey(workloads.At(i));
+            if (index.ContainsKey(key)) { profiles[i] = index[key]; }
+        }
+        return null;
+    }
+
+    public JsonValue NewEntry(JsonValue evidence, RecordProfileMeasurement[][] profiles) {
+        JsonValue entry = JsonValue.NewObject();
+        entry.PutStr("methodKey", this.methodKey);
+        entry.PutStr("key", this.key);
+        entry.Put("method", this.method);
+        entry.Put("policy", this.policy);
+        entry.PutInt("width", this.width);
+        entry.Put("evidence", evidence);
+        entry.Put("profiles", RecordPolicyLibrary.ProfileDocument(profiles));
+        if (this.filterName != "") { entry.PutStr("filterName", this.filterName); }
+        if (this.lesson != null) { entry.Put(RecordFilterLesson.Field, this.lesson.document); }
+        if (this.witness != null) { entry.PutBool("filterWitness", true); }
+        return entry;
+    }
+
+    public JsonValue Establish(JsonValue evidence, RecordProfileMeasurement[][] profiles, JsonValue cachedEntry, out bool reused) {
+        long guard = this.Lock();
+        try {
+            Dictionary<string, RecordFilter> currentFilters = new Dictionary<string, RecordFilter>();
+            if (this.witness != null) { this.witnesses = new RecordMethod[RecordPolicyLibrary.Capacity]; }
+            RecordFilterPhrases currentPhrases = new RecordFilterPhrases();
+            JsonValue entries = this.ReadEntries(null, currentFilters, this.witnesses, currentPhrases);
+            this.RequireCompatibleFilter(currentFilters, this.filterName, this.publishedFilter);
+            if (this.lesson != null) { currentPhrases.Add(this.lesson); }
+            int found = this.Find(entries);
+            reused = found >= 0 || cachedEntry != null;
+            // A concurrent admission may have evicted the cached entry before promotion.
+            if (found < 0 && cachedEntry != null) { return cachedEntry; }
+            JsonValue entry;
+            JsonValue next = entries;
+            if (reused) {
+                entry = entries.At(found);
+                if (!this.NeedsWitness(entry)) { return entry; }
+                entry.PutBool("filterWitness", true);
+                this.witnesses[found] = this.witness;
+            } else {
+                entry = this.NewEntry(evidence, profiles);
+                next = JsonValue.NewArray();
+                int first = entries.Count() == RecordPolicyLibrary.Capacity ? 1 : 0;
+                for (int i = first; i < entries.Count(); i = i + 1) {
+                    next.Append(entries.At(i));
+                    if (this.witness != null) { this.witnesses[i - first] = this.witnesses[i]; }
+                }
+                if (this.witness != null) { this.witnesses[next.Count()] = this.witness; }
+                next.Append(entry);
+            }
+            this.WriteEntries(next);
+            return entry;
+        } finally {
+            File.Unlock(guard);
+        }
+    }
+
+    public int PublishCourse(JsonValue[] staged, out JsonValue keys) {
+        RecordFilterLesson[] lessons = new RecordFilterLesson[staged.Length];
+        string[] identities = new string[staged.Length];
+        RecordFilterPhrases course = new RecordFilterPhrases();
+        keys = JsonValue.NewArray();
+        for (int i = 0; i < staged.Length; i = i + 1) {
+            JsonValue entry = staged[i];
+            RecordMethod method = RecordTaskRun.ReadMethod(JsonFields.Field(entry, "method"), true);
+            lessons[i] = RecordFilterLesson.Read(JsonFields.Field(entry, RecordFilterLesson.Field), method);
+            for (int j = 0; j < i; j = j + 1) {
+                Numeric.Require(!lessons[i].context.SameDefinition(lessons[j].context),
+                "Record course requires distinct witness predicate contexts");
+            }
+            course.Add(lessons[i]);
+            identities[i] = RequirementFile.Text(entry, "key");
+            keys.AppendStr(identities[i]);
+        }
+        long guard = this.Lock();
+        try {
+            RecordFilterPhrases current = new RecordFilterPhrases();
+            JsonValue entries = this.ReadEntries(null, new Dictionary<string, RecordFilter>(), null, current);
+            JsonValue[] admitted = new JsonValue[staged.Length];
+            List<JsonValue> retained = new List<JsonValue>();
+            for (int i = 0; i < entries.Count(); i = i + 1) {
+                JsonValue entry = entries.At(i);
+                string identity = RequirementFile.Text(entry, "key");
+                int match = Array.IndexOf(identities, identity);
+                if (match < 0) { retained.Add(entry); }
+                else { admitted[match] = entry; }
+            }
+            int added = 0;
+            for (int i = 0; i < staged.Length; i = i + 1) {
+                current.Add(lessons[i]);
+                if (admitted[i] == null) {
+                    admitted[i] = staged[i];
+                    added = added + 1;
+                }
+            }
+            if (added == 0) { return 0; }
+            int first = retained.Count + staged.Length - RecordPolicyLibrary.Capacity;
+            JsonValue next = JsonValue.NewArray();
+            for (int i = first > 0 ? first : 0; i < retained.Count; i = i + 1) { next.Append(retained[i]); }
+            for (int i = 0; i < admitted.Length; i = i + 1) { next.Append(admitted[i]); }
+            this.WriteEntries(next);
+            return added;
+        } finally {
+            File.Unlock(guard);
+        }
+    }
+
+    private long Lock() {
+        string lockPath = Path.Combine(this.root, ".record-policy.lock");
+        RecordPolicyLibrary.RequireFileSlot(lockPath);
+        for (int attempt = 0; attempt < 40; attempt = attempt + 1) {
+            long guard = File.TryLock(lockPath);
+            if (guard != 0) { return guard; }
+            if (attempt < 39) { Thread.Sleep(10); }
+        }
+        Numeric.Require(false, "Record method catalog could not be locked");
+        return 0;
+    }
+
+    private void WriteEntries(JsonValue entries) {
+        JsonValue catalog = JsonValue.NewObject();
+        catalog.PutStr("architecture", RecordPolicyLibrary.Architecture);
+        catalog.Put("entries", entries);
+        catalog.PutStr("sha256", RecordPolicyLibrary.Digest(entries.ToJson()));
+        byte[] bytes = Encoding.GetBytes(catalog.ToJson());
+        Numeric.Require(bytes.Length <= RecordPolicyLibrary.MaximumBytes, "Record method catalog exceeds its byte limit");
+        string pending = Path.Combine(this.root, ".record-policy.pending");
+        RecordPolicyLibrary.RequireFileSlot(pending);
+        if (File.Exists(pending)) { File.Delete(pending); }
+        try {
+            TaskSnapshotFiles.Write(pending, bytes);
+            TaskSnapshotFiles.ReplaceActive(pending, this.path);
+            TaskSnapshotFiles.SyncDirectory(this.root);
+        } finally {
+            if (File.Exists(pending)) { File.Delete(pending); }
+        }
+    }
+
+    private JsonValue ReadEntries(Dictionary<string, RecordProfileMeasurement[]> index, Dictionary<string, RecordFilter> names,
+    RecordMethod[] witnesses, RecordFilterPhrases phraseIndex) {
+        RecordPolicyLibrary.RequireFileSlot(this.path);
+        if (!File.Exists(this.path)) { return JsonValue.NewArray(); }
+        JsonValue catalog = TaskSnapshotFiles.Parse(TaskSnapshotFiles.Read(this.path, RecordPolicyLibrary.MaximumBytes, true));
+        RequirementFile.Fields(catalog, "|architecture|entries|sha256|", 3);
+        JsonValue entries = JsonFields.Field(catalog, "entries");
+        Numeric.Require(RequirementFile.Text(catalog, "architecture") == RecordPolicyLibrary.Architecture
+        && entries.IsArray() && entries.Count() <= RecordPolicyLibrary.Capacity
+        && RequirementFile.Text(catalog, "sha256") == RecordPolicyLibrary.Digest(entries.ToJson()), "Invalid record method catalog");
+        string[] keys = new string[entries.Count()];
+        for (int i = 0; i < keys.Length; i = i + 1) {
+            JsonValue entry = entries.At(i);
+            Numeric.Require(entry != null && entry.IsObject(), "Invalid record method catalog entry");
+            JsonValue profileDocuments = entry.Get("profiles");
+            bool hasFilter = entry.Get("filterName") != null;
+            JsonValue filterWitness = entry.Get("filterWitness");
+            JsonValue filterLesson = entry.Get(RecordFilterLesson.Field);
+            RequirementFile.Fields(entry, "|methodKey|key|method|policy|width|evidence|profiles|filterName|filterWitness|" + RecordFilterLesson.Field + "|",
+            6 + (profileDocuments == null ? 0 : 1) + (hasFilter ? 1 : 0) + (filterWitness == null ? 0 : 1) + (filterLesson == null ? 0 : 1));
+            string name = hasFilter ? RequirementFile.Text(entry, "filterName") : "";
+            Numeric.Require(!hasFilter || (profileDocuments != null && RecordProgram.IsField(name)), "Invalid record catalog filter name");
+            JsonValue method = JsonFields.Field(entry, "method");
+            JsonValue policy = JsonFields.Field(entry, "policy");
+            JsonValue evidence = JsonFields.Field(entry, "evidence");
+            int width = JsonFields.ExactInteger(entry, "width", 1, RecordMethod.MaxFields);
+            string methodKey = RecordPolicyLibrary.Digest("typed-record-method-v1\n" + method.ToJson());
+            keys[i] = RequirementFile.Text(entry, "key");
+            Numeric.Require(method.IsObject() && policy.IsObject() && evidence.IsObject()
+            && RequirementFile.Text(entry, "methodKey") == methodKey && keys[i] == RecordPolicyLibrary.EntryKey(methodKey, policy, width, name, filterLesson),
+            "Invalid record method catalog entry identity");
+            RecordMethod parsed = RecordTaskRun.ReadMethod(method, true);
+            Numeric.Require(parsed.SlotCount() <= width && RecordTaskRun.MethodDocument(parsed).ToJson() == method.ToJson(),
+            "Invalid record method catalog document");
+            for (int j = 0; j < i; j = j + 1) { Numeric.Require(keys[j] != keys[i], "Duplicate record method catalog key"); }
+            bool compatible = methodKey == this.methodKey && width == this.width;
+            this.CheckMeasurements(parsed, policy, evidence, profileDocuments, width, compatible ? index : null);
+            if (filterWitness != null) {
+                Numeric.Require(filterWitness.IsBool() && filterWitness.AsBool(false) && profileDocuments != null
+                && parsed.Postfix().Length > 0, "Invalid record filter witness");
+                if (witnesses != null) { witnesses[i] = parsed; }
+            }
+            if (filterLesson != null) {
+                Numeric.Require(filterWitness != null && !hasFilter, "Record phrase lesson requires an independent filter witness");
+                phraseIndex.Add(RecordFilterLesson.Read(filterLesson, parsed));
+            }
+            if (hasFilter) {
+                RecordFilter filter = RecordMethodExtraction.Filter(parsed);
+                this.RequireCompatibleFilter(names, name, filter);
+                names[name] = filter;
+            }
+        }
+        return entries;
+    }
+
+    private void RequireCompatibleFilter(Dictionary<string, RecordFilter> names, string name, RecordFilter filter) {
+        Numeric.Require(name == "" || !names.ContainsKey(name) || names[name].SameDefinition(filter),
+        "Conflicting verified record filter: " + name);
+    }
+
+    private void CheckMeasurements(RecordMethod method, JsonValue policy, JsonValue evidence, JsonValue profileDocuments,
+    int width, Dictionary<string, RecordProfileMeasurement[]> index) {
+        JsonValue version = policy.Get("benchmarkVersion");
+        if (version == null || JsonFields.ExactInteger(version, 1, 2147483647) != RecordWorkloadSelection.BenchmarkVersion) {
+            // Other legacy protocols remain in the catalog but cannot match a current policy.
+            Numeric.Require(profileDocuments == null, "Unsupported record profile benchmark version");
+            return;
+        }
+        RequirementFile.Fields(policy, "|runtimeId|benchmarkVersion|booleanFieldCount|maxHashEntries|maxScanComparisons|workloads|", 6);
+        string runtime = RequirementFile.Text(policy, "runtimeId");
+        RecordPolicyLibrary.RequireRuntimeId(runtime);
+        int booleanSlots = 0;
+        for (int i = 0; i < method.SlotCount(); i = i + 1) {
+            if (method.SlotType(i) == RecordMethod.Boolean) { booleanSlots = booleanSlots + 1; }
+        }
+        int booleanFields = JsonFields.ExactInteger(policy, "booleanFieldCount", booleanSlots, width - method.SlotCount() + booleanSlots);
+        int maxHash = JsonFields.ExactInteger(policy, "maxHashEntries", 0, RecordMethod.MaxRows);
+        int maxScan = JsonFields.ExactInteger(policy, "maxScanComparisons", 0, RecordWorkloadSelection.MaximumComparisons);
+        int prefix = RecordWorkloadSelection.HashPrefix(maxHash);
+        JsonValue workloads = JsonFields.Field(policy, "workloads");
+        Numeric.Require(workloads.IsArray() && workloads.Count() > 0 && workloads.Count() <= RecordWorkloadSelection.MaximumProfiles,
+        "Invalid record catalog workloads");
+        int[] weights = new int[workloads.Count()];
+        int[] rowCounts = new int[workloads.Count()];
+        for (int i = 0; i < weights.Length; i = i + 1) {
+            JsonValue workload = workloads.At(i);
+            RequirementFile.Fields(workload, "|rows|weight|sha256|", 3);
+            rowCounts[i] = JsonFields.ExactInteger(workload, "rows", 1, RecordMethod.MaxRows);
+            weights[i] = JsonFields.ExactInteger(workload, "weight", 1, 100);
+            TaskModules.ReadDigest(workload, "sha256");
+        }
+        if (profileDocuments == null) {
+            RecordPolicyLibrary.ReadEvidence(evidence, maxHash, maxScan, prefix);
+            return;
+        }
+        Numeric.Require(profileDocuments.IsArray() && profileDocuments.Count() == weights.Length,
+        "Invalid record catalog profile evidence count");
+        RecordProfileMeasurement[][] profiles = new RecordProfileMeasurement[weights.Length][];
+        for (int i = 0; i < profiles.Length; i = i + 1) {
+            profiles[i] = RecordPolicyLibrary.ReadProfile(profileDocuments.At(i), rowCounts[i], prefix);
+        }
+        RecordWorkloadSelection selection = RecordWorkloadSelection.Summarize(profiles, weights, prefix);
+        Numeric.Require(RecordPolicyLibrary.Evidence(selection, maxHash, maxScan, prefix).ToJson() == evidence.ToJson(),
+        "Record catalog aggregate disagrees with profile evidence");
+        // Timing batches interleave the full candidate set, including the exact hybrid prefix.
+        if (index == null || prefix != this.hashPrefix || runtime != RequirementFile.Text(this.policy, "runtimeId") ||
+        booleanFields != JsonFields.ExactInteger(this.policy, "booleanFieldCount", 0, this.width)) { return; }
+        for (int i = 0; i < profiles.Length; i = i + 1) {
+            string key = RecordPolicyLibrary.ProfileKey(workloads.At(i));
+            index[key] = profiles[i];
+        }
+    }
+
+    private static JsonValue ProfileDocument(RecordProfileMeasurement[][] profiles) {
+        JsonValue result = JsonValue.NewArray();
+        for (int i = 0; i < profiles.Length; i = i + 1) {
+            JsonValue profile = JsonValue.NewObject();
+            for (int strategy = 0; strategy < profiles[i].Length; strategy = strategy + 1) {
+                RecordProfileMeasurement metric = profiles[i][strategy];
+                JsonValue measurement = JsonValue.NewObject();
+                measurement.PutInt("hashEntries", metric.hashEntries);
+                measurement.PutInt("scanComparisons", metric.scanComparisons);
+                measurement.PutInt("medianBatchMicroseconds", metric.medianBatchMicroseconds);
+                profile.Put(RecordWorkloadSelection.StrategyName(strategy), measurement);
+            }
+            result.Append(profile);
+        }
+        return result;
+    }
+
+    private static RecordProfileMeasurement[] ReadProfile(JsonValue document, int rows, int hashPrefix) {
+        int count = RecordWorkloadSelection.CandidateCount(hashPrefix);
+        RequirementFile.Fields(document, hashPrefix > 0 ? "|hash|scan|hybrid|" : "|hash|scan|", count);
+        RecordProfileMeasurement[] profile = new RecordProfileMeasurement[count];
+        for (int strategy = 0; strategy < count; strategy = strategy + 1) {
+            JsonValue measurement = JsonFields.Field(document, RecordWorkloadSelection.StrategyName(strategy));
+            RequirementFile.Fields(measurement, "|hashEntries|scanComparisons|medianBatchMicroseconds|", 3);
+            RecordProfileMeasurement metric = new RecordProfileMeasurement();
+            metric.hashEntries = JsonFields.ExactInteger(measurement, "hashEntries", 0, rows);
+            metric.scanComparisons = JsonFields.ExactInteger(measurement, "scanComparisons", 0, RecordWorkloadSelection.MaximumComparisons);
+            JsonValue timing = JsonFields.Field(measurement, "medianBatchMicroseconds");
+            long elapsed = timing.AsLong(-1L);
+            Numeric.Require(timing.IsNumber() && elapsed >= 0L && timing.ToJson() == JsonValue.NewInt(elapsed).ToJson(),
+            "Invalid record profile timing evidence");
+            metric.medianBatchMicroseconds = elapsed;
+            profile[strategy] = metric;
+        }
+        RecordProfileMeasurement hash = profile[RecordProgram.Hash];
+        RecordProfileMeasurement scan = profile[RecordProgram.Scan];
+        int groups = hash.hashEntries;
+        int scanMinimum = groups * (groups - 1) / 2;
+        Numeric.Require(hash.scanComparisons == 0 && scan.hashEntries == 0 && scan.scanComparisons >= scanMinimum &&
+        scan.scanComparisons <= scanMinimum + (rows - groups) * groups, "Invalid record profile work counts");
+        if (hashPrefix > 0) {
+            RecordProfileMeasurement hybrid = profile[RecordProgram.Hybrid];
+            int entries = groups < hashPrefix ? groups : hashPrefix;
+            int overflow = groups - entries;
+            int hybridMinimum = overflow * (overflow - 1) / 2;
+            Numeric.Require(hybrid.hashEntries == entries && hybrid.scanComparisons >= hybridMinimum &&
+            hybrid.scanComparisons <= hybridMinimum + (rows - groups) * overflow && hybrid.scanComparisons <= scan.scanComparisons,
+            "Invalid record hybrid profile work counts");
+        }
+        return profile;
+    }
+
+    internal static void RequireRuntimeId(string runtime) {
+        Numeric.Require(runtime.Length > 0 && runtime.Length <= 128 && runtime.Trim() != "", "Invalid record benchmark runtime ID");
+    }
+
+    public static JsonValue Evidence(RecordWorkloadSelection measured, int maxHashEntries, int maxScanComparisons, int hashPrefix) {
+        int strategy = measured.Choose(maxHashEntries, maxScanComparisons);
+        Numeric.Require(strategy != RecordWorkloadSelection.NoFit, "No verified record grouping strategy meets the workload resource limits");
+        JsonValue evidence = JsonValue.NewObject();
+        evidence.PutStr("strategy", RecordWorkloadSelection.StrategyName(strategy));
+        RecordWorkloadMetrics hash = measured.metrics[RecordProgram.Hash];
+        RecordWorkloadMetrics scan = measured.metrics[RecordProgram.Scan];
+        evidence.PutInt("peakHashEntries", hash.peakHashEntries);
+        evidence.PutInt("peakScanComparisons", scan.peakScanComparisons);
+        evidence.PutDouble("weightedHashMicroseconds", hash.weightedMicroseconds);
+        evidence.PutDouble("weightedScanMicroseconds", scan.weightedMicroseconds);
+        if (hashPrefix > 0) {
+            RecordWorkloadMetrics hybrid = measured.metrics[RecordProgram.Hybrid];
+            evidence.PutInt("hashPrefix", hashPrefix);
+            evidence.PutInt("peakHybridHashEntries", hybrid.peakHashEntries);
+            evidence.PutInt("peakHybridScanComparisons", hybrid.peakScanComparisons);
+            evidence.PutDouble("weightedHybridMicroseconds", hybrid.weightedMicroseconds);
+        }
+        return evidence;
+    }
+
+    public RecordWorkloadSelection Selection(JsonValue entry) {
+        return RecordPolicyLibrary.ReadEvidence(JsonFields.Field(entry, "evidence"), this.maxHashEntries, this.maxScanComparisons, this.hashPrefix);
+    }
+
+    private static RecordWorkloadSelection ReadEvidence(JsonValue evidence, int maxHashEntries, int maxScanComparisons, int hashPrefix) {
+        string fields = "|strategy|peakHashEntries|peakScanComparisons|weightedHashMicroseconds|weightedScanMicroseconds|";
+        if (hashPrefix > 0) { fields = fields + "hashPrefix|peakHybridHashEntries|peakHybridScanComparisons|weightedHybridMicroseconds|"; }
+        RequirementFile.Fields(evidence, fields, hashPrefix > 0 ? 9 : 5);
+        RecordWorkloadSelection measured = new RecordWorkloadSelection(hashPrefix);
+        RecordWorkloadMetrics hash = measured.metrics[RecordProgram.Hash];
+        RecordWorkloadMetrics scan = measured.metrics[RecordProgram.Scan];
+        hash.peakHashEntries = JsonFields.Integer(evidence, "peakHashEntries", 0, RecordMethod.MaxRows);
+        scan.peakScanComparisons = JsonFields.Integer(evidence, "peakScanComparisons", 0, RecordWorkloadSelection.MaximumComparisons);
+        hash.weightedMicroseconds = JsonFields.Number(evidence, "weightedHashMicroseconds");
+        scan.weightedMicroseconds = JsonFields.Number(evidence, "weightedScanMicroseconds");
+        if (hashPrefix > 0) {
+            JsonFields.Integer(evidence, "hashPrefix", hashPrefix, hashPrefix);
+            RecordWorkloadMetrics hybrid = measured.metrics[RecordProgram.Hybrid];
+            int entries = hash.peakHashEntries < hashPrefix ? hash.peakHashEntries : hashPrefix;
+            hybrid.peakHashEntries = JsonFields.Integer(evidence, "peakHybridHashEntries", entries, entries);
+            int overflow = hash.peakHashEntries - entries;
+            int minimumComparisons = overflow * (overflow - 1) / 2;
+            hybrid.peakScanComparisons = JsonFields.Integer(evidence, "peakHybridScanComparisons", minimumComparisons, scan.peakScanComparisons);
+            hybrid.weightedMicroseconds = JsonFields.Number(evidence, "weightedHybridMicroseconds");
+        }
+        for (int strategy = 0; strategy < measured.metrics.Length; strategy = strategy + 1) {
+            Numeric.Require(measured.metrics[strategy].weightedMicroseconds >= 0, "Invalid record workload timing evidence");
+        }
+        int winner = measured.Choose(maxHashEntries, maxScanComparisons);
+        Numeric.Require(winner != RecordWorkloadSelection.NoFit && RequirementFile.Text(evidence, "strategy") == RecordWorkloadSelection.StrategyName(winner),
+        "Invalid record workload selection evidence");
+        return measured;
+    }
+
+    private int Find(JsonValue entries) {
+        for (int i = 0; i < entries.Count(); i = i + 1) {
+            JsonValue entry = entries.At(i);
+            if (RequirementFile.Text(entry, "key") == this.key) { return i; }
+        }
+        return -1;
+    }
+
+    private static string ProfileKey(JsonValue workload) {
+        return RequirementFile.Text(workload, "sha256") + ":" + JsonFields.Field(workload, "rows").ToJson();
+    }
+
+    private static string EntryKey(string methodKey, JsonValue policy, int width, string filterName, JsonValue filterLesson) {
+        JsonValue identity = JsonValue.NewArray();
+        identity.AppendStr(methodKey);
+        identity.Append(policy);
+        identity.AppendInt(width);
+        if (filterName != "") { identity.AppendStr(filterName); }
+        if (filterLesson != null) { identity.Append(filterLesson); }
+        return RecordPolicyLibrary.Digest(RecordPolicyLibrary.Architecture + "\n" + identity.ToJson());
+    }
+
+    private static string Digest(string text) { return TaskSnapshotFiles.Digest(Encoding.GetBytes(text)); }
+
+    private static void RequireFileSlot(string path) {
+        Numeric.Require(!Directory.Exists(path) && !File.IsReparsePoint(path), "Invalid record method catalog path");
+    }
+}

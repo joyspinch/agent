@@ -1,0 +1,103 @@
+using System.Collections.Generic;
+using Growth.Core;
+
+namespace Growth.Evaluation;
+
+public class RecordMethodEvaluation {
+    public static long[][] Reference(RecordMethod method, int[] binding, int[][] rows) {
+        int[] predicate = method.Postfix();
+        int[] group = method.Group();
+        int[] sum = method.Sum();
+        int[] predicateStarts = RecordMethodEvaluation.SubtreeStarts(predicate);
+        int[] groupStarts = RecordMethodEvaluation.SubtreeStarts(group);
+        int[] sumStarts = RecordMethodEvaluation.SubtreeStarts(sum);
+        List<long> keys = new List<long>();
+        Dictionary<long, List<long>> partitions = new Dictionary<long, List<long>>();
+        for (int i = 0; i < rows.Length; i = i + 1) {
+            int[] row = rows[i];
+            if (predicate.Length > 0 && RecordMethodEvaluation.Reduce(predicate, predicateStarts, row, binding, predicate.Length - 1) == 0) { continue; }
+            long key = RecordMethodEvaluation.Reduce(group, groupStarts, row, binding, group.Length - 1);
+            List<long> values = null;
+            if (!partitions.TryGetValue(key, out values)) {
+                values = new List<long>();
+                partitions.Add(key, values);
+                keys.Add(key);
+            }
+            values.Add(sum.Length == 0 ? 0L : RecordMethodEvaluation.Reduce(sum, sumStarts, row, binding, sum.Length - 1));
+        }
+        long[][] result = new long[keys.Count][];
+        for (int i = 0; i < keys.Count; i = i + 1) {
+            long key = keys[i];
+            List<long> values = partitions[key];
+            long total = 0L;
+            for (int j = 0; j < values.Count; j = j + 1) { total = total + values[j]; }
+            long count = (long)values.Count;
+            result[i] = method.Count() ? (sum.Length == 0 ? new long[]{ key, count } : new long[]{ key, count, total })
+            : new long[]{ key, total };
+        }
+        return result;
+    }
+
+    private static int[] SubtreeStarts(int[] code) {
+        int[] starts = new int[code.Length];
+        for (int i = 0; i < code.Length; i = i + 1) {
+            int token = code[i];
+            if (token < RecordMethod.OperatorBase) { starts[i] = i; }
+            else if (token == RecordMethod.OperatorBase + RecordMethod.Not) { starts[i] = starts[i - 1]; }
+            else { starts[i] = starts[starts[i - 1] - 1]; }
+        }
+        return starts;
+    }
+
+    // Evaluate the left subtree first without using the native executor's jumps.
+    private static long Reduce(int[] code, int[] starts, int[] row, int[] binding, int root) {
+        int token = code[root];
+        if (token < RecordMethod.OperatorBase) { return RecordMethodEvaluation.Operand(token, row, binding); }
+        int op = token - RecordMethod.OperatorBase;
+        int rightRoot = root - 1;
+        if (op == RecordMethod.Not) { return RecordMethodEvaluation.Reduce(code, starts, row, binding, rightRoot) == 0 ? 1L : 0L; }
+        long left = RecordMethodEvaluation.Reduce(code, starts, row, binding, starts[rightRoot] - 1);
+        if (op == RecordMethod.And && left == 0) { return 0L; }
+        if (op == RecordMethod.Or && left != 0) { return 1L; }
+        long right = RecordMethodEvaluation.Reduce(code, starts, row, binding, rightRoot);
+        if (op == RecordMethod.Add) { return right + left; }
+        if (op == RecordMethod.Subtract) { return left + (-right); }
+        if (op == RecordMethod.Multiply) { return right * left; }
+        if (op == RecordMethod.Divide || op == RecordMethod.Modulo) {
+            long numerator = left < 0 ? -left : left;
+            long denominator = right < 0 ? -right : right;
+            long remainder = numerator % denominator;
+            bool opposite = (left < 0) != (right < 0);
+            if (op == RecordMethod.Divide) {
+                long quotient = numerator / denominator;
+                return opposite ? -quotient - (remainder == 0 ? 0L : 1L) : quotient;
+            }
+            if (opposite && remainder != 0) { remainder = denominator - remainder; }
+            return right < 0 ? -remainder : remainder;
+        }
+        if (op == RecordMethod.And) { return left * right; }
+        if (op == RecordMethod.Or) { return (left + right > 0) ? 1L : 0L; }
+        if (op == 0) { return left == right ? 1L : 0L; }
+        if (op == 1) { return left != right ? 1L : 0L; }
+        if (op == 2) { return right > left ? 1L : 0L; }
+        if (op == 3) { return !(left > right) ? 1L : 0L; }
+        if (op == 4) { return right < left ? 1L : 0L; }
+        return !(left < right) ? 1L : 0L;
+    }
+
+    private static int Operand(int value, int[] row, int[] binding) {
+        if (value < RecordMethod.FalseLiteral) { return value; }
+        if (value < RecordMethod.FirstSlot) { return value - RecordMethod.FalseLiteral; }
+        return row[binding[value - RecordMethod.FirstSlot]];
+    }
+
+    public static void RequireEqual(long[][] expected, long[][] actual) {
+        Numeric.Require(expected.Length == actual.Length, "Record candidate group count differs from reference");
+        for (int i = 0; i < expected.Length; i = i + 1) {
+            Numeric.Require(expected[i].Length == actual[i].Length, "Record candidate group shape differs from reference");
+            for (int j = 0; j < expected[i].Length; j = j + 1) {
+                Numeric.Require(expected[i][j] == actual[i][j], "Record candidate group differs from reference");
+            }
+        }
+    }
+}

@@ -1,0 +1,154 @@
+using System;
+using Growth.Core;
+using Growth.Tasks;
+
+namespace Growth.Evaluation;
+
+public class SelectiveEvaluation {
+    private RuleWorld world;
+    private EvaluationPlan plan;
+
+    public SelectiveEvaluation(RuleWorld world, EvaluationPlan plan) {
+        Numeric.Require(world != null && plan != null, "Missing selective evaluation world or plan");
+        this.world = world;
+        this.plan = plan;
+    }
+
+    public static SelectivePredictionTrace Predict(SelectiveTransitionPredictor predictor, double input, int[] operations) {
+        Numeric.Require(predictor != null, "Missing selective predictor");
+        // The trace validates every operation before the first predictor call and owns its copy.
+        SelectivePredictionTrace record = new SelectivePredictionTrace(input, operations);
+        double predicted = input;
+        for (int step = 0; step < record.operations.Length; step = step + 1) {
+            int operation = record.operations[step];
+            // An output may leave the domain; it is retained, and only the next step refuses.
+            if (Math.Abs(predicted) > 1.0) {
+                record.refusalReason = 3;
+                return record;
+            }
+            if (!predictor.CanPredict(predicted, operation)) {
+                int status = predictor.Status(operation);
+                Numeric.Require(status == 0 || status == 2, "Invalid selective refusal status");
+                record.refusalReason = status == 0 ? 1 : 2;
+                return record;
+            }
+            predicted = predictor.Predict(predicted, operation);
+            Numeric.Require(Numeric.IsFinite(predicted), "Invalid evaluation prediction");
+            record.predicted[step] = predicted;
+            record.acceptedSteps = record.acceptedSteps + 1;
+        }
+        return record;
+    }
+
+    private void Trace(SelectiveTransitionPredictor predictor, double input, int[] operations, bool collectRecords, SelectiveEvaluationResult result) {
+        SelectivePredictionTrace record = SelectiveEvaluation.Predict(predictor, input, operations);
+        double expected = input;
+        double lastError = 0.0;
+        for (int step = 0; step < record.operations.Length; step = step + 1) {
+            // Teacher state advances independently through the full requested trajectory, including refusals.
+            expected = this.world.Expected(expected, record.operations[step]);
+            Numeric.Require(Numeric.IsFinite(expected), "Invalid evaluation expectation");
+            record.expected[step] = expected;
+            if (step < record.acceptedSteps) {
+                double predicted = record.predicted[step];
+                lastError = Math.Abs(expected - predicted);
+                Numeric.Require(Numeric.IsFinite(lastError), "Invalid evaluation error");
+                if (record.operations.Length > 1) {
+                    result.trajectoryMae = result.trajectoryMae + lastError;
+                    result.trajectorySteps = result.trajectorySteps + 1;
+                }
+                if (Math.Abs(predicted) > 1.0) {
+                    result.outOfRange = result.outOfRange + 1;
+                }
+            }
+        }
+        if (record.refusalReason == 1) {
+            result.pendingRefusals = result.pendingRefusals + 1;
+        } else if (record.refusalReason == 2) {
+            result.modelRefusals = result.modelRefusals + 1;
+        } else if (record.refusalReason == 3) {
+            result.domainRefusals = result.domainRefusals + 1;
+        }
+        if (record.operations.Length == 1) {
+            int operation = record.operations[0];
+            result.singleCount[operation] = result.singleCount[operation] + 1;
+            if (record.acceptedSteps == 1) {
+                result.singleAccepted[operation] = result.singleAccepted[operation] + 1;
+                result.singleMae[operation] = result.singleMae[operation] + lastError;
+            }
+        } else {
+            result.compositionCount = result.compositionCount + 1;
+            result.totalTrajectorySteps = result.totalTrajectorySteps + record.operations.Length;
+            if (record.acceptedSteps == record.operations.Length) {
+                result.compositionAccepted = result.compositionAccepted + 1;
+                result.compositionMae = result.compositionMae + lastError;
+                if (lastError > result.compositionMaxError) {
+                    result.compositionMaxError = lastError;
+                }
+                if (lastError <= this.plan.successTolerance) {
+                    result.compositionSuccesses = result.compositionSuccesses + 1;
+                }
+            }
+        }
+        if (collectRecords) {
+            result.records.Add(record);
+        }
+    }
+
+    private int[] Operations(int length, int index) {
+        int[] operations = new int[length];
+        int code = index;
+        for (int step = 0; step < length; step = step + 1) {
+            operations[step] = code % TransitionSpace.OperationCount;
+            code = code / TransitionSpace.OperationCount;
+        }
+        return operations;
+    }
+
+    public SelectiveEvaluationResult Run(SelectiveTransitionPredictor predictor, bool collectRecords) {
+        Numeric.Require(predictor != null, "Missing selective predictor");
+        Numeric.Require(this.plan.evaluationGridSize > 0, "Evaluation grid must not be empty");
+        Numeric.Require(this.plan.maximumCompositionLength >= 2, "Evaluation requires compositions");
+        Numeric.Require(this.plan.compositionsPerLength > 0, "Evaluation compositions must not be empty");
+        Numeric.Require(Numeric.IsFinite(this.plan.successTolerance) && this.plan.successTolerance >= 0.0, "Invalid evaluation tolerance");
+        // Each invocation owns fresh counters. Error fields hold sums until normalization below.
+        SelectiveEvaluationResult result = new SelectiveEvaluationResult();
+        for (int operation = 0; operation < TransitionSpace.OperationCount; operation = operation + 1) {
+            int[] operations = new int[1];
+            operations[0] = operation;
+            for (int index = 0; index < this.plan.evaluationGridSize; index = index + 1) {
+                this.Trace(predictor, this.world.EvaluationInput(index), operations, collectRecords, result);
+            }
+        }
+        for (int length = 2; length <= this.plan.maximumCompositionLength; length = length + 1) {
+            int possibilities = 1;
+            for (int step = 0; step < length; step = step + 1) {
+                possibilities = possibilities * TransitionSpace.OperationCount;
+            }
+            int cases = this.plan.compositionsPerLength;
+            if (cases > possibilities) {
+                cases = possibilities;
+            }
+            for (int index = 0; index < cases; index = index + 1) {
+                int sequence = (index * 73 + length * 19) % possibilities;
+                int[] operations = this.Operations(length, sequence);
+                int gridIndex = (index * 7 + length * 3) % this.plan.evaluationGridSize;
+                this.Trace(predictor, this.world.EvaluationInput(gridIndex), operations, collectRecords, result);
+            }
+        }
+        for (int operation = 0; operation < TransitionSpace.OperationCount; operation = operation + 1) {
+            if (result.singleAccepted[operation] > 0) {
+                result.singleMae[operation] = result.singleMae[operation] / (double)result.singleAccepted[operation];
+            }
+            Numeric.Require(Numeric.IsFinite(result.singleMae[operation]), "Invalid single-step evaluation metric");
+        }
+        if (result.compositionAccepted > 0) {
+            result.compositionMae = result.compositionMae / (double)result.compositionAccepted;
+        }
+        if (result.trajectorySteps > 0) {
+            result.trajectoryMae = result.trajectoryMae / (double)result.trajectorySteps;
+        }
+        Numeric.Require(Numeric.IsFinite(result.compositionMae) && Numeric.IsFinite(result.compositionMaxError) && Numeric.IsFinite(result.trajectoryMae), "Invalid composition evaluation metrics");
+        return result;
+    }
+}

@@ -1,0 +1,54 @@
+using System;
+using Ai.Tensor;
+using Growth.Core;
+
+namespace Growth.Models;
+
+public class TransitionCell : NeuralModel {
+    public TransitionCell(int hiddenSize, int seed) : base(hiddenSize, hiddenSize * 7 + 1) {
+        Random random = Random.Seeded(seed);
+        for (int j = 0; j < hiddenSize; j = j + 1) {
+            this.weights[j] = (random.NextDouble() - 0.5) * 0.7;
+            for (int operation = 0; operation < TransitionSpace.OperationCount; operation = operation + 1) {
+                this.weights[hiddenSize + operation * hiddenSize + j] = (random.NextDouble() - 0.5) * 0.7;
+            }
+        }
+        // Zero residual head pairs all initial predictions at identity.
+    }
+
+    public override string Architecture() { return "residual-tanh-transition-v1"; }
+
+    public override double Predict(double input, int operation) {
+        TransitionSpace.CheckInput(input, operation);
+        int embeddingStart = this.hiddenSize + operation * this.hiddenSize;
+        int biasStart = this.hiddenSize * 5;
+        int headStart = this.hiddenSize * 6;
+        double output = input + this.weights[this.weights.Length - 1];
+        for (int j = 0; j < this.hiddenSize; j = j + 1) {
+            double value = this.weights[j] * input + this.weights[embeddingStart + j] + this.weights[biasStart + j];
+            this.hidden[j] = TensorMath.Tanh(value);
+            output = output + this.weights[headStart + j] * this.hidden[j];
+        }
+        Numeric.Require(Numeric.IsFinite(output), "Non-finite prediction");
+        return output;
+    }
+
+    public override double Accumulate(double input, int operation, double target) {
+        Numeric.Require(Numeric.IsFinite(target), "Non-finite training target");
+        double error = this.Predict(input, operation) - target;
+        int embeddingStart = this.hiddenSize + operation * this.hiddenSize;
+        int biasStart = this.hiddenSize * 5;
+        int headStart = this.hiddenSize * 6;
+        double outputGradient = 2.0 * error;
+        for (int j = 0; j < this.hiddenSize; j = j + 1) {
+            double activation = this.hidden[j];
+            double local = outputGradient * this.weights[headStart + j] * (1.0 - activation * activation);
+            this.gradient[j] = this.gradient[j] + local * input;
+            this.gradient[embeddingStart + j] = this.gradient[embeddingStart + j] + local;
+            this.gradient[biasStart + j] = this.gradient[biasStart + j] + local;
+            this.gradient[headStart + j] = this.gradient[headStart + j] + outputGradient * activation;
+        }
+        this.gradient[this.gradient.Length - 1] = this.gradient[this.gradient.Length - 1] + outputGradient;
+        return error * error;
+    }
+}

@@ -1,0 +1,78 @@
+using System;
+using Growth.Core;
+
+namespace Growth.Models;
+
+public abstract class NeuralModel : ITransitionPredictor {
+    protected int hiddenSize;
+    protected double[] weights;
+    protected double[] gradient;
+    protected double[] hidden;
+
+    public NeuralModel(int hiddenSize, int parameterCount) {
+        Numeric.Require(hiddenSize >= 2 && hiddenSize <= 256, "Invalid model width");
+        this.hiddenSize = hiddenSize;
+        this.weights = new double[parameterCount];
+        this.gradient = new double[parameterCount];
+        this.hidden = new double[hiddenSize];
+    }
+
+    public abstract string Architecture();
+    public abstract double Predict(double input, int operation);
+    public abstract double Accumulate(double input, int operation, double target);
+
+    public int HiddenSize() { return this.hiddenSize; }
+    public int ParameterCount() { return this.weights.Length; }
+
+    public double Parameter(int index) {
+        Numeric.Require(index >= 0 && index < this.weights.Length, "Parameter index out of range");
+        return this.weights[index];
+    }
+
+    public void SetParameter(int index, double value) {
+        Numeric.Require(index >= 0 && index < this.weights.Length, "Parameter index out of range");
+        Numeric.Require(Numeric.IsFinite(value) && Math.Abs(value) <= 1000.0, "Invalid model parameter");
+        this.weights[index] = value;
+    }
+
+    public double Gradient(int index) {
+        Numeric.Require(index >= 0 && index < this.gradient.Length, "Gradient index out of range");
+        return this.gradient[index];
+    }
+
+    public double[] Snapshot() {
+        double[] result = new double[this.weights.Length];
+        for (int i = 0; i < result.Length; i = i + 1) {
+            result[i] = this.weights[i];
+        }
+        return result;
+    }
+
+    public void Restore(double[] values) {
+        Numeric.Require(values.Length == this.weights.Length, "Parameter shape mismatch");
+        for (int i = 0; i < values.Length; i = i + 1) {
+            Numeric.Require(Numeric.IsFinite(values[i]) && Math.Abs(values[i]) <= 1000.0, "Checkpoint parameter out of bounds");
+        }
+        for (int i = 0; i < values.Length; i = i + 1) {
+            this.weights[i] = values[i];
+        }
+        this.ClearGradient();
+    }
+
+    public void ClearGradient() {
+        for (int i = 0; i < this.gradient.Length; i = i + 1) {
+            this.gradient[i] = 0.0;
+        }
+    }
+
+    public void Apply(int count, double learningRate) {
+        Numeric.Require(count > 0, "Cannot apply empty gradient");
+        Numeric.Require(Numeric.IsFinite(learningRate) && learningRate > 0.0, "Invalid learning rate");
+        double scale = learningRate / (double)count;
+        for (int i = 0; i < this.weights.Length; i = i + 1) {
+            double value = this.weights[i] - scale * this.gradient[i];
+            Numeric.Require(Numeric.IsFinite(value), "Non-finite weight update");
+            this.weights[i] = value;
+        }
+    }
+}

@@ -1,0 +1,15 @@
+using System;
+
+namespace Growth.Core;
+
+public class Numeric {
+    public static bool IsFinite(double value) {
+        return value == value && value < 1e308 && value > -1e308;
+    }
+
+    public static void Require(bool condition, string message) {
+        if (!condition) {
+            throw new ArgumentException(message);
+        }
+    }
+}

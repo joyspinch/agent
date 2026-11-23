@@ -1,0 +1,80 @@
+using System.IO;
+using System.Json;
+using Growth.Core;
+using Growth.Models;
+
+namespace Growth.Infrastructure;
+
+internal class TaskModules {
+    public string listPath;
+    public string methodPath;
+    public string expressionPath;
+    public string listDigest;
+    public string methodDigest;
+    public string expressionDigest;
+    public string expressionParentDirectory;
+    public RequirementPublicationSignature expressionSignature;
+    public JsonValue signatureDocument;
+
+    internal static TaskModules FromDocument(JsonValue modules) {
+        bool hasMethod = modules.Get("listMethod") != null;
+        bool hasDigest = modules.Get("expressionSha256") != null;
+        JsonValue proof = modules.Get("expressionSignature");
+        int fields = 3 + (hasMethod ? 1 : 0) + (hasDigest ? 1 : 0) + (proof != null ? 1 : 0);
+        RequirementFile.Fields(modules, "|schemaVersion|listCheckpoint|listMethod|expressionCheckpoint|expressionSha256|expressionSignature|", fields);
+        JsonFields.Integer(modules, "schemaVersion", 1, 1);
+        Numeric.Require(!hasDigest || proof == null, "Choose expressionSha256 or expressionSignature");
+        TaskModules result = new TaskModules();
+        result.listPath = TaskModules.ModulePath(modules, "listCheckpoint");
+        result.expressionPath = TaskModules.ModulePath(modules, "expressionCheckpoint");
+        result.methodPath = hasMethod ? TaskModules.ModulePath(modules, "listMethod") : "";
+        if (hasDigest) { result.expressionDigest = TaskModules.ReadDigest(modules, "expressionSha256"); }
+        if (proof != null) {
+            result.signatureDocument = proof;
+            result.expressionSignature = TaskModules.ReadSignature(proof);
+        }
+        return result;
+    }
+
+    internal static string ReadDigest(JsonValue document, string key) {
+        string digest = RequirementFile.Text(document, key);
+        RequirementIndexFormat.ValidateDigest(digest);
+        return digest;
+    }
+
+    internal static RequirementPublicationSignature ReadSignature(JsonValue proof) {
+        RequirementFile.Fields(proof, "|trustedKeys|signature|", 2);
+        return new RequirementPublicationSignature(RequirementFile.Text(proof, "trustedKeys"), RequirementFile.Text(proof, "signature"));
+    }
+
+    private static string ModulePath(JsonValue modules, string key) {
+        string path = RequirementFile.Text(modules, key);
+        Numeric.Require(path.Trim().Length > 0, "Missing module path: " + key);
+        return path;
+    }
+
+    public ListKnowledge LoadList() {
+        if (this.listDigest == null) { return ListLearningFile.LoadKnowledge(this.listPath); }
+        return ListLearningFile.ParseKnowledge(TaskSnapshotFiles.ReadVerifiedJson(this.listPath, this.listDigest, 2048));
+    }
+
+    public ListPrefixMethod LoadMethod() {
+        if (this.methodDigest == null) { return ListPrefixMethodFile.Load(this.methodPath); }
+        return ListPrefixMethodFile.Parse(TaskSnapshotFiles.ReadVerifiedJson(this.methodPath, this.methodDigest, 2048));
+    }
+
+    public RequirementPrediction Predict(string text) {
+        this.RequireExpressionFile();
+        return RequirementFile.Predict(this.expressionPath, text, this.expressionDigest, this.expressionSignature, this.expressionParentDirectory);
+    }
+
+    public RequirementPredictor OpenPredictor(out RequirementIndexReader reader) {
+        this.RequireExpressionFile();
+        return RequirementFile.OpenPredictor(this.expressionPath, this.expressionDigest, this.expressionSignature, out reader,
+        this.expressionParentDirectory);
+    }
+
+    private void RequireExpressionFile() {
+        if (this.listDigest != null) { TaskSnapshotFiles.RequireRegular(this.expressionPath); }
+    }
+}

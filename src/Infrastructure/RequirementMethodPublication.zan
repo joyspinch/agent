@@ -1,0 +1,156 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Json;
+using Growth.Application;
+using Growth.Core;
+using Growth.Evaluation;
+using Growth.Models;
+using Growth.Tasks;
+using Growth.Training;
+
+namespace Growth.Infrastructure;
+
+public class RequirementPublicationReceipt {
+    public string digest;
+    public string signature;
+    public string acceptanceSignature;
+
+    public RequirementPublicationReceipt(string digest, string signature, string acceptanceSignature) {
+        this.digest = digest;
+        this.signature = signature;
+        this.acceptanceSignature = acceptanceSignature;
+    }
+}
+
+public class RequirementMethodPublication {
+    public static RequirementPublicationReceipt Publish(string config, string output, string python, string verifier,
+    string privateKey = null, string trustedKeys = null) {
+        Numeric.Require(Path.GetExtension(output).ToLower() == ".rgi", "Requirement method output must have the .rgi extension");
+        RequirementFile.AssertNewFile(output);
+        RequirementExportGate gate = new RequirementExportGate(python, verifier);
+        Numeric.Require((privateKey == null) == (trustedKeys == null), "Signing requires both a private key and publisher trust bundle");
+        RequirementPublicationSigner signer = null;
+        if (privateKey != null) { signer = new RequirementPublicationSigner(privateKey, trustedKeys); }
+        RequirementMethodPlan plan = RequirementFile.LoadMethodPlan(config);
+        CompositionalStudent baseline = RequirementFile.LoadBaseStudent(plan.baselineCheckpoint);
+        RequirementMethodExperimentResult result = RequirementMethodExperiment.Run(baseline, plan.lessons);
+        RequirementMethodExperiment.RequirePublishable(result);
+        return RequirementIndexFile.PublishMethods(output, result.learner.Snapshot(), gate, signer);
+    }
+
+    public static RequirementPublicationReceipt Extend(string config, string output, string python, string verifier,
+    string privateKey, string trustedKeys) {
+        return RequirementMethodPublication.Extend(TaskSnapshotFiles.Parse(TaskSnapshotFiles.Read(config, 262144)),
+        output, python, verifier, privateKey, trustedKeys);
+    }
+
+    internal static RequirementPublicationReceipt Extend(JsonValue plan, string output, string python, string verifier,
+    string privateKey, string trustedKeys, Action<RequirementPredictor> verifyTasks = null) {
+        Numeric.Require(Path.GetExtension(output).ToLower() == ".rgi", "Requirement method output must have the .rgi extension");
+        RequirementFile.AssertNewFile(output);
+        RequirementExportGate gate = new RequirementExportGate(python, verifier);
+        RequirementPublicationSigner signer = new RequirementPublicationSigner(privateKey, trustedKeys);
+        bool hasPriorSignature = plan.Get("priorAcceptanceSignature") != null;
+        JsonValue witnesses = plan.Get("fragmentWitnesses");
+        JsonValue incremental = plan.Get("incremental");
+        int fieldCount = 9 + (hasPriorSignature ? 1 : 0) + (witnesses == null ? 0 : 1) + (incremental == null ? 0 : 1);
+        RequirementFile.Fields(plan,
+        "|schemaVersion|parentIndex|parentSha256|parentSignature|priorAcceptance|priorAcceptanceSha256|priorAcceptanceSignature|acceptance|acceptanceSha256|lessons|fragmentWitnesses|incremental|",
+        fieldCount);
+        Numeric.Require(incremental == null || incremental.IsBool(), "Expected boolean incremental index option");
+        bool delta = incremental != null && incremental.AsBool(false);
+        JsonFields.Integer(plan, "schemaVersion", 1, 1);
+        string parent = RequirementFile.Text(plan, "parentIndex");
+        Numeric.Require(Path.GetExtension(parent).ToLower() == ".rgi", "Requirement extension requires a parent .rgi index");
+        TaskSnapshotFiles.RequireRegular(parent);
+        string parentDigest = TaskModules.ReadDigest(plan, "parentSha256");
+        RequirementPublicationSignature parentSignature = new RequirementPublicationSignature(trustedKeys,
+        RequirementFile.Text(plan, "parentSignature"));
+        GrammarRule[] parentRules = RequirementIndexReader.ReadPublishedRules(parent, parentDigest, parentSignature);
+        RequirementExtensionCases cases = new RequirementExtensionCases(parentDigest,
+        Path.GetFullPath(RequirementFile.Text(plan, "priorAcceptance")), TaskModules.ReadDigest(plan, "priorAcceptanceSha256"),
+        Path.GetFullPath(RequirementFile.Text(plan, "acceptance")), TaskModules.ReadDigest(plan, "acceptanceSha256"));
+        Numeric.Require(hasPriorSignature == (cases.PriorCount() > 0),
+        "An inherited requirement acceptance ledger requires its publisher signature");
+        if (hasPriorSignature) {
+            RequirementPublicationSignature priorSignature = new RequirementPublicationSignature(trustedKeys,
+            RequirementFile.Text(plan, "priorAcceptanceSignature"));
+            priorSignature.VerifyAcceptance(parentDigest, cases.priorDigest);
+        } else {
+            RequirementMethodPublication.RequireBootstrap(parentRules);
+        }
+        JsonValue lessons = JsonFields.Field(plan, "lessons");
+        Numeric.Require(lessons.IsArray() && lessons.Count() >= 1 && lessons.Count() <= 16, "Method course requires one to sixteen lessons");
+        CompositionalStudent student = new CompositionalStudent();
+        student.Restore(parentRules);
+        RequirementExampleLesson[] course = RequirementFile.ReadExampleLessons(lessons, witnesses != null);
+        RequirementMethodInduction induction;
+        if (witnesses == null) { induction = RequirementMethodInducer.Learn(course); }
+        else {
+            RequirementExpression[] expressions = RequirementMethodPublication.ReadFragmentWitnesses(witnesses, student, cases);
+            induction = RequirementMethodInducer.LearnFromFragments(course, expressions);
+        }
+        Numeric.Require(induction.methods.Length > 0, "No unique requirement methods to publish");
+        Numeric.Require(parentRules.Length + induction.methods.Length <= RequirementIndexFormat.MaximumPublishedRules,
+        "Method publication exceeds the 96-rule grammar capacity");
+        GrammarRule[] rules = new GrammarRule[parentRules.Length + induction.methods.Length];
+        for (int i = 0; i < parentRules.Length; i = i + 1) { rules[i] = parentRules[i]; }
+        for (int i = 0; i < induction.methods.Length; i = i + 1) { rules[parentRules.Length + i] = induction.methods[i]; }
+
+        cases.RequireCases(student, true);
+        student.Restore(rules);
+        cases.RequireCases(student, false);
+        GrammarRule[] remaining = new GrammarRule[rules.Length - 1];
+        for (int omitted = parentRules.Length; omitted < rules.Length; omitted = omitted + 1) {
+            for (int i = 0; i < remaining.Length; i = i + 1) { remaining[i] = rules[i < omitted ? i : i + 1]; }
+            student.Restore(remaining);
+            string demonstrationKey = null;
+            if (witnesses != null) { demonstrationKey = RequirementInducer.Demonstrate(rules[omitted]).expression.key; }
+            Numeric.Require(cases.UsesNewRule(student, demonstrationKey), "Requirement method has no independent task coverage: " + rules[omitted].pattern);
+        }
+        if (delta) {
+            return RequirementIndexFile.PublishMethods(output, induction.methods, gate, signer, cases, parent, verifyTasks);
+        }
+        return RequirementIndexFile.PublishMethods(output, rules, gate, signer, cases, null, verifyTasks);
+    }
+
+    private static RequirementExpression[] ReadFragmentWitnesses(JsonValue rows, CompositionalStudent parent,
+    RequirementExtensionCases cases) {
+        Numeric.Require(rows.IsArray() && rows.Count() >= 2 && rows.Count() <= RequirementMethodInducer.MaximumFragmentWitnesses,
+        "Fragment transfer requires two to sixteen witness texts");
+        RequirementExpression[] expressions = new RequirementExpression[rows.Count()];
+        for (int i = 0; i < expressions.Length; i = i + 1) {
+            JsonValue row = rows.At(i);
+            Numeric.Require(row != null && row.IsString(), "Fragment witness must be a requirement text");
+            string text = RequirementTokens.Normalize(row.AsString(""));
+            RequirementPrediction prediction = parent.Predict(text);
+            Numeric.Require(prediction.status == 0 && prediction.expression != null, "Fragment witness must have a unique parent parse: " + text);
+            cases.RequireSeparateWitness(text, prediction.expression);
+            expressions[i] = prediction.expression;
+        }
+        return expressions;
+    }
+
+    private static void RequireBootstrap(GrammarRule[] rules) {
+        // Legacy signed releases have no detached ledger. Every method must be covered by the frozen suite.
+        CompositionalStudent student = new CompositionalStudent();
+        student.Restore(rules);
+        RequirementMethodEvaluation.RequireSuite(student);
+        List<RequirementTask> tasks = RequirementMethodTasks.All();
+        GrammarRule[] remaining = new GrammarRule[rules.Length - 1];
+        for (int omitted = 0; omitted < rules.Length; omitted = omitted + 1) {
+            if (rules[omitted].Method() == null) { continue; }
+            for (int i = 0; i < remaining.Length; i = i + 1) { remaining[i] = rules[i < omitted ? i : i + 1]; }
+            student.Restore(remaining);
+            bool covered = false;
+            for (int i = 0; i < tasks.Count && !covered; i = i + 1) {
+                RequirementTask task = tasks[i];
+                if (task.expression == null) { continue; }
+                RequirementPrediction prediction = student.Predict(task.text);
+                covered = prediction.status != 3 && (prediction.status != 0 || prediction.expression.key != task.expression.key);
+            }
+            Numeric.Require(covered, "Parent method requires its signed acceptance ledger: " + rules[omitted].pattern);
+        }
+    }
+}

@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "nodes": [
+    {"kind": 2, "type": 1, "left": -1, "right": -1, "constant": 0, "text": ""},
+    {"kind": 4, "type": 1, "left": 0, "right": -1, "constant": 0, "text": "keep strictly positive list elements"},
+    {"kind": 4, "type": 1, "left": 1, "right": -1, "constant": 0, "text": "square every list element"},
+    {"kind": 4, "type": 0, "left": 2, "right": -1, "constant": 0, "text": "sum all list elements"}
+  ]
+}

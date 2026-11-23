@@ -1,0 +1,96 @@
+using System;
+using System.Collections.Generic;
+using Growth.Core;
+using Growth.Models;
+using Growth.Training;
+using Growth.Tasks;
+using Growth.Evaluation;
+
+namespace Growth.Application;
+
+public class FeatureExpansionRun {
+    private FeatureExpansionTrainer trainer;
+    private IArtifactStore artifacts;
+    private double maximumMse;
+    private double maximumAbsoluteError;
+
+    public FeatureExpansionRun(int trainingGridSize, double maximumMse, double maximumAbsoluteError, IArtifactStore artifacts) {
+        this.trainer = new FeatureExpansionTrainer(trainingGridSize, maximumMse, maximumAbsoluteError);
+        this.maximumMse = maximumMse;
+        this.maximumAbsoluteError = maximumAbsoluteError;
+        this.artifacts = artifacts;
+    }
+
+    public static string Mode(int index) {
+        Numeric.Require(index >= 0 && index < 2, "Invalid expansion model mode");
+        return index == 0 ? "basis-guarded" : "basis-expanded";
+    }
+
+    public void Observe(Sample sample) {
+        this.trainer.Observe(sample);
+    }
+
+    public void Finish(int operation) {
+        this.trainer.Finish(operation);
+    }
+
+    public FeatureExpansionReport Report() {
+        FeatureExpansionReport report = new FeatureExpansionReport();
+        report.operations = this.trainer.Evidence();
+        report.observedSamples = this.trainer.ObservedSamples();
+        report.fitSamples = this.trainer.FitSamples();
+        report.selectionSamples = this.trainer.SelectionSamples();
+        report.confirmationSamples = this.trainer.ConfirmationSamples();
+        report.candidateFitObservations = this.trainer.CandidateFitObservations();
+        report.candidateFitPointInsertions = this.trainer.CandidateFitPointInsertions();
+        report.solveCount = this.trainer.SolveCount();
+        report.selectionPredictions = this.trainer.SelectionPredictions();
+        report.confirmationPredictions = this.trainer.ConfirmationPredictions();
+        report.refitPointInsertions = this.trainer.RefitPointInsertions();
+        report.expansionOperations = this.trainer.ExpansionOperations();
+        report.trainerStateNumericPayloadBound = this.trainer.StateBytes();
+        report.solveTemporaryNumericPayloadBound = this.trainer.SolveScratchBytes();
+        report.maximumMse = this.maximumMse;
+        report.maximumAbsoluteError = this.maximumAbsoluteError;
+        return report;
+    }
+
+    private void CheckUnchanged(GuardedTransition model, int[] statuses, int[] features, double[] coefficients) {
+        for (int operation = 0; operation < TransitionSpace.OperationCount; operation = operation + 1) {
+            Numeric.Require(model.Status(operation) == statuses[operation]
+            && model.Feature(operation) == features[operation], "Evaluation changed expansion status or feature");
+            for (int index = 0; index < 3; index = index + 1) {
+                Numeric.Require(BitConverter.DoubleToInt64Bits(model.Coefficient(operation, index))
+                == BitConverter.DoubleToInt64Bits(coefficients[operation * 3 + index]),
+                "Evaluation changed expansion coefficients");
+            }
+        }
+    }
+
+    public List<SelectiveModelMeasurement> Measure(ExperimentConfig config, string prefix) {
+        List<SelectiveModelMeasurement> result = new List<SelectiveModelMeasurement>();
+        RuleWorld world = new RuleWorld(config.task);
+        SelectiveEvaluation evaluator = new SelectiveEvaluation(world, config.evaluation);
+        for (int mode = 0; mode < 2; mode = mode + 1) {
+            GuardedTransition model = this.trainer.Model(mode);
+            int[] statuses = model.StatusSnapshot();
+            int[] features = model.FeatureSnapshot();
+            double[] coefficients = model.Snapshot();
+            SelectiveModelMeasurement measurement = new SelectiveModelMeasurement();
+            measurement.mode = FeatureExpansionRun.Mode(mode);
+            measurement.evaluation = evaluator.Run(model, prefix != "");
+            this.CheckUnchanged(model, statuses, features, coefficients);
+            result.Add(measurement);
+            if (prefix != "") {
+                this.artifacts.SaveSelectivePredictions(prefix + "-" + measurement.mode + "-predictions.json", measurement.evaluation.records);
+            }
+        }
+        return result;
+    }
+
+    public void Save(string prefix) {
+        for (int mode = 0; mode < 2; mode = mode + 1) {
+            this.artifacts.SaveExpansionCheckpoint(prefix + "-" + FeatureExpansionRun.Mode(mode) + ".json", this.trainer.Model(mode));
+        }
+    }
+}

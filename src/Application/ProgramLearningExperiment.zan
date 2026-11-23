@@ -1,0 +1,87 @@
+using System;
+using System.Collections.Generic;
+using Growth.Core;
+using Growth.Models;
+using Growth.Training;
+using Growth.Tasks;
+using Growth.Evaluation;
+
+namespace Growth.Application;
+
+public class ProgramLearningExperiment {
+    private static void CheckBits(double[] before, double[] after) {
+        Numeric.Require(before.Length == after.Length, "Program evaluation changed parameter count");
+        for (int i = 0; i < before.Length; i = i + 1) {
+            Numeric.Require(BitConverter.DoubleToInt64Bits(before[i]) == BitConverter.DoubleToInt64Bits(after[i]),
+            "Program evaluation changed student parameters");
+        }
+    }
+
+    private static ProgramEvaluationResult Measure(ProgramStudent student) {
+        double[] before = student.Snapshot();
+        ProgramEvaluationResult result = ProgramEvaluation.Run(student);
+        ProgramLearningExperiment.CheckBits(before, student.Snapshot());
+        return result;
+    }
+
+    public static ProgramLearningResult Run(ProgramLesson[] lessons, int[] seeds, int epochs, double learningRate) {
+        Numeric.Require(lessons != null && lessons.Length == 45, "Program course requires 45 lessons");
+        Numeric.Require(seeds != null && seeds.Length == 3 && seeds[0] == 101 && seeds[1] == 202 && seeds[2] == 303,
+        "Program learning requires the registered seeds");
+        Numeric.Require(epochs == 80 && learningRate == 0.2, "Program learning budget differs from registered protocol");
+        int[] counts = new int[ProgramOperations.ActionCount()];
+        for (int i = 0; i < lessons.Length; i = i + 1) {
+            ProgramLesson lesson = lessons[i];
+            Numeric.Require(lesson != null && lesson.action >= 0 && lesson.action < counts.Length,
+            "Invalid program lesson");
+            ProgramTextFeatures.Encode(lesson.text);
+            counts[lesson.action] = counts[lesson.action] + 1;
+        }
+        for (int action = 0; action < counts.Length; action = action + 1) {
+            Numeric.Require(counts[action] == 3, "Each program action requires three lessons");
+        }
+        ProgramLearningResult result = new ProgramLearningResult();
+        result.baseline = ProgramLearningExperiment.Measure(new ProgramStudent());
+        result.runs = new List<ProgramLearningRunResult>();
+        // Exact phrase overlap is reported, never used for selection or training.
+        List<ProgramTask> tasks = ProgramTasks.All();
+        for (int task = 0; task < 30; task = task + 1) {
+            string text = tasks[task].graph.nodes[3].text;
+            for (int lesson = 0; lesson < lessons.Length; lesson = lesson + 1) {
+                if (text == lessons[lesson].text) {
+                    result.primitiveDescriptionOverlap = result.primitiveDescriptionOverlap + 1;
+                    break;
+                }
+            }
+        }
+        for (int run = 0; run < seeds.Length; run = run + 1) {
+            ProgramStudent student = new ProgramStudent();
+            ProgramStudentTrainer trainer = new ProgramStudentTrainer(student);
+            Random random = Random.Seeded(seeds[run] + 5000);
+            int[] order = new int[lessons.Length];
+            ProgramLearningRunResult row = new ProgramLearningRunResult();
+            row.id = "s" + seeds[run];
+            row.seed = seeds[run];
+            for (int epoch = 0; epoch < epochs; epoch = epoch + 1) {
+                for (int i = 0; i < order.Length; i = i + 1) { order[i] = i; }
+                for (int i = order.Length - 1; i > 0; i = i - 1) {
+                    int selected = random.NextBelow(i + 1);
+                    int saved = order[i]; order[i] = order[selected]; order[selected] = saved;
+                }
+                double loss = 0.0;
+                for (int i = 0; i < order.Length; i = i + 1) {
+                    ProgramLesson lesson = lessons[order[i]];
+                    loss = loss + trainer.Observe(lesson.action, lesson.text, learningRate);
+                    Numeric.Require(Numeric.IsFinite(loss), "Non-finite program training loss");
+                    row.updates = row.updates + 1;
+                }
+                if (epoch == 0) { row.initialLoss = loss / (double)order.Length; }
+                row.finalLoss = loss / (double)order.Length;
+            }
+            row.evaluation = ProgramLearningExperiment.Measure(student);
+            row.student = student;
+            result.runs.Add(row);
+        }
+        return result;
+    }
+}

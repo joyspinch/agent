@@ -1,0 +1,24 @@
+using Growth.Core;
+
+namespace Growth.Tasks;
+
+public class TaskDefinition {
+    public int trainingGridSize;
+    public int evaluationGridSize;
+    public double[] slopes;
+    public double[] offsets;
+    public double[] quadratic;
+    public double[] sine;
+    public double[] absolute;
+    public double[] cubic;
+    public double[] inputSine;
+    public double[] inputAbsolute;
+
+    public TaskDefinition() {
+        this.sine = new double[TransitionSpace.OperationCount];
+        this.absolute = new double[TransitionSpace.OperationCount];
+        this.cubic = new double[TransitionSpace.OperationCount];
+        this.inputSine = new double[TransitionSpace.OperationCount];
+        this.inputAbsolute = new double[TransitionSpace.OperationCount];
+    }
+}

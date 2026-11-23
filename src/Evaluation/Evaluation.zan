@@ -1,0 +1,135 @@
+using System;
+using System.Collections.Generic;
+using Growth.Core;
+using Growth.Tasks;
+
+namespace Growth.Evaluation;
+
+public class Evaluation {
+    private RuleWorld world;
+    private EvaluationPlan plan;
+    private double[] singleErrors;
+    private int[] singleCounts;
+    private double finalErrors;
+    private double maximumError;
+    private double trajectoryErrors;
+    private int trajectorySteps;
+    private int compositions;
+    private int successes;
+    private int outOfRange;
+
+    public Evaluation(RuleWorld world, EvaluationPlan plan) {
+        this.world = world;
+        this.plan = plan;
+        this.singleErrors = new double[TransitionSpace.OperationCount];
+        this.singleCounts = new int[TransitionSpace.OperationCount];
+    }
+
+    public EvaluationResult Run(ITransitionPredictor predictor, bool collectRecords) {
+        // Each invocation owns its counters, including after a failed run.
+        Evaluation run = new Evaluation(this.world, this.plan);
+        return run.RunOnce(predictor, collectRecords);
+    }
+
+    private void Trace(ITransitionPredictor predictor, double input, int[] operations, bool collectRecords, List<PredictionTrace> records) {
+        Numeric.Require(Numeric.IsFinite(input), "Invalid evaluation input");
+        double expected = input;
+        double predicted = input;
+        PredictionTrace record = null;
+        if (collectRecords) {
+            record = new PredictionTrace(input, operations);
+        }
+        double lastError = 0.0;
+        for (int step = 0; step < operations.Length; step = step + 1) {
+            int operation = operations[step];
+            expected = this.world.Expected(expected, operation);
+            predicted = predictor.Predict(predicted, operation);
+            Numeric.Require(Numeric.IsFinite(predicted), "Invalid evaluation prediction");
+            Numeric.Require(Numeric.IsFinite(expected), "Invalid evaluation expectation");
+            lastError = Math.Abs(expected - predicted);
+            Numeric.Require(Numeric.IsFinite(lastError), "Invalid evaluation error");
+            if (operations.Length > 1) {
+                this.trajectoryErrors = this.trajectoryErrors + lastError;
+                this.trajectorySteps = this.trajectorySteps + 1;
+            }
+            if (Math.Abs(predicted) > 1.0) {
+                this.outOfRange = this.outOfRange + 1;
+            }
+            if (record != null) {
+                record.expected[step] = expected;
+                record.predicted[step] = predicted;
+            }
+        }
+        if (operations.Length == 1) {
+            int operation = operations[0];
+            this.singleErrors[operation] = this.singleErrors[operation] + lastError;
+            this.singleCounts[operation] = this.singleCounts[operation] + 1;
+        } else {
+            this.compositions = this.compositions + 1;
+            this.finalErrors = this.finalErrors + lastError;
+            if (lastError > this.maximumError) {
+                this.maximumError = lastError;
+            }
+            if (lastError <= this.plan.successTolerance) {
+                this.successes = this.successes + 1;
+            }
+        }
+        if (record != null) {
+            records.Add(record);
+        }
+    }
+
+    private int[] Operations(int length, int index) {
+        int[] operations = new int[length];
+        int code = index;
+        for (int step = 0; step < length; step = step + 1) {
+            operations[step] = code % TransitionSpace.OperationCount;
+            code = code / TransitionSpace.OperationCount;
+        }
+        return operations;
+    }
+
+    private EvaluationResult RunOnce(ITransitionPredictor predictor, bool collectRecords) {
+        Numeric.Require(this.plan.evaluationGridSize > 0, "Evaluation grid must not be empty");
+        Numeric.Require(this.plan.maximumCompositionLength >= 2, "Evaluation requires compositions");
+        Numeric.Require(this.plan.compositionsPerLength > 0, "Evaluation compositions must not be empty");
+        Numeric.Require(Numeric.IsFinite(this.plan.successTolerance) && this.plan.successTolerance >= 0.0, "Invalid evaluation tolerance");
+        EvaluationResult result = new EvaluationResult();
+        for (int operation = 0; operation < TransitionSpace.OperationCount; operation = operation + 1) {
+            int[] operations = new int[1];
+            operations[0] = operation;
+            for (int index = 0; index < this.plan.evaluationGridSize; index = index + 1) {
+                this.Trace(predictor, this.world.EvaluationInput(index), operations, collectRecords, result.records);
+            }
+        }
+        for (int length = 2; length <= this.plan.maximumCompositionLength; length = length + 1) {
+            int possibilities = 1;
+            for (int step = 0; step < length; step = step + 1) {
+                possibilities = possibilities * TransitionSpace.OperationCount;
+            }
+            int cases = this.plan.compositionsPerLength;
+            if (cases > possibilities) {
+                cases = possibilities;
+            }
+            for (int index = 0; index < cases; index = index + 1) {
+                // Coprime stride spreads longer sequences across operations, including their last positions.
+                int sequence = (index * 73 + length * 19) % possibilities;
+                int[] operations = this.Operations(length, sequence);
+                int gridIndex = (index * 7 + length * 3) % this.plan.evaluationGridSize;
+                this.Trace(predictor, this.world.EvaluationInput(gridIndex), operations, collectRecords, result.records);
+            }
+        }
+        for (int operation = 0; operation < TransitionSpace.OperationCount; operation = operation + 1) {
+            result.singleMae[operation] = this.singleErrors[operation] / (double)this.singleCounts[operation];
+            Numeric.Require(Numeric.IsFinite(result.singleMae[operation]), "Invalid single-step evaluation metric");
+        }
+        result.compositionMae = this.finalErrors / (double)this.compositions;
+        result.compositionMaxError = this.maximumError;
+        result.trajectoryMae = this.trajectoryErrors / (double)this.trajectorySteps;
+        result.successRate = (double)this.successes / (double)this.compositions;
+        result.outOfRange = this.outOfRange;
+        result.compositionCount = this.compositions;
+        Numeric.Require(Numeric.IsFinite(result.compositionMae) && Numeric.IsFinite(result.compositionMaxError) && Numeric.IsFinite(result.trajectoryMae) && Numeric.IsFinite(result.successRate), "Invalid composition evaluation metrics");
+        return result;
+    }
+}

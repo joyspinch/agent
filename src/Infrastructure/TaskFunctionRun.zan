@@ -1,0 +1,312 @@
+using System;
+using System.Collections.Generic;
+using System.Json;
+using Growth.Application;
+using Growth.Core;
+
+namespace Growth.Infrastructure;
+
+internal class TaskFunctionScope {
+    private List<string> names = new List<string>();
+    private List<int> references = new List<int>();
+    private List<int> types = new List<int>();
+
+    public int Count() { return this.names.Count; }
+
+    public void Add(string name, int reference, int type) {
+        Numeric.Require(!this.names.Contains(name), "Duplicate task binding: " + name);
+        this.names.Add(name);
+        this.references.Add(reference);
+        this.types.Add(type);
+    }
+
+    public void Restore(int count) {
+        while (this.names.Count > count) {
+            int last = this.names.Count - 1;
+            this.names.RemoveAt(last);
+            this.references.RemoveAt(last);
+            this.types.RemoveAt(last);
+        }
+    }
+
+    public int Resolve(string name, out int type) {
+        for (int i = this.names.Count - 1; i >= 0; i = i - 1) {
+            if (this.names[i] == name) {
+                Numeric.Require(this.references[i] != TaskGraphStage.Unbound, "Use .start or .end for interval binding: " + name);
+                type = this.types[i];
+                return this.references[i];
+            }
+        }
+        throw new ArgumentException("Unknown or out-of-scope task binding: " + name);
+    }
+}
+
+internal class TaskFunctionRun {
+    private const int MaximumFunctions = 8;
+    private const int MaximumNodes = 96;
+    private const int MaximumControlDepth = 3;
+    private TaskModules modules;
+    private RequirementPredictor predictor;
+    private RequirementIndexReader reader;
+    private JsonValue declarations;
+    private string[] names;
+    private TaskGraphFunction[] functions;
+    private bool[] visiting;
+    private int nodes;
+
+    private TaskFunctionRun(string modulesPath, JsonValue declarations) {
+        this.declarations = declarations;
+        Numeric.Require(declarations.IsArray() && declarations.Count() <= TaskFunctionRun.MaximumFunctions, "Expected at most eight task functions");
+        int count = declarations.Count();
+        this.names = new string[count];
+        this.functions = new TaskGraphFunction[count + 1];
+        this.visiting = new bool[count];
+        for (int i = 0; i < count; i = i + 1) {
+            JsonValue declaration = declarations.At(i);
+            RequirementFile.Fields(declaration, "|name|parameters|steps|output|resultType|", 5);
+            string name = TaskFunctionRun.Name(declaration);
+            for (int j = 0; j < i; j = j + 1) { Numeric.Require(this.names[j] != name, "Duplicate task function: " + name); }
+            this.names[i] = name;
+        }
+        if (modulesPath != "-") { this.modules = TaskSnapshotStore.LoadModules(modulesPath); }
+    }
+
+    public static JsonValue Solve(string modulesPath, JsonValue request) {
+        bool hasTarget = request.Get("target") != null;
+        RequirementFile.Fields(request, "|schemaVersion|functions|entry|input|acceptance|target|", hasTarget ? 6 : 5);
+        string target = hasTarget ? RequirementFile.Text(request, "target") : "python";
+        Numeric.Require(target == "python" || target == "zan", "Unknown task function target: " + target);
+        List<int> inputs = new List<int>();
+        TaskFunctionRun binder = new TaskFunctionRun(modulesPath, JsonFields.Field(request, "functions"));
+        JsonValue declaration = JsonFields.Field(request, "entry");
+        RequirementFile.Fields(declaration, "|parameters|steps|output|resultType|", 4);
+        TaskGraphFunction entry;
+        try {
+            for (int i = 0; i < binder.names.Length; i = i + 1) { binder.BindFunction(i); }
+            entry = binder.BindBody(declaration, binder.names.Length, inputs);
+            binder.functions[binder.names.Length] = entry;
+        } finally {
+            if (binder.reader != null) { binder.reader.Close(); }
+        }
+
+        JsonValue acceptance = JsonFields.Field(request, "acceptance");
+        Numeric.Require(acceptance.IsArray() && acceptance.Count() > 0 && acceptance.Count() <= 8, "Expected 1..8 task function acceptance cases");
+        int[] inputTypes = inputs.ToArray();
+        TaskGraphValue[] input = TaskFunctionRun.Input(entry, inputTypes, JsonFields.Field(request, "input"));
+        for (int i = 0; i < acceptance.Count(); i = i + 1) {
+            JsonValue test = acceptance.At(i);
+            RequirementFile.Fields(test, "|input|value|", 2);
+            TaskGraphValue actual = TaskGraphProgram.Invoke(entry, TaskFunctionRun.Input(entry, inputTypes, JsonFields.Field(test, "input")));
+            JsonValue value = actual.items == null ? JsonValue.NewInt(actual.scalar) : RequirementFile.Integers(actual.items);
+            Numeric.Require(value.ToJson() == JsonFields.Field(test, "value").ToJson(), "Task function acceptance mismatch at case " + Convert.ToString(i));
+        }
+        TaskGraphValue sample = TaskGraphProgram.Invoke(entry, input);
+        string source = target == "zan" ? TaskGraphProgram.ZanFunctions(binder.functions, entry, inputTypes)
+        : TaskGraphProgram.PythonFunctions(binder.functions, entry, inputTypes);
+        return TaskGraphRun.Result(0, -1, "", new TaskGraphResult(sample, source), "typed-task-functions-v1");
+    }
+
+    private TaskGraphFunction BindFunction(int index) {
+        if (this.functions[index] != null) { return this.functions[index]; }
+        Numeric.Require(!this.visiting[index], "Recursive task function: " + this.names[index]);
+        this.visiting[index] = true;
+        TaskGraphFunction function = this.BindBody(this.declarations.At(index), index);
+        this.functions[index] = function;
+        this.visiting[index] = false;
+        return function;
+    }
+
+    private TaskGraphFunction BindBody(JsonValue declaration, int index, List<int> inputs = null) {
+        JsonValue parameters = JsonFields.Field(declaration, "parameters");
+        Numeric.Require(parameters.IsArray() && parameters.Count() <= TaskGraphFunction.MaximumParameters, "Expected at most eight task parameters");
+        TaskFunctionScope scope = new TaskFunctionScope();
+        List<int> types = new List<int>();
+        for (int i = 0; i < parameters.Count(); i = i + 1) {
+            JsonValue parameter = parameters.At(i);
+            RequirementFile.Fields(parameter, "|name|type|", 2);
+            string name = TaskFunctionRun.Name(parameter);
+            string declared = RequirementFile.Text(parameter, "type");
+            int reference = TaskGraphStage.FirstParameter - types.Count;
+            if (declared == "interval" && inputs != null) {
+                scope.Add(name, TaskGraphStage.Unbound, TaskGraphProgram.IntervalInput);
+                scope.Add(name + ".start", reference, 0);
+                scope.Add(name + ".end", reference - 1, 0);
+                types.Add(0);
+                types.Add(0);
+                inputs.Add(TaskGraphProgram.IntervalInput);
+            } else {
+                int parameterType = TaskFunctionRun.Type(parameter, "type");
+                scope.Add(name, reference, parameterType);
+                types.Add(parameterType);
+                if (inputs != null) { inputs.Add(parameterType); }
+            }
+        }
+        Numeric.Require(types.Count <= TaskGraphFunction.MaximumParameters, "Task parameters exceed eight bound slots");
+        TaskGraphStage[] stages = this.BindSteps(JsonFields.Field(declaration, "steps"), scope, 0, 0, false);
+        int type;
+        int output = scope.Resolve(RequirementFile.Text(declaration, "output"), out type);
+        return new TaskGraphFunction(index, types.ToArray(), stages, new TaskGraphStage(output, type), TaskFunctionRun.Type(declaration, "resultType"));
+    }
+
+    private TaskGraphStage[] BindSteps(JsonValue steps, TaskFunctionScope scope, int depth, int localCount, bool block) {
+        Numeric.Require(steps.IsArray() && steps.Count() <= TaskGraphProgram.MaximumStages && (!block || steps.Count() >= 2), "Invalid task step count");
+        TaskGraphStage[] stages = new TaskGraphStage[steps.Count()];
+        for (int i = 0; i < stages.Length; i = i + 1) {
+            JsonValue step = steps.At(i);
+            RequirementFile.Fields(step, "|name|value|", 2);
+            string name = TaskFunctionRun.Name(step);
+            int count = block ? localCount + i : 0;
+            stages[i] = this.BindNode(JsonFields.Field(step, "value"), scope, depth, count);
+            scope.Add(name, block ? TaskGraphStage.LocalReference(count) : i, stages[i].ResultType());
+        }
+        return stages;
+    }
+
+    private TaskGraphStage BindNode(JsonValue node, TaskFunctionScope scope, int depth, int localCount) {
+        this.nodes = this.nodes + 1;
+        Numeric.Require(this.nodes <= TaskFunctionRun.MaximumNodes && depth <= TaskFunctionRun.MaximumControlDepth, "Task control structure exceeds its construction budget");
+        string kind = RequirementFile.Text(node, "kind");
+        if (kind == "reference") {
+            RequirementFile.Fields(node, "|kind|value|", 2);
+            int type;
+            int reference = scope.Resolve(RequirementFile.Text(node, "value"), out type);
+            return new TaskGraphStage(reference, type);
+        }
+        if (kind == "expression") { return this.BindExpression(node, scope); }
+        if (kind == "call") { return this.BindCall(node, scope); }
+        if (kind == "block") {
+            RequirementFile.Fields(node, "|kind|steps|", 2);
+            int count = scope.Count();
+            TaskGraphStage[] stages = this.BindSteps(JsonFields.Field(node, "steps"), scope, depth + 1, localCount, true);
+            scope.Restore(count);
+            return new TaskGraphStage(new TaskGraphBlock(stages));
+        }
+        if (kind == "conditional") {
+            RequirementFile.Fields(node, "|kind|test|condition|whenTrue|whenFalse|", 5);
+            JsonValue condition = JsonFields.Field(node, "condition");
+            string testKind = RequirementFile.Text(condition, "kind");
+            Numeric.Require(testKind == "expression" || testKind == "reference" || testKind == "call", "Invalid task condition kind");
+            TaskGraphStage test = this.BindNode(condition, scope, depth + 1, localCount);
+            TaskGraphStage yes = this.BindNode(JsonFields.Field(node, "whenTrue"), scope, depth + 1, localCount);
+            TaskGraphStage no = this.BindNode(JsonFields.Field(node, "whenFalse"), scope, depth + 1, localCount);
+            return new TaskGraphStage(new TaskGraphConditional(RequirementFile.Text(node, "test"), test, yes, no));
+        }
+        Numeric.Require(kind == "repeat", "Unknown task function step: " + kind);
+        RequirementFile.Fields(node, "|kind|count|seed|body|", 4);
+        int iterations = JsonFields.ExactInteger(node, "count", 0, 16);
+        TaskGraphStage seed = this.BindNode(JsonFields.Field(node, "seed"), scope, depth + 1, localCount);
+        int before = scope.Count();
+        scope.Add("carry", TaskGraphStage.LoopCarry, seed.ResultType());
+        TaskGraphStage body = this.BindNode(JsonFields.Field(node, "body"), scope, depth + 1, localCount);
+        scope.Restore(before);
+        return new TaskGraphStage(new TaskGraphRepeat(iterations, seed, body));
+    }
+
+    private TaskGraphStage BindCall(JsonValue node, TaskFunctionScope scope) {
+        RequirementFile.Fields(node, "|kind|function|arguments|", 3);
+        string name = RequirementFile.Text(node, "function");
+        int index = 0;
+        while (index < this.names.Length && this.names[index] != name) { index = index + 1; }
+        Numeric.Require(index < this.names.Length, "Unknown task function: " + name);
+        TaskGraphFunction function = this.BindFunction(index);
+        JsonValue arguments = JsonFields.Array(node, "arguments", function.ParameterCount());
+        int[] references = new int[arguments.Count()];
+        for (int i = 0; i < references.Length; i = i + 1) {
+            JsonValue argument = arguments.At(i);
+            Numeric.Require(argument.IsString(), "Task call argument must name a binding");
+            int type;
+            references[i] = scope.Resolve(argument.AsString(""), out type);
+            Numeric.Require(type == function.ParameterType(i), "Task call argument type mismatch: " + name + " argument " + Convert.ToString(i));
+        }
+        return new TaskGraphStage(new TaskGraphCall(function, references));
+    }
+
+    private TaskGraphStage BindExpression(JsonValue node, TaskFunctionScope scope) {
+        bool declaresType = node.Get("type") != null;
+        RequirementFile.Fields(node, "|kind|text|type|", declaresType ? 3 : 2);
+        int expected = declaresType ? TaskFunctionRun.Type(node, "type") : -1;
+        string text = RequirementFile.Text(node, "text");
+        Numeric.Require(text.Length > 0 && text.Length <= 1024, "Invalid task expression length");
+        text = text.Trim().ToLower();
+        if (text.EndsWith(".")) { text = text.Substring(0, text.Length - 1).Trim(); }
+        List<string> words = new List<string>();
+        List<int> ports = new List<int>();
+        int[] inputs = new int[]{ TaskGraphStage.Unbound, TaskGraphStage.Unbound, TaskGraphStage.Unbound };
+        foreach (string part in text.Replace("\t", " ").Replace("\r", " ").Replace("\n", " ").Split(" ")) {
+            if (part == "") { continue; }
+            int port = -1;
+            if (part.StartsWith("$")) {
+                int type;
+                int reference = scope.Resolve(part.Substring(1), out type);
+                port = type == 1 ? 2 : 0;
+                if (port == 0 && inputs[0] != TaskGraphStage.Unbound && inputs[0] != reference) { port = 1; }
+                Numeric.Require(inputs[port] == TaskGraphStage.Unbound || inputs[port] == reference, "Task expression exceeds two integer and one list operand");
+                inputs[port] = reference;
+            }
+            words.Add(port < 0 ? part : "");
+            ports.Add(port);
+            Numeric.Require(words.Count <= 96, "Task expression exceeds 96 terms");
+        }
+        Numeric.Require(words.Count > 0 && this.modules != null, "Task expression requires text and expression modules");
+        if (this.predictor == null) {
+            RequirementIndexReader opened;
+            this.predictor = this.modules.OpenPredictor(out opened);
+            this.reader = opened;
+        }
+        RequirementAlternatives alternatives = this.predictor.PredictBound(words.ToArray(), ports.ToArray());
+        Numeric.Require(!alternatives.exhausted, "Task expression exceeded its parsing budget");
+        RequirementExpression match = null;
+        for (int i = 0; i < alternatives.expressions.Length; i = i + 1) {
+            RequirementExpression candidate = alternatives.expressions[i];
+            if (expected >= 0 && candidate.type != expected) { continue; }
+            Numeric.Require(match == null, "Task expression is ambiguous: " + text);
+            match = candidate;
+        }
+        Numeric.Require(match != null, "No typed task expression matches: " + text);
+        return new TaskGraphStage(match.BuildProgram(), inputs[2], inputs[0], inputs[1]);
+    }
+
+    private static TaskGraphValue[] Input(TaskGraphFunction entry, int[] inputTypes, JsonValue input) {
+        Numeric.Require(input.IsArray() && input.Count() == inputTypes.Length, "Incorrect number of task input arguments");
+        TaskGraphValue[] arguments = new TaskGraphValue[entry.ParameterCount()];
+        int slot = 0;
+        for (int i = 0; i < inputTypes.Length; i = i + 1) {
+            JsonValue value = input.At(i);
+            if (inputTypes[i] == TaskGraphProgram.IntervalInput) {
+                Numeric.Require(value.IsArray() && value.Count() == 2, "Expected a two-element task interval");
+                int limit = TaskGraphProgram.IntervalEndpointLimit;
+                int start = JsonFields.ExactInteger(value.At(0), -limit, limit);
+                int end = JsonFields.ExactInteger(value.At(1), -limit, limit);
+                Numeric.Require(start <= end, "Task interval start exceeds end");
+                arguments[slot] = new TaskGraphValue(start, null);
+                arguments[slot + 1] = new TaskGraphValue(end, null);
+                slot = slot + 1;
+            } else if (inputTypes[i] == 0) {
+                arguments[slot] = new TaskGraphValue(JsonFields.ExactInteger(value, -ProgramValue.IntegerLimit, ProgramValue.IntegerLimit), null);
+            } else {
+                Numeric.Require(value.IsArray() && value.Count() <= ListRequirement.MaximumItems, "Invalid task input list");
+                int[] items = new int[value.Count()];
+                for (int j = 0; j < items.Length; j = j + 1) { items[j] = JsonFields.ExactInteger(value.At(j), ListPlan.MinimumValue, ListPlan.MaximumValue); }
+                arguments[slot] = new TaskGraphValue(0, items);
+            }
+            slot = slot + 1;
+        }
+        return arguments;
+    }
+
+    private static int Type(JsonValue node, string field) {
+        string type = RequirementFile.Text(node, field);
+        Numeric.Require(type == "integer" || type == "integer-list", "Unknown task type: " + type);
+        return type == "integer" ? 0 : 1;
+    }
+
+    private static string Name(JsonValue node) {
+        string name = RequirementFile.Text(node, "name");
+        Numeric.Require(name.Length > 0 && name.Length <= 32 && name != "carry", "Invalid task binding name: " + name);
+        for (int i = 0; i < name.Length; i = i + 1) {
+            int code = name[i] & 255;
+            Numeric.Require(code >= 'a' && code <= 'z', "Invalid task binding name: " + name);
+        }
+        return name;
+    }
+}

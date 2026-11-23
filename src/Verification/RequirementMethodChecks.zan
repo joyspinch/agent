@@ -1,0 +1,199 @@
+using System;
+using System.Json;
+using Growth.Core;
+using Growth.Models;
+using Growth.Training;
+
+namespace Growth.Verification;
+
+public class RequirementMethodChecks {
+    private static bool SameBody(int[] actual, int[] expected) {
+        if (actual.Length != expected.Length) { return false; }
+        for (int i = 0; i < actual.Length; i = i + 1) {
+            if (actual[i] != expected[i]) { return false; }
+        }
+        return true;
+    }
+
+    private static void RepeatedSlotCheck() {
+        int[] slots = new int[]{ 0 };
+        int[] body = new int[]{ -1, -1, 5, 0 };
+        RequirementMethodTerm term = RequirementMethodTerm.ReadBody(body, slots, 0);
+        int[] exported = term.Body();
+        Numeric.Require(RequirementMethodChecks.SameBody(exported, body), "Repeated-slot method body did not round-trip");
+        body[0] = -2;
+        exported[2] = 3;
+        Numeric.Require(RequirementMethodChecks.SameBody(term.Body(), new int[]{ -1, -1, 5, 0 }),
+        "Method term exposed mutable body storage");
+        RequirementExpression bound = term.Bind(RequirementExpression.Leaf(-1), null);
+        Numeric.Require(bound.key == "0(5(x,x))", "Method did not bind both references to the same slot");
+        CompositionalStudent student = new CompositionalStudent();
+        student.Restore(new GrammarRule[]{ new GrammarRule("x", -1, 0, new int[0], -1, -1),
+        new GrammarRule("fixture negative square of {0}", 0, slots, term) });
+        RequirementPrediction prediction = student.Predict("fixture negative square of x");
+        Numeric.Require(prediction.status == 0 && prediction.expression.key == bound.key
+        && prediction.BuildProgram().Execute(-4, 11, new int[0]).SameValue(ProgramValue.Integer(-16)),
+        "Repeated slot did not survive grammar restore and execution");
+    }
+
+    private static bool RejectsSquare(int action, ProgramValue value, ProgramValue right) {
+        try {
+            ProgramOperations.Apply(action, value, right);
+        } catch (ArgumentException error) {
+            return error.Message == "Program operation result out of range";
+        }
+        return false;
+    }
+
+    private static void SquareAliasCheck() {
+        int[] inRange = new int[]{ -1000, -31, 0, 31, 1000 };
+        for (int i = 0; i < inRange.Length; i = i + 1) {
+            ProgramValue value = ProgramValue.Integer(inRange[i]);
+            ProgramValue expected = ProgramValue.Integer(inRange[i] * inRange[i]);
+            Numeric.Require(ProgramOperations.Apply(2, value, null).SameValue(expected)
+            && ProgramOperations.Apply(5, value, value).SameValue(expected), "Square alias changed the checked value");
+        }
+        int limit = ProgramValue.IntegerLimit;
+        int[] outOfRange = new int[]{ -limit, -1001, 1001, limit };
+        for (int i = 0; i < outOfRange.Length; i = i + 1) {
+            ProgramValue value = ProgramValue.Integer(outOfRange[i]);
+            Numeric.Require(RequirementMethodChecks.RejectsSquare(2, value, null)
+            && RequirementMethodChecks.RejectsSquare(5, value, value), "Square alias changed the accepted input range");
+        }
+    }
+
+    private static void RejectBody(int[] body, int type) {
+        bool rejected = false;
+        try {
+            RequirementMethodTerm.ReadBody(body, new int[]{ 1 }, type);
+        } catch (ArgumentException error) {
+            Numeric.Require(error.Message != null && error.Message.Length > 0, "Missing method body rejection diagnostic");
+            rejected = true;
+        }
+        Numeric.Require(rejected, "Ill-typed method body was accepted");
+    }
+
+    private static RequirementExampleLesson Lesson(string pattern, int[] slots, int[][] rows, int[] results) {
+        ProgramValue[][] inputs = new ProgramValue[rows.Length][];
+        ProgramValue[] expected = new ProgramValue[rows.Length];
+        for (int example = 0; example < rows.Length; example = example + 1) {
+            inputs[example] = new ProgramValue[slots.Length];
+            for (int slot = 0; slot < slots.Length; slot = slot + 1) {
+                inputs[example][slot] = slots[slot] == 1 ? ProgramValue.Sequence(rows[example]) : ProgramValue.Integer(rows[example][slot]);
+            }
+            expected[example] = ProgramValue.Integer(results[example]);
+        }
+        return new RequirementExampleLesson(pattern, 0, slots, inputs, expected);
+    }
+
+    private static RequirementExampleLesson[] Course() {
+        int[][] lists = new int[][]{ new int[]{ -3, 0, 2 }, new int[]{ 5, -1, -2 }, new int[]{ -4, -2, 0, 1 }, new int[]{ 2, 3 } };
+        int[][] pairs = new int[][]{ new int[]{ -3, 2 }, new int[]{ 4, -1 }, new int[]{ 0, 3 }, new int[]{ 2, 2 } };
+        int[][] integers = new int[][]{ new int[]{ -3 }, new int[]{ 4 }, new int[]{ 0 }, new int[]{ 2 } };
+        return new RequirementExampleLesson[]{
+            RequirementMethodChecks.Lesson("fixture energy of {0}", new int[]{ 1 }, lists, new int[]{ 13, 30, 21, 13 }),
+            RequirementMethodChecks.Lesson("fixture squared gap between {0} and {1}", new int[]{ 0, 0 }, pairs, new int[]{ 25, 25, 9, 0 }),
+            RequirementMethodChecks.Lesson("fixture total of {0}", new int[]{ 1 }, lists, new int[]{ -1, 2, -5, 5 }),
+            RequirementMethodChecks.Lesson("fixture offset of {0}", new int[]{ 0 }, integers, new int[]{ 4, 11, 7, 9 })
+        };
+    }
+
+    private static void CheckOutcome(RequirementMethodInference outcome, int status, int tested, int[][] expected, string pattern) {
+        Numeric.Require(outcome.status == status && (outcome.rule != null) == (status == 0),
+        "Unexpected method publication status for " + pattern);
+        Numeric.Require(outcome.testedCandidates == tested && outcome.candidates.Length == expected.Length,
+        "Unexpected method candidate counts for " + pattern);
+        for (int i = 0; i < expected.Length; i = i + 1) {
+            Numeric.Require(RequirementMethodChecks.SameBody(outcome.candidates[i], expected[i]),
+            "Unexpected method candidate body for " + pattern);
+        }
+    }
+
+    private static void CheckExecution(CompositionalStudent student, string text, string key, int[] input, int expected) {
+        RequirementPrediction prediction = student.Predict(text);
+        Numeric.Require(prediction.status == 0 && prediction.expression.key == key,
+        "Unexpected method verification expression for " + text);
+        Numeric.Require(prediction.BuildProgram().Execute(0, 0, input).SameValue(ProgramValue.Integer(expected)),
+        "Unexpected method verification value for " + text);
+    }
+
+    private static void CoreExamplesIsolationCheck(RequirementExampleLesson lesson, GrammarRule method) {
+        GrammarRule[] coreRules = new GrammarRule[]{
+            new GrammarRule("x", -1, 0, new int[0], -1, -1),
+            new GrammarRule("y", -2, 0, new int[0], -1, -1),
+            new GrammarRule("values", -3, 1, new int[0], -1, -1),
+            new GrammarRule("negate {0}", 8, 1, new int[]{ 1 }, 0, -1),
+            new GrammarRule("sum of {0}", 13, 0, new int[]{ 1 }, 0, -1)
+        };
+        CompositionalStudent baseline = new CompositionalStudent();
+        baseline.Restore(coreRules);
+        string coreText = "sum of negate values";
+        string methodText = "fixture energy of negate values";
+        int[] heldOut = new int[]{ -2, 3, 1 };
+        RequirementMethodChecks.CheckExecution(baseline, coreText, "13(8(values))", heldOut, -2);
+
+        Numeric.Require(lesson.inputs[0][0].items[0] == -3 && lesson.expected[0].scalar == 13,
+        "Method induction modified example evidence");
+        lesson.inputs[0][0].items[0] = 99;
+        lesson.expected[0].scalar = 99;
+        lesson.slots[0] = 0;
+        lesson.inputs = null;
+        lesson.expected = null;
+
+        GrammarRule[] rules = new GrammarRule[coreRules.Length + 1];
+        for (int i = 0; i < coreRules.Length; i = i + 1) { rules[i] = coreRules[i]; }
+        rules[coreRules.Length] = method;
+        CompositionalStudent learner = new CompositionalStudent();
+        learner.Restore(rules);
+        RequirementMethodChecks.RequireUnknown(baseline, methodText);
+        RequirementMethodChecks.CheckExecution(baseline, coreText, "13(8(values))", heldOut, -2);
+        RequirementMethodChecks.CheckExecution(learner, coreText, "13(8(values))", heldOut, -2);
+        RequirementMethodChecks.CheckExecution(learner, methodText, "13(10(8(values)))", heldOut, 14);
+        RequirementMethodChecks.RequireUnknown(learner, "fixture squared gap between x and y");
+        RequirementMethodChecks.RequireUnknown(learner, "fixture total of values");
+        RequirementMethodChecks.RequireUnknown(learner, "fixture offset of x");
+    }
+
+    private static void RequireUnknown(CompositionalStudent student, string text) {
+        RequirementPrediction prediction = student.Predict(text);
+        Numeric.Require(prediction.status == 1 && prediction.expression == null, "Unpublished method was recognized for " + text);
+    }
+
+    public static JsonValue Run() {
+        RequirementMethodChecks.RepeatedSlotCheck();
+        RequirementMethodChecks.SquareAliasCheck();
+        RequirementMethodChecks.RejectBody(new int[]{ -1, 13, 10 }, 0);
+        RequirementMethodChecks.RejectBody(new int[]{ -1, 10, 13 }, 1);
+
+        RequirementExampleLesson[] course = RequirementMethodChecks.Course();
+        RequirementMethodInduction induction = RequirementMethodInducer.Learn(course);
+        Numeric.Require(induction.outcomes.Length == course.Length && induction.methods.Length == 1
+        && induction.ambiguous == 1 && induction.simpleOnly == 1 && induction.unknown == 1,
+        "Method course did not publish exactly one unique two-step explanation");
+        int[] energyBody = new int[]{ -1, 10, 13 };
+        RequirementMethodChecks.CheckOutcome(induction.outcomes[0], 0, 18, new int[][]{ energyBody }, course[0].pattern);
+        RequirementMethodChecks.CheckOutcome(induction.outcomes[1], 2, 180,
+        new int[][]{ new int[]{ -1, -2, 4, 2 }, new int[]{ -2, -1, 4, 2 } }, course[1].pattern);
+        RequirementMethodChecks.CheckOutcome(induction.outcomes[2], 3, 18, new int[][]{ new int[]{ -1, 13 } }, course[2].pattern);
+        RequirementMethodChecks.CheckOutcome(induction.outcomes[3], 1, 71, new int[0][], course[3].pattern);
+        induction.outcomes[0].candidates[0][1] = 8;
+        GrammarRule method = induction.methods[0];
+        Numeric.Require(method.pattern == course[0].pattern && method.Method() != null
+        && RequirementMethodChecks.SameBody(method.Method().Body(), energyBody),
+        "Published method differs from its unique body or aliases a candidate array");
+        RequirementMethodChecks.CoreExamplesIsolationCheck(course[0], method);
+
+        JsonValue result = JsonValue.NewObject();
+        result.PutInt("schemaVersion", 1);
+        result.PutBool("passed", true);
+        result.PutBool("repeatedSlotBindingChecked", true);
+        result.PutBool("squareAliasChecked", true);
+        result.PutBool("typedBodyRejectedChecked", true);
+        result.PutBool("uniquePublicationChecked", true);
+        result.PutBool("ambiguityWithheldChecked", true);
+        result.PutBool("simpleWithheldChecked", true);
+        result.PutBool("unknownWithheldChecked", true);
+        result.PutBool("coreExamplesIsolatedChecked", true);
+        return result;
+    }
+}

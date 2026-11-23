@@ -1,0 +1,65 @@
+using System;
+using Growth.Core;
+
+namespace Growth.Tasks;
+
+public class RuleWorld {
+    private TaskDefinition definition;
+    private int queries;
+
+    public RuleWorld(TaskDefinition definition) {
+        this.definition = definition;
+    }
+
+    public int Queries() { return this.queries; }
+
+    public double Expected(double input, int operation) {
+        TransitionSpace.CheckInput(input, operation);
+        double affine = this.definition.slopes[operation] * input + this.definition.offsets[operation];
+        double result = affine;
+        if (this.definition.quadratic[operation] != 0.0) {
+            result = this.definition.quadratic[operation] * input * input + affine;
+        }
+        // Zero coefficients must not introduce arithmetic into legacy rules.
+        if (this.definition.sine[operation] != 0.0) {
+            result = result + this.definition.sine[operation] * Math.Sin(3.141592653589793 * input);
+        }
+        if (this.definition.absolute[operation] != 0.0) {
+            result = result + this.definition.absolute[operation] * Math.Abs(input);
+        }
+        if (this.definition.cubic[operation] != 0.0) {
+            result = result + this.definition.cubic[operation] * input * input * input;
+        }
+        if (this.definition.inputSine[operation] != 0.0) {
+            result = result + this.definition.inputSine[operation] * input * Math.Sin(3.141592653589793 * input);
+        }
+        if (this.definition.inputAbsolute[operation] != 0.0) {
+            result = result + this.definition.inputAbsolute[operation] * input * Math.Abs(input);
+        }
+        return result;
+    }
+
+    public double TrainingInput(int index) {
+        Numeric.Require(index >= 0 && index < this.definition.trainingGridSize, "Training index out of range");
+        return -1.0 + 2.0 * (double)index / (double)(this.definition.trainingGridSize - 1);
+    }
+
+    public double EvaluationInput(int index) {
+        Numeric.Require(index >= 0 && index < this.definition.evaluationGridSize, "Evaluation index out of range");
+        return -0.97 + 1.94 * ((double)index + 0.5) / (double)this.definition.evaluationGridSize;
+    }
+
+    public void CheckDisjointGrids() {
+        for (int i = 0; i < this.definition.trainingGridSize; i = i + 1) {
+            for (int j = 0; j < this.definition.evaluationGridSize; j = j + 1) {
+                Numeric.Require(Math.Abs(this.TrainingInput(i) - this.EvaluationInput(j)) > 1e-10, "Training and evaluation grids overlap");
+            }
+        }
+    }
+
+    public Sample Query(int operation, int index) {
+        double input = this.TrainingInput(index);
+        this.queries = this.queries + 1;
+        return new Sample(operation, index, input, this.Expected(input, operation));
+    }
+}

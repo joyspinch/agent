@@ -1,0 +1,30 @@
+namespace Growth.Core;
+
+public class ListExpressionProgram {
+    private ListPlan selection;
+    private StructuredProgram calculation;
+
+    public ListExpressionProgram(ListPlan selection, StructuredProgram calculation) {
+        Numeric.Require(selection != null && selection.Output() == 0 && selection.Target() == 0,
+        "Pipeline selection requires ordered items and Python target");
+        Numeric.Require(calculation != null && calculation.HasSelectionInput(),
+        "Pipeline calculation must reference values and cannot reference x or y");
+        this.selection = selection;
+        this.calculation = calculation;
+    }
+
+    public static bool CanBind(StructuredProgram calculation) {
+        return calculation != null && calculation.HasSelectionInput();
+    }
+
+    public ProgramValue Execute(int[] values) {
+        ListExecution selected = ListProgram.Run(this.selection, values);
+        return this.calculation.Execute(0, 0, selected.items);
+    }
+
+    public string PythonSource() {
+        return ListProgramSource.EmitSelection(this.selection) + "\n\n"
+        + this.calculation.PythonCalculation() + "\n\n"
+        + "def solve(values):\n    return _calculate(_select(values))\n";
+    }
+}

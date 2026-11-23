@@ -1,0 +1,439 @@
+using System;
+
+namespace Growth.Core;
+
+public class RecordMethod {
+    public const int Integer = 0;
+    public const int Boolean = 1;
+    public const int MaxFields = 16;
+    public const int MaxRows = 2048;
+    public const int MaxValue = 1000000;
+    public const int FalseLiteral = 1000001;
+    public const int TrueLiteral = 1000002;
+    public const int FirstSlot = 1000003;
+    public const int OperatorBase = RecordMethod.FirstSlot + RecordMethod.MaxFields;
+    public const int And = 6;
+    public const int Or = 7;
+    public const int Not = 8;
+    public const int Add = 9;
+    public const int Subtract = 10;
+    public const int Multiply = 11;
+    public const int Divide = 12;
+    public const int Modulo = 13;
+    public const int DivisionVersion = 4;
+    public const int GuardedVersion = 5;
+    public const int LatestVersion = RecordMethod.GuardedVersion;
+    public const int MaxPredicate = 96;
+    private const long MaxMagnitude = 9223372036854775807L;
+    private int version;
+    private int[] types;
+    private int[] predicate;
+    private int[] postfix;
+    private int[] group;
+    private int[] sum;
+    private bool count;
+    private int[] predicateJumps;
+
+    public RecordMethod(int[] types, int[] group, int[] sum, bool count, int[] predicate, int version) {
+        Numeric.Require(version >= 1 && version <= RecordMethod.LatestVersion, "Unknown record method version");
+        Numeric.Require(types.Length <= RecordMethod.MaxFields && group.Length > 0 && group.Length <= RecordMethod.MaxPredicate &&
+        sum.Length <= RecordMethod.MaxPredicate && predicate.Length <= RecordMethod.MaxPredicate, "Invalid record method size");
+        Numeric.Require(count || sum.Length > 0, "Expected count or sum");
+        Numeric.Require(version >= 3 || RecordMethod.HasFieldAggregates(group, sum), "Legacy record aggregates require field slots");
+        this.version = version;
+        this.types = RecordMethod.Copy(types);
+        this.predicate = RecordMethod.Copy(predicate);
+        this.postfix = version == 1 ? RecordMethod.DecodeLegacy(this.predicate) : this.predicate;
+        this.group = RecordMethod.Copy(group);
+        this.sum = RecordMethod.Copy(sum);
+        this.count = count;
+        bool[] used = new bool[types.Length];
+        if (version >= RecordMethod.GuardedVersion) {
+            this.ValidateGuarded(used);
+        } else {
+            this.ValidateExpression(this.group, RecordMethod.Integer, used);
+            if (this.sum.Length > 0) { RecordMethod.RequireTotal(this.ValidateExpression(this.sum, RecordMethod.Integer, used)); }
+            if (this.postfix.Length > 0) { this.ValidateExpression(this.postfix, RecordMethod.Boolean, used); }
+        }
+        for (int i = 0; i < used.Length; i = i + 1) { Numeric.Require(used[i], "Record method contains an unused slot"); }
+    }
+
+    private void ValidateGuarded(bool[] used) {
+        RecordFieldDomain fields = new RecordFieldDomain(this.types);
+        if (this.postfix.Length > 0) {
+            int[] branches = new int[this.postfix.Length];
+            this.ValidateExpression(this.postfix, RecordMethod.Boolean, used, branches);
+            RecordMethodFlow predicate = new RecordMethodFlow(this.postfix, branches);
+            RecordFieldDomain accepted;
+            RecordFieldDomain rejected;
+            predicate.Filter(this.postfix.Length - 1, fields, out accepted, out rejected);
+            fields = accepted;
+            this.predicateJumps = predicate.ShortCircuitJumps();
+        }
+        this.CheckAggregate(this.group, used, fields);
+        if (this.sum.Length > 0) { RecordMethod.RequireTotal(this.CheckAggregate(this.sum, used, fields)); }
+    }
+
+    private long CheckAggregate(int[] code, bool[] used, RecordFieldDomain fields) {
+        int[] branches = new int[code.Length];
+        this.ValidateExpression(code, RecordMethod.Integer, used, branches);
+        if (!fields.Reachable()) { return 0L; }
+        RecordMethodFlow expression = new RecordMethodFlow(code, branches);
+        long low;
+        long high;
+        bool excludesZero;
+        expression.Range(code.Length - 1, fields, out low, out high, out excludesZero);
+        return RecordMethod.RangeMagnitude(low, high);
+    }
+
+    private static void RequireTotal(long bound) {
+        Numeric.Require(bound <= RecordMethod.MaxMagnitude / RecordMethod.MaxRows, "Record group total may exceed signed 64-bit range");
+    }
+
+    private static bool IsFieldExpression(int[] code) {
+        return code.Length == 1 && code[0] >= RecordMethod.FirstSlot && code[0] < RecordMethod.OperatorBase;
+    }
+
+    private static bool HasFieldAggregates(int[] group, int[] sum) {
+        return RecordMethod.IsFieldExpression(group) && (sum.Length == 0 || RecordMethod.IsFieldExpression(sum));
+    }
+
+    // Preserve the documents and library keys of field-only aggregates.
+    public static RecordMethod FromPostfix(int[] types, int[] group, int[] sum, bool count, int[] postfix) {
+        if (RecordMethod.HasDivision(group) || RecordMethod.HasDivision(sum) || RecordMethod.HasDivision(postfix)) {
+            if (postfix.Length == 0) { return new RecordMethod(types, group, sum, count, postfix, RecordMethod.DivisionVersion); }
+            try {
+                return new RecordMethod(types, group, sum, count, postfix, RecordMethod.DivisionVersion);
+            } catch (ArgumentException error) {
+                // Recheck the whole method before accepting a proof that depends on the filter.
+                return new RecordMethod(types, group, sum, count, postfix, RecordMethod.GuardedVersion);
+            }
+        }
+        if (!RecordMethod.HasFieldAggregates(group, sum)) { return new RecordMethod(types, group, sum, count, postfix, 3); }
+        int[] legacy = new int[postfix.Length];
+        for (int i = 0; i < postfix.Length; ) {
+            int op = postfix[i] - RecordMethod.OperatorBase;
+            if (op >= RecordMethod.And && op <= RecordMethod.Not) {
+                legacy[i] = op;
+                i = i + 1;
+                continue;
+            }
+            if (i + 2 >= postfix.Length || postfix[i] >= RecordMethod.OperatorBase || postfix[i + 1] >= RecordMethod.OperatorBase) {
+                return new RecordMethod(types, group, sum, count, postfix, 2);
+            }
+            op = postfix[i + 2] - RecordMethod.OperatorBase;
+            if (op < 0 || op >= RecordMethod.And) { return new RecordMethod(types, group, sum, count, postfix, 2); }
+            legacy[i] = op;
+            legacy[i + 1] = postfix[i];
+            legacy[i + 2] = postfix[i + 1];
+            i = i + 3;
+        }
+        return new RecordMethod(types, group, sum, count, legacy, 1);
+    }
+
+    private static bool HasDivision(int[] code) {
+        for (int i = 0; i < code.Length; i = i + 1) {
+            if (code[i] == RecordMethod.OperatorBase + RecordMethod.Divide || code[i] == RecordMethod.OperatorBase + RecordMethod.Modulo) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static int[] DecodeLegacy(int[] predicate) {
+        int[] code = new int[predicate.Length];
+        for (int i = 0; i < predicate.Length; i = i + 1) {
+            int op = predicate[i];
+            Numeric.Require(op >= 0 && op <= RecordMethod.Not, "Invalid legacy record predicate operation");
+            if (op < RecordMethod.And) {
+                Numeric.Require(i + 2 < predicate.Length, "Incomplete record comparison");
+                Numeric.Require(predicate[i + 1] < RecordMethod.OperatorBase && predicate[i + 2] < RecordMethod.OperatorBase,
+                "Invalid legacy record operand");
+                code[i] = predicate[i + 1];
+                code[i + 1] = predicate[i + 2];
+                code[i + 2] = RecordMethod.OperatorBase + op;
+                i = i + 2;
+            } else {
+                code[i] = RecordMethod.OperatorBase + op;
+            }
+        }
+        return code;
+    }
+
+    private long ValidateExpression(int[] code, int resultType, bool[] used, int[] branches = null) {
+        int[] kinds = new int[code.Length];
+        int[] roots = new int[code.Length];
+        long[] minima = new long[code.Length];
+        long[] maxima = new long[code.Length];
+        int lastOperator = this.version >= RecordMethod.DivisionVersion ? RecordMethod.Modulo : RecordMethod.Multiply;
+        int depth = 0;
+        for (int i = 0; i < code.Length; i = i + 1) {
+            int token = code[i];
+            if (token < RecordMethod.OperatorBase) {
+                kinds[depth] = this.OperandType(token, used);
+                roots[depth] = i;
+                // Legacy documents used symmetric bounds even for individual literals.
+                if (token >= RecordMethod.FirstSlot) {
+                    minima[depth] = -RecordMethod.MaxValue;
+                    maxima[depth] = RecordMethod.MaxValue;
+                } else if (this.version < RecordMethod.DivisionVersion) {
+                    maxima[depth] = RecordMethod.Magnitude(token);
+                    minima[depth] = -maxima[depth];
+                } else {
+                    minima[depth] = token;
+                    maxima[depth] = token;
+                }
+                depth = depth + 1;
+                continue;
+            }
+            int op = token - RecordMethod.OperatorBase;
+            if (op == RecordMethod.Not) {
+                Numeric.Require(depth >= 1 && kinds[depth - 1] == RecordMethod.Boolean, "Negation requires a boolean operand");
+                roots[depth - 1] = i;
+                continue;
+            }
+            Numeric.Require(op <= lastOperator && depth >= 2, "Invalid record expression operation");
+            depth = depth - 1;
+            if (branches != null) { branches[i] = roots[depth - 1]; }
+            roots[depth - 1] = i;
+            int left = kinds[depth - 1];
+            int right = kinds[depth];
+            if (op >= RecordMethod.Add) {
+                Numeric.Require(left == RecordMethod.Integer && right == RecordMethod.Integer, "Record arithmetic requires integer operands");
+                if (branches == null) {
+                    long low;
+                    long high;
+                    RecordMethod.ArithmeticRange(op, minima[depth - 1], maxima[depth - 1], minima[depth], maxima[depth], out low, out high);
+                    minima[depth - 1] = low;
+                    maxima[depth - 1] = high;
+                }
+                continue;
+            }
+            if (op < RecordMethod.And) {
+                Numeric.Require(left == right && (op < 2 || left == RecordMethod.Integer), "Incompatible record comparison operands");
+            } else {
+                Numeric.Require(left == RecordMethod.Boolean && right == RecordMethod.Boolean, "Record logic requires boolean operands");
+            }
+            kinds[depth - 1] = RecordMethod.Boolean;
+        }
+        Numeric.Require(depth == 1 && kinds[0] == resultType, "Record expression has an invalid result type or shape");
+        return RecordMethod.RangeMagnitude(minima[0], maxima[0]);
+    }
+
+    internal static void ArithmeticRange(int op, long leftLow, long leftHigh, long rightLow, long rightHigh, out long low, out long high, bool rightExcludesZero = false) {
+        if (op == RecordMethod.Add || op == RecordMethod.Subtract) {
+            low = RecordMethod.CheckedAdd(leftLow, op == RecordMethod.Add ? rightLow : -rightHigh);
+            high = RecordMethod.CheckedAdd(leftHigh, op == RecordMethod.Add ? rightHigh : -rightLow);
+            return;
+        }
+        if (op == RecordMethod.Multiply) {
+            long leftMagnitude = RecordMethod.RangeMagnitude(leftLow, leftHigh);
+            long rightMagnitude = RecordMethod.RangeMagnitude(rightLow, rightHigh);
+            Numeric.Require(rightMagnitude == 0 || leftMagnitude <= RecordMethod.MaxMagnitude / rightMagnitude, "Record arithmetic may exceed signed 64-bit range");
+            RecordMethod.Extrema(leftLow * rightLow, leftLow * rightHigh, leftHigh * rightLow, leftHigh * rightHigh, out low, out high);
+            return;
+        }
+        bool crossesZero = rightLow < 0 && rightHigh > 0;
+        Numeric.Require(rightLow > 0 || rightHigh < 0 || (crossesZero && rightExcludesZero), "Cannot prove record divisor is nonzero");
+        if (op == RecordMethod.Divide && crossesZero) {
+            // The two sign ranges are bounded by division by -1 and 1.
+            high = RecordMethod.RangeMagnitude(leftLow, leftHigh);
+            low = -high;
+        } else if (op == RecordMethod.Divide) {
+            RecordMethod.Extrema(RecordMethod.FloorDivide(leftLow, rightLow), RecordMethod.FloorDivide(leftLow, rightHigh),
+            RecordMethod.FloorDivide(leftHigh, rightLow), RecordMethod.FloorDivide(leftHigh, rightHigh), out low, out high);
+        } else if (leftLow == leftHigh && rightLow == rightHigh) {
+            low = RecordMethod.FloorModulo(leftLow, rightLow);
+            high = low;
+        } else {
+            low = rightLow < 0 ? rightLow + 1L : 0L;
+            high = rightHigh > 0 ? rightHigh - 1L : 0L;
+        }
+    }
+
+    private static long Magnitude(long value) { return value < 0 ? -value : value; }
+
+    internal static long RangeMagnitude(long low, long high) {
+        long left = RecordMethod.Magnitude(low);
+        long right = RecordMethod.Magnitude(high);
+        return left > right ? left : right;
+    }
+
+    private static long CheckedAdd(long left, long right) {
+        if (right >= 0) {
+            Numeric.Require(left <= RecordMethod.MaxMagnitude - right, "Record arithmetic may exceed signed 64-bit range");
+        } else {
+            Numeric.Require(left >= -RecordMethod.MaxMagnitude - right, "Record arithmetic may exceed signed 64-bit range");
+        }
+        return left + right;
+    }
+
+    private static void Extrema(long a, long b, long c, long d, out long low, out long high) {
+        long lowerLeft = a < b ? a : b;
+        long lowerRight = c < d ? c : d;
+        low = lowerLeft < lowerRight ? lowerLeft : lowerRight;
+        long upperLeft = a > b ? a : b;
+        long upperRight = c > d ? c : d;
+        high = upperLeft > upperRight ? upperLeft : upperRight;
+    }
+
+    private int OperandType(int operand, bool[] used) {
+        if (operand >= RecordMethod.FirstSlot) {
+            int slot = operand - RecordMethod.FirstSlot;
+            Numeric.Require(slot < this.types.Length, "Invalid record field slot");
+            used[slot] = true;
+            int type = this.types[slot];
+            Numeric.Require(type == RecordMethod.Integer || type == RecordMethod.Boolean, "Invalid record slot type");
+            return type;
+        }
+        if (operand == RecordMethod.TrueLiteral || operand == RecordMethod.FalseLiteral) { return RecordMethod.Boolean; }
+        Numeric.Require(operand >= -RecordMethod.MaxValue, "Record literal outside its domain");
+        return RecordMethod.Integer;
+    }
+
+    public int Version() { return this.version; }
+    public int SlotCount() { return this.types.Length; }
+    public int SlotType(int slot) { return this.types[slot]; }
+    public int[] Types() { return RecordMethod.Copy(this.types); }
+    public int[] Predicate() { return RecordMethod.Copy(this.predicate); }
+    public int[] Postfix() { return RecordMethod.Copy(this.postfix); }
+    public int[] Group() { return RecordMethod.Copy(this.group); }
+    public int[] Sum() { return RecordMethod.Copy(this.sum); }
+    public bool HasSum() { return this.sum.Length > 0; }
+    public bool Count() { return this.count; }
+
+    public bool Matches(int[] row, int[] binding, long[] stack) {
+        return this.postfix.Length == 0 || RecordMethod.Evaluate(this.postfix, row, binding, stack, this.predicateJumps) != 0;
+    }
+
+    public long GroupKey(int[] row, int[] binding, long[] stack) {
+        this.RequireMatchingRow(row, binding, stack);
+        return this.MatchingGroupKey(row, binding, stack);
+    }
+
+    public long SumValue(int[] row, int[] binding, long[] stack) {
+        this.RequireMatchingRow(row, binding, stack);
+        return this.MatchingSumValue(row, binding, stack);
+    }
+
+    private void RequireMatchingRow(int[] row, int[] binding, long[] stack) {
+        Numeric.Require(this.version < RecordMethod.GuardedVersion || this.Matches(row, binding, stack), "Record aggregate requires a matching row");
+    }
+
+    // RecordProgram has already checked the row domain and predicate.
+    internal long MatchingGroupKey(int[] row, int[] binding, long[] stack) {
+        return RecordMethod.Evaluate(this.group, row, binding, stack);
+    }
+
+    internal long MatchingSumValue(int[] row, int[] binding, long[] stack) {
+        return RecordMethod.Evaluate(this.sum, row, binding, stack);
+    }
+
+    private static long Evaluate(int[] code, int[] row, int[] binding, long[] stack, int[] jumps = null) {
+        if (code.Length == 1) { return RecordMethod.Value(code[0], row, binding); }
+        int depth = 0;
+        for (int i = 0; i < code.Length; ) {
+            if (jumps != null) {
+                int jump = jumps[i];
+                if ((jump > 0 && stack[depth - 1] == 0) || (jump < 0 && stack[depth - 1] != 0)) {
+                    i = jump > 0 ? jump : -jump;
+                    continue;
+                }
+            }
+            int token = code[i];
+            i = i + 1;
+            if (token < RecordMethod.OperatorBase) {
+                stack[depth] = RecordMethod.Value(token, row, binding);
+                depth = depth + 1;
+                continue;
+            }
+            int op = token - RecordMethod.OperatorBase;
+            if (op == RecordMethod.Not) {
+                stack[depth - 1] = 1L - stack[depth - 1];
+            } else {
+                depth = depth - 1;
+                stack[depth - 1] = RecordMethod.Apply(op, stack[depth - 1], stack[depth]);
+            }
+        }
+        return stack[0];
+    }
+
+    private static int Value(int operand, int[] row, int[] binding) {
+        if (operand >= RecordMethod.FirstSlot) { return row[binding[operand - RecordMethod.FirstSlot]]; }
+        if (operand == RecordMethod.TrueLiteral) { return 1; }
+        return operand == RecordMethod.FalseLiteral ? 0 : operand;
+    }
+
+    private static long FloorDivide(long left, long right) {
+        long quotient = left / right;
+        long remainder = left % right;
+        if (remainder != 0 && (remainder < 0) != (right < 0)) { return quotient - 1L; }
+        return quotient;
+    }
+
+    private static long FloorModulo(long left, long right) {
+        long remainder = left % right;
+        if (remainder != 0 && (remainder < 0) != (right < 0)) { return remainder + right; }
+        return remainder;
+    }
+
+    public static long Apply(int op, long left, long right) {
+        if (op == RecordMethod.Add) { return left + right; }
+        if (op == RecordMethod.Subtract) { return left - right; }
+        if (op == RecordMethod.Multiply) { return left * right; }
+        if (op == RecordMethod.Divide) { return RecordMethod.FloorDivide(left, right); }
+        if (op == RecordMethod.Modulo) { return RecordMethod.FloorModulo(left, right); }
+        if (op == RecordMethod.And) { return (left != 0 && right != 0) ? 1L : 0L; }
+        if (op == RecordMethod.Or) { return (left != 0 || right != 0) ? 1L : 0L; }
+        if (op == 0) { return left == right ? 1L : 0L; }
+        if (op == 1) { return left != right ? 1L : 0L; }
+        if (op == 2) { return left < right ? 1L : 0L; }
+        if (op == 3) { return left <= right ? 1L : 0L; }
+        if (op == 4) { return left > right ? 1L : 0L; }
+        return left >= right ? 1L : 0L;
+    }
+
+    public string PythonPredicate(string[] fields, int[] binding) {
+        return this.postfix.Length == 0 ? "True" : RecordMethod.PythonExpression(this.postfix, fields, binding);
+    }
+
+    public string PythonGroup(string[] fields, int[] binding) {
+        return RecordMethod.PythonExpression(this.group, fields, binding);
+    }
+
+    public string PythonSum(string[] fields, int[] binding) {
+        return RecordMethod.PythonExpression(this.sum, fields, binding);
+    }
+
+    private static string PythonExpression(int[] code, string[] fields, int[] binding) {
+        string[] operators = new string[]{ " == ", " != ", " < ", " <= ", " > ", " >= ", " and ", " or ", "", " + ", " - ", " * ", " // ", " % " };
+        string[] stack = new string[code.Length];
+        int depth = 0;
+        for (int i = 0; i < code.Length; i = i + 1) {
+            int token = code[i];
+            if (token < RecordMethod.OperatorBase) {
+                stack[depth] = RecordMethod.PythonOperand(token, fields, binding);
+                depth = depth + 1;
+            } else if (token == RecordMethod.OperatorBase + RecordMethod.Not) {
+                stack[depth - 1] = "(not " + stack[depth - 1] + ")";
+            } else {
+                depth = depth - 1;
+                stack[depth - 1] = "(" + stack[depth - 1] + operators[token - RecordMethod.OperatorBase] + stack[depth] + ")";
+            }
+        }
+        return stack[0];
+    }
+
+    private static string PythonOperand(int operand, string[] fields, int[] binding) {
+        if (operand >= RecordMethod.FirstSlot) { return "row[\"" + fields[binding[operand - RecordMethod.FirstSlot]] + "\"]"; }
+        if (operand == RecordMethod.TrueLiteral) { return "True"; }
+        if (operand == RecordMethod.FalseLiteral) { return "False"; }
+        return Convert.ToString(operand);
+    }
+
+    private static int[] Copy(int[] values) {
+        int[] copy = new int[values.Length];
+        for (int i = 0; i < copy.Length; i = i + 1) { copy[i] = values[i]; }
+        return copy;
+    }
+}

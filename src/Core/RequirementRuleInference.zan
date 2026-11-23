@@ -1,0 +1,19 @@
+namespace Growth.Core;
+
+public class RequirementRuleInference {
+    public int status;
+    public int testedCandidates;
+    public GrammarRule[] candidates;
+
+    public RequirementRuleInference(int testedCandidates, GrammarRule[] candidates) {
+        Numeric.Require(candidates != null && testedCandidates >= 1 && testedCandidates <= 6
+        && candidates.Length <= testedCandidates, "Invalid rule inference result");
+        this.testedCandidates = testedCandidates;
+        this.candidates = new GrammarRule[candidates.Length];
+        for (int i = 0; i < candidates.Length; i = i + 1) {
+            Numeric.Require(candidates[i] != null, "Missing inferred rule candidate");
+            this.candidates[i] = candidates[i].Copy();
+        }
+        this.status = candidates.Length == 0 ? 1 : (candidates.Length == 1 ? 0 : 2);
+    }
+}

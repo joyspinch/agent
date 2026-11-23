@@ -1,0 +1,46 @@
+namespace Growth.Core;
+
+// The deduplication algorithms share the same bounded integer domain.
+public class ListPlan {
+    public const int MinimumValue = -1024;
+    public const int MaximumValue = 1023;
+    public const int BitmapWords = 64;
+    public const int BitmapBytes = 256;
+
+    public const int FrequencyAlgorithm = 3;
+
+    private ListRequirement requirement;
+    private int algorithm;
+    private ListFrequencyPlan frequency;
+
+    public ListPlan(ListRequirement requirement, int algorithm) {
+        Numeric.Require(requirement != null && requirement.Frequency() == null && algorithm >= 0 && algorithm <= 2,
+        "Invalid list selection plan");
+        Numeric.Require(requirement.Occurrence() != ListRequirement.AllOccurrences || algorithm == 0,
+        "Selection without deduplication requires a forward scan");
+        Numeric.Require(algorithm == 0 || requirement.WorkspaceBytes() >= ListPlan.BitmapBytes,
+        "Bitmap requires 256 bytes of deduplication payload");
+        this.requirement = requirement;
+        this.algorithm = algorithm;
+    }
+
+    public ListPlan(ListRequirement requirement, ListPrefixMethod method, int actualItems) {
+        Numeric.Require(requirement != null && requirement.Frequency() != null, "Missing list frequency specification");
+        Numeric.Require(method == null || requirement.Frequency().Scope() == ListCountScope.Prefix,
+        "List method requires prefix count scope");
+        Numeric.Require(actualItems >= 0 && actualItems <= requirement.MaxItems(), "List input exceeds its declared length limit");
+        this.requirement = requirement;
+        this.algorithm = ListPlan.FrequencyAlgorithm;
+        this.frequency = new ListFrequencyPlan(requirement, method, actualItems);
+    }
+
+    public int Filter() { return this.requirement.Filter(); }
+    public ListValueRange ValueRange() { return this.requirement.ValueRange(); }
+    public int Output() { return this.requirement.Output(); }
+    public int MaxItems() { return this.requirement.MaxItems(); }
+    public int WorkspaceBytes() { return this.requirement.WorkspaceBytes(); }
+    public int Target() { return this.requirement.Target(); }
+    public int Occurrence() { return this.requirement.Occurrence(); }
+    public int Algorithm() { return this.algorithm; }
+    public ListFrequencyPlan Frequency() { return this.frequency; }
+}

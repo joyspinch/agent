@@ -1,0 +1,13 @@
+namespace Growth.Core;
+
+// Evaluators depend only on this inference contract, never on model storage or training evidence.
+public abstract class SelectiveTransitionPredictor : ITransitionPredictor {
+    public abstract string Architecture();
+
+    // Operation status: 0 = pending, 1 = accepted, 2 = rejected.
+    public abstract int Status(int operation);
+
+    // Invalid operations/non-finite inputs throw; finite inputs outside the domain return false.
+    public abstract bool CanPredict(double input, int operation);
+    public abstract double Predict(double input, int operation);
+}

@@ -1,0 +1,60 @@
+using System.Collections.Generic;
+using Growth.Core;
+
+namespace Growth.Tasks;
+
+public class RequirementMethodTasks {
+    private static RequirementExpression Unary(int action, RequirementExpression operand) {
+        return RequirementExpression.Apply(action, operand, null);
+    }
+
+    private static RequirementExpression Binary(int action, RequirementExpression first, RequirementExpression second) {
+        return RequirementExpression.Apply(action, first, second);
+    }
+
+    public static List<RequirementTask> All() {
+        RequirementExpression x = RequirementExpression.Leaf(-1);
+        RequirementExpression y = RequirementExpression.Leaf(-2);
+        RequirementExpression values = RequirementExpression.Leaf(-3);
+        RequirementExpression total = RequirementMethodTasks.Unary(13, values);
+        RequirementExpression energy = RequirementMethodTasks.Unary(13, RequirementMethodTasks.Unary(10, values));
+        RequirementExpression positiveTally = RequirementMethodTasks.Unary(14, RequirementMethodTasks.Unary(11, values));
+        RequirementExpression negativeMagnitudes = RequirementMethodTasks.Unary(11, RequirementMethodTasks.Unary(8, values));
+        RequirementExpression squaredTotal = RequirementMethodTasks.Unary(2, RequirementMethodTasks.Binary(3, x, y));
+        RequirementExpression netMagnitude = RequirementMethodTasks.Unary(1, total);
+        List<RequirementTask> tasks = new List<RequirementTask>();
+        int direct = RequirementTasks.AtomicKind;
+        int transfer = RequirementTasks.CompositeKind;
+        int reject = RequirementTasks.RejectionKind;
+        tasks.Add(RequirementTasks.Make("method-00", "energy of values", direct, energy));
+        tasks.Add(RequirementTasks.Make("method-01", "positive tally of values", direct, positiveTally));
+        tasks.Add(RequirementTasks.Make("method-02", "negative magnitudes of values", direct, negativeMagnitudes));
+        tasks.Add(RequirementTasks.Make("method-03", "squared total of x with y", direct, squaredTotal));
+        tasks.Add(RequirementTasks.Make("method-04", "square adjusted x by y", direct,
+        RequirementMethodTasks.Binary(4, RequirementMethodTasks.Unary(2, x), y)));
+        tasks.Add(RequirementTasks.Make("method-05", "net magnitude of values", direct, netMagnitude));
+
+        tasks.Add(RequirementTasks.Make("transfer-00", "energy of negative magnitudes of values", transfer,
+        RequirementMethodTasks.Unary(13, RequirementMethodTasks.Unary(10, negativeMagnitudes))));
+        tasks.Add(RequirementTasks.Make("transfer-01", "positive tally of negative magnitudes of values", transfer,
+        RequirementMethodTasks.Unary(14, RequirementMethodTasks.Unary(11, negativeMagnitudes))));
+        tasks.Add(RequirementTasks.Make("transfer-02", "negative magnitudes of negate values", transfer,
+        RequirementMethodTasks.Unary(11, RequirementMethodTasks.Unary(8, RequirementMethodTasks.Unary(8, values)))));
+        tasks.Add(RequirementTasks.Make("transfer-03", "squared total of sum of values with y", transfer,
+        RequirementMethodTasks.Unary(2, RequirementMethodTasks.Binary(3, total, y))));
+        tasks.Add(RequirementTasks.Make("transfer-04", "square adjusted positive tally of values by x", transfer,
+        RequirementMethodTasks.Binary(4, RequirementMethodTasks.Unary(2, positiveTally), x)));
+        tasks.Add(RequirementTasks.Make("transfer-05", "square of net magnitude of values", transfer,
+        RequirementMethodTasks.Unary(2, netMagnitude)));
+        tasks.Add(RequirementTasks.Make("transfer-06", "square adjusted squared total of x with y by energy of values", transfer,
+        RequirementMethodTasks.Binary(4, RequirementMethodTasks.Unary(2, squaredTotal), energy)));
+        tasks.Add(RequirementTasks.Make("transfer-07", "energy of the supplied list", transfer, energy));
+
+        tasks.Add(RequirementTasks.Make("method-reject-00", "squared gap between x and y", reject, null));
+        tasks.Add(RequirementTasks.Make("method-reject-01", "plain total of values", reject, null));
+        tasks.Add(RequirementTasks.Make("method-reject-02", "offset result of x", reject, null));
+        tasks.Add(RequirementTasks.Make("method-reject-03", "energy of x", reject, null));
+        tasks.Add(RequirementTasks.Make("method-reject-04", "squared total of values with x", reject, null));
+        return tasks;
+    }
+}

@@ -1,0 +1,78 @@
+using System;
+
+namespace Growth.Core;
+
+public class RequirementExampleLesson {
+    public string pattern;
+    public int type;
+    public int[] slots;
+    public ProgramValue[][] inputs;
+    public ProgramValue[] expected;
+
+    public RequirementExampleLesson() {}
+
+    public RequirementExampleLesson(string pattern, int type, int[] slots, ProgramValue[][] inputs, ProgramValue[] expected) {
+        this.pattern = pattern;
+        this.type = type;
+        this.slots = slots;
+        this.inputs = inputs;
+        this.expected = expected;
+        this.Validate();
+    }
+
+    public void Validate() {
+        GrammarRule.ValidatePattern(this.pattern, this.type, this.slots);
+        if (this.slots.Length == 1) {
+            Numeric.Require(this.type == 0 || this.slots[0] == 1, "Unsupported example lesson types");
+        } else if (this.slots.Length == 2) {
+            Numeric.Require(this.type == 0 && this.slots[0] == 0 && this.slots[1] == 0,
+            "Binary example lessons require integer slots and output");
+        }
+        Numeric.Require(this.inputs != null && this.expected != null && this.inputs.Length >= 1
+        && this.inputs.Length <= 4 && this.expected.Length == this.inputs.Length,
+        "Example lesson requires one to four paired demonstrations");
+        for (int example = 0; example < this.inputs.Length; example = example + 1) {
+            ProgramValue[] values = this.inputs[example];
+            bool leaf = this.slots.Length == 0;
+            Numeric.Require(values != null && values.Length == (leaf ? 3 : this.slots.Length),
+            "Example lesson input count mismatch");
+            for (int i = 0; i < values.Length; i = i + 1) {
+                Numeric.Require(values[i] != null, "Missing example lesson input");
+                values[i].Validate();
+                int inputType = leaf ? (i == 2 ? 1 : 0) : this.slots[i];
+                Numeric.Require(values[i].type == inputType, "Example lesson input type mismatch");
+            }
+            Numeric.Require(this.expected[example] != null, "Missing example lesson expected value");
+            this.expected[example].Validate();
+            Numeric.Require(this.expected[example].type == this.type, "Example lesson output type mismatch");
+        }
+    }
+
+    private static ProgramValue CopyValue(ProgramValue value) {
+        return value.type == 0 ? ProgramValue.Integer(value.scalar) : ProgramValue.Sequence(value.items);
+    }
+
+    public RequirementExampleLesson Copy() {
+        this.Validate();
+        int[] slots = new int[this.slots.Length];
+        for (int i = 0; i < slots.Length; i = i + 1) { slots[i] = this.slots[i]; }
+        ProgramValue[][] inputs = new ProgramValue[this.inputs.Length][];
+        ProgramValue[] expected = new ProgramValue[this.expected.Length];
+        for (int example = 0; example < inputs.Length; example = example + 1) {
+            inputs[example] = new ProgramValue[this.inputs[example].Length];
+            for (int i = 0; i < inputs[example].Length; i = i + 1) {
+                inputs[example][i] = RequirementExampleLesson.CopyValue(this.inputs[example][i]);
+            }
+            expected[example] = RequirementExampleLesson.CopyValue(this.expected[example]);
+        }
+        return new RequirementExampleLesson(this.pattern, this.type, slots, inputs, expected);
+    }
+
+    public string Signature() {
+        string result = this.pattern + "|" + Convert.ToString(this.type);
+        for (int i = 0; i < this.slots.Length; i = i + 1) {
+            result = result + "|" + Convert.ToString(this.slots[i]);
+        }
+        return result;
+    }
+}

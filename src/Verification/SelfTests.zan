@@ -1,0 +1,278 @@
+using System;
+using System.IO;
+using System.Json;
+using System.Collections.Generic;
+using Growth.Core;
+using Growth.Models;
+using Growth.Training;
+using Growth.Tasks;
+using Growth.Application;
+using Growth.Infrastructure;
+
+namespace Growth.Verification;
+
+public class SelfTests {
+    public static double GradientCheck(NeuralModel model, bool local, double tolerance) {
+        int width = model.HiddenSize();
+        int stride = model.ParameterCount() / TransitionSpace.OperationCount;
+        int headOffset = stride - 1 - width;
+        int operations = local ? TransitionSpace.OperationCount : 1;
+        for (int operation = 0; operation < operations; operation = operation + 1) {
+            int headStart = local ? operation * stride + headOffset : 6 * width;
+            for (int j = 0; j < width; j = j + 1) {
+                double value = 0.035 * (double)((j % 5) + 1);
+                model.SetParameter(headStart + j, j % 2 == 0 ? value : -value);
+            }
+        }
+        double epsilon = 0.00001;
+        double maximumError = 0.0;
+        bool[] covered = new bool[model.ParameterCount()];
+        for (int operation = 0; operation < TransitionSpace.OperationCount; operation = operation + 1) {
+            for (int inputCase = 0; inputCase < 3; inputCase = inputCase + 1) {
+                double input = -0.7 + (double)inputCase * 0.6;
+                double target = 0.3 - (double)operation * 0.17;
+                model.ClearGradient();
+                model.Accumulate(input, operation, target);
+                for (int i = 0; i < model.ParameterCount(); i = i + 1) {
+                    double original = model.Parameter(i);
+                    model.SetParameter(i, original + epsilon);
+                    double positive = model.Predict(input, operation) - target;
+                    model.SetParameter(i, original - epsilon);
+                    double negative = model.Predict(input, operation) - target;
+                    model.SetParameter(i, original);
+                    double numerical = (positive * positive - negative * negative) / (2.0 * epsilon);
+                    if (Math.Abs(model.Gradient(i)) > 1e-10) {
+                        covered[i] = true;
+                    }
+                    double difference = Math.Abs(numerical - model.Gradient(i));
+                    double normalized = difference / (1.0 + Math.Abs(numerical) + Math.Abs(model.Gradient(i)));
+                    if (normalized > maximumError) {
+                        maximumError = normalized;
+                    }
+                }
+            }
+        }
+        for (int i = 0; i < covered.Length; i = i + 1) {
+            Numeric.Require(covered[i], "Gradient check missed a nonzero parameter derivative");
+        }
+        Numeric.Require(maximumError <= tolerance, "Analytic gradient differs from finite differences");
+        return maximumError;
+    }
+
+    public static JsonValue ReplayCheck() {
+        ReplayBuffer replay = new ReplayBuffer(8);
+        for (int round = 0; round < 100; round = round + 1) {
+            for (int operation = 0; operation < TransitionSpace.OperationCount; operation = operation + 1) {
+                int index = round % 16;
+                Sample sample = new Sample(operation, index, (double)index / 16.0, (double)(operation + index) / 32.0);
+                replay.Observe(sample);
+                replay.Observe(sample);
+                replay.Check();
+            }
+        }
+        ReplayStatistics before = replay.Statistics();
+        Numeric.Require(before.count == 8, "Replay did not reach capacity");
+        Numeric.Require(before.duplicates >= 400 && before.evictions > 0, "Replay deduplication or eviction untested");
+        List<Sample> snapshot = replay.Snapshot();
+        Sample first = snapshot[0];
+        bool rejected = false;
+        try {
+            replay.Observe(new Sample(first.operation, first.gridIndex, first.input, first.target + 1.0));
+        } catch (ArgumentException error) {
+            // Conflicting labels must not silently replace accepted evidence.
+            rejected = true;
+        }
+        ReplayStatistics statistics = replay.Statistics();
+        Numeric.Require(rejected && statistics.conflicts == 1, "Replay accepted contradictory evidence");
+        replay.Check();
+        JsonValue result = JsonValue.NewObject();
+        result.PutInt("capacity", statistics.capacity);
+        result.PutInt("count", statistics.count);
+        result.PutInt("duplicates", statistics.duplicates);
+        result.PutInt("evictions", statistics.evictions);
+        result.PutInt("conflictsRejected", statistics.conflicts);
+        return result;
+    }
+
+    public static void LearningCheck(ExperimentConfig config) {
+        TransitionCell model = new TransitionCell(config.hiddenSize, 31);
+        double before = model.Predict(0.4, 0) - 0.2;
+        List<Sample> batch = new List<Sample>();
+        batch.Add(new Sample(0, 0, 0.4, 0.2));
+        TrainingProgress progress = new TrainingProgress();
+        BatchTrainer.Update(model, batch, config.learningRate, progress);
+        double after = model.Predict(0.4, 0) - 0.2;
+        Numeric.Require(after * after < before * before, "Training step did not reduce its local loss");
+        Numeric.Require(progress.optimizerSteps == 1 && progress.sampleUpdates == 1, "Invalid optimizer counters");
+    }
+
+    public static void LocalIsolationCheck(ExperimentConfig config) {
+        LocalTransitionCell model = new LocalTransitionCell(config.localHiddenSize, 37);
+        int stride = 3 * config.localHiddenSize + 1;
+        for (int operation = 0; operation < TransitionSpace.OperationCount; operation = operation + 1) {
+            for (int j = 0; j < config.localHiddenSize; j = j + 1) {
+                model.SetParameter(operation * stride + 2 * config.localHiddenSize + j, 0.03 * (double)(j + 1));
+            }
+        }
+        for (int operation = 0; operation < TransitionSpace.OperationCount; operation = operation + 1) {
+            double[] before = model.Snapshot();
+            double[] predictions = new double[TransitionSpace.OperationCount * 3];
+            for (int other = 0; other < TransitionSpace.OperationCount; other = other + 1) {
+                for (int i = 0; i < 3; i = i + 1) {
+                    predictions[other * 3 + i] = model.Predict(-0.6 + 0.6 * (double)i, other);
+                }
+            }
+            model.ClearGradient();
+            model.Accumulate(0.4, operation, -0.2);
+            model.Apply(1, config.learningRate);
+            bool changed = false;
+            for (int i = 0; i < model.ParameterCount(); i = i + 1) {
+                if (i / stride != operation) {
+                    Numeric.Require(model.Parameter(i) == before[i], "Local update changed another module");
+                } else if (model.Parameter(i) != before[i]) {
+                    changed = true;
+                }
+            }
+            Numeric.Require(changed, "Local update was a no-op");
+            for (int other = 0; other < TransitionSpace.OperationCount; other = other + 1) {
+                if (other != operation) {
+                    for (int i = 0; i < 3; i = i + 1) {
+                        Numeric.Require(model.Predict(-0.6 + 0.6 * (double)i, other) == predictions[other * 3 + i], "Local update changed another prediction");
+                    }
+                }
+            }
+        }
+    }
+
+    public static void QuadraticCheck() {
+        QuadraticBaseline model = new QuadraticBaseline();
+        Numeric.Require(model.Predict(0.3, 0) == 0.3, "Unobserved quadratic baseline must use identity");
+        for (int operation = 0; operation < TransitionSpace.OperationCount; operation = operation + 1) {
+            for (int i = 0; i < 9; i = i + 1) {
+                double input = -1.0 + 0.25 * (double)i;
+                model.Observe(input, operation, 0.2 * input * input - 0.3 * input + 0.1 * (double)operation);
+            }
+            double input = 0.375;
+            double expected = 0.2 * input * input - 0.3 * input + 0.1 * (double)operation;
+            Numeric.Require(Math.Abs(model.Predict(input, operation) - expected) < 1e-12, "Quadratic statistics failed known polynomial");
+        }
+        Numeric.Require(model.NumericPayloadBytes() == 240, "Quadratic payload accounting mismatch");
+        QuadraticBaseline singular = new QuadraticBaseline();
+        for (int i = 0; i < 4; i = i + 1) {
+            singular.Observe(0.2, 0, 0.1);
+        }
+        Numeric.Require(singular.Predict(0.3, 0) == 0.3, "Rank-deficient quadratic baseline must use identity");
+    }
+
+    public static void CommandCheck() {
+        CommandSequence first = CommandSequence.Parse("start 0.375 | 0 | 2 | 1");
+        CommandSequence second = CommandSequence.Parse("ops 0,2,1 @ 0.375");
+        Numeric.Require(first.input == second.input && first.operations.Length == second.operations.Length, "Command grammars disagree");
+        for (int i = 0; i < first.operations.Length; i = i + 1) {
+            Numeric.Require(first.operations[i] == second.operations[i], "Command operation order changed");
+        }
+        CommandSequence changed = CommandSequence.Parse("ops 1,2,0 @ 0.375");
+        Numeric.Require(changed.operations[0] != first.operations[0], "Condition change was ignored");
+        bool rejected = false;
+        try {
+            CommandSequence.Parse("ops 0,4 @ 0.3");
+        } catch (ArgumentException error) {
+            // The protocol rejects operations outside its declared vocabulary.
+            rejected = true;
+        }
+        Numeric.Require(rejected, "Invalid operation accepted");
+    }
+
+    private static void GuardedRecordCheck() {
+        int valueSlot = RecordMethod.FirstSlot;
+        int divisorSlot = valueSlot + 1;
+        int op = RecordMethod.OperatorBase;
+        RecordMethod method = RecordMethod.FromPostfix(new int[]{ RecordMethod.Integer, RecordMethod.Integer },
+        new int[]{ valueSlot, divisorSlot, op + RecordMethod.Divide }, new int[]{ valueSlot, divisorSlot, op + RecordMethod.Modulo },
+        true, new int[]{ divisorSlot, 0, op + 1 });
+        Numeric.Require(method.Version() == RecordMethod.GuardedVersion, "Record filter did not prove the divisor safe");
+        int[] binding = new int[]{ 0, 1 };
+        long[] stack = new long[RecordMethod.MaxPredicate];
+        int[] valid = new int[]{ 7, 3 };
+        Numeric.Require(method.GroupKey(valid, binding, stack) == 2L && method.SumValue(valid, binding, stack) == 1L, "Guarded record aggregate differs");
+        int[] excluded = new int[]{ 7, 0 };
+        bool rejectedKey = false;
+        bool rejectedSum = false;
+        try { method.GroupKey(excluded, binding, stack); }
+        catch (ArgumentException error) { rejectedKey = true; }
+        try { method.SumValue(excluded, binding, stack); }
+        catch (ArgumentException error) { rejectedSum = true; }
+        Numeric.Require(rejectedKey && rejectedSum, "Record aggregates evaluated an excluded row");
+    }
+
+    public static JsonValue Run(ExperimentConfig config, string outputPath) {
+        SelfTests.GuardedRecordCheck();
+        RuleWorld world = new RuleWorld(config.task);
+        world.CheckDisjointGrids();
+        SelfTests.CommandCheck();
+        double gradientError = SelfTests.GradientCheck(new TransitionCell(config.hiddenSize, 17), false, config.gradientTolerance);
+        JsonValue replay = SelfTests.ReplayCheck();
+        SelfTests.LearningCheck(config);
+        JsonValue activeSampling = ActiveSamplingChecks.Run();
+        JsonValue activeSamplingPassed = activeSampling.Get("passed");
+        Numeric.Require(activeSamplingPassed != null && activeSamplingPassed.IsBool() && activeSamplingPassed.AsBool(false), "Active sampling self-tests failed");
+        JsonValue knowledgeRevision = KnowledgeRevisionChecks.Run();
+        JsonValue knowledgeRevisionPassed = knowledgeRevision.Get("passed");
+        Numeric.Require(knowledgeRevisionPassed != null && knowledgeRevisionPassed.IsBool() && knowledgeRevisionPassed.AsBool(false), "Knowledge revision self-tests failed");
+        JsonValue programLearning = ProgramLearningChecks.Run();
+        JsonValue programLearningPassed = programLearning.Get("passed");
+        Numeric.Require(programLearningPassed != null && programLearningPassed.IsBool() && programLearningPassed.AsBool(false), "Program learning self-tests failed");
+        JsonValue requirementLearning = RequirementChecks.Run();
+        JsonValue requirementLearningPassed = requirementLearning.Get("passed");
+        Numeric.Require(requirementLearningPassed != null && requirementLearningPassed.IsBool() && requirementLearningPassed.AsBool(false), "Requirement learning self-tests failed");
+        JsonValue requirementInduction = RequirementInductionChecks.Run();
+        JsonValue requirementInductionPassed = requirementInduction.Get("passed");
+        Numeric.Require(requirementInductionPassed != null && requirementInductionPassed.IsBool() && requirementInductionPassed.AsBool(false), "Requirement induction self-tests failed");
+        JsonValue methodLearning = RequirementMethodChecks.Run();
+        JsonValue methodLearningPassed = methodLearning.Get("passed");
+        Numeric.Require(methodLearningPassed != null && methodLearningPassed.IsBool() && methodLearningPassed.AsBool(false), "Requirement method learning self-tests failed");
+        JsonValue result = JsonValue.NewObject();
+        result.PutInt("schemaVersion", 1);
+        result.PutBool("passed", true);
+        result.PutDouble("maximumNormalizedGradientError", gradientError);
+        result.Put("replay", replay);
+        result.Put("activeSampling", activeSampling);
+        result.Put("knowledgeRevision", knowledgeRevision);
+        result.Put("programLearning", programLearning);
+        result.Put("requirementLearning", requirementLearning);
+        result.Put("requirementInduction", requirementInduction);
+        result.Put("methodLearning", methodLearning);
+        result.Put("listLearning", ListLearningChecks.Run());
+        result.PutBool("gridDisjoint", true);
+        result.PutBool("localLossReduced", true);
+        if (config.Extended()) {
+            double localGradientError = SelfTests.GradientCheck(new LocalTransitionCell(config.localHiddenSize, 17), true, config.gradientTolerance);
+            SelfTests.LocalIsolationCheck(config);
+            SelfTests.QuadraticCheck();
+            result.PutDouble("maximumLocalNormalizedGradientError", localGradientError);
+            result.PutBool("localModulesIsolated", true);
+            result.PutBool("quadraticBaselineChecked", true);
+        }
+        if (config.Diagnostics()) {
+            double squareGradientError = OptimizationChecks.SquareGradientCheck(config);
+            OptimizationChecks.ModuleIsolationCheck(config);
+            JsonValue optimizerTrace = OptimizationChecks.AdaGradCheck(config);
+            result.PutDouble("maximumSquareNormalizedGradientError", squareGradientError);
+            result.PutBool("squareModulesIsolated", true);
+            result.PutBool("adagradChecked", true);
+            result.Put("optimizerTrace", optimizerTrace);
+        }
+        if (config.Selection()) {
+            JsonValue featureSelectionTrace = FeatureSelectionChecks.Run(config);
+            result.PutBool("featureSelectionChecked", true);
+            result.Put("featureSelectionTrace", featureSelectionTrace);
+        }
+        if (config.Expansion()) {
+            JsonValue featureExpansionTrace = FeatureExpansionChecks.Run(config);
+            result.PutBool("featureExpansionChecked", true);
+            result.Put("featureExpansionTrace", featureExpansionTrace);
+        }
+        File.WriteAllText(outputPath, result.ToJson());
+        return result;
+    }
+}

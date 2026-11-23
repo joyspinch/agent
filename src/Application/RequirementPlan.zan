@@ -1,0 +1,33 @@
+using System;
+using Growth.Core;
+
+namespace Growth.Application;
+
+public class RequirementPlan {
+    public int schemaVersion;
+    public string host;
+    public int port;
+    public string path;
+    public string model;
+    public int timeoutMs;
+    public string apiKeyEnvironment;
+    public string curriculumPath;
+
+    public void Validate() {
+        Numeric.Require(this.schemaVersion == 1, "Unsupported requirement learning config schema");
+        Numeric.Require(this.host != null && this.host.Length > 0, "Missing coach host");
+        for (int i = 0; i < this.host.Length; i = i + 1) {
+            int c = this.host[i] & 255;
+            Numeric.Require(c > 32 && c < 127 && c != 47 && c != 92 && c != 64, "Invalid coach host");
+        }
+        Numeric.Require(this.port >= 1 && this.port <= 65535, "Invalid coach port");
+        Numeric.Require(this.path != null && this.path.StartsWith("/"), "Coach path must start with /");
+        for (int i = 0; i < this.path.Length; i = i + 1) {
+            int c = this.path[i] & 255;
+            Numeric.Require(c > 32 && c < 127, "Invalid coach request path");
+        }
+        Numeric.Require(this.model != null && this.model.Trim().Length > 0, "Missing coach model");
+        Numeric.Require(this.timeoutMs > 0, "Coach timeoutMs must be positive");
+        Numeric.Require(this.apiKeyEnvironment != null && this.curriculumPath != null, "Missing requirement learning paths");
+    }
+}

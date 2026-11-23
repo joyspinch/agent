@@ -1,0 +1,84 @@
+using System;
+using System.Json;
+using Growth.Core;
+using Growth.Application;
+using Growth.Training;
+
+namespace Growth.Verification;
+
+public class ListLearningChecks {
+    private const string Requirement = "Given a list of integers. Remove duplicates in original order. Keep values at least zero. Return the ordered list. Limit input to 128 items. Use Zan. ";
+
+    public static JsonValue Run() {
+        int[] values = new int[] {1023, -1024, 31, 0, 31, 1023, -993, 32};
+        ListKnowledge initial = ListKnowledge.Initial();
+        ListPolicyTraining trained = ListPolicyTrainer.Train(initial);
+        Numeric.Require(trained.passed && trained.probes == 6 && trained.validationCases == 6, "List training budget or validation failed");
+        ListKnowledge learned = trained.candidate;
+        int[] choices = learned.Choices();
+        choices[1] = 0;
+        Numeric.Require(learned.Version() == 1 && learned.Choice(0) == 0 && learned.Choice(1) == 1 && learned.Choice(2) == 1,
+        "List policy or defensive snapshot failed");
+        string sufficient = ListLearningChecks.Requirement + "Allow 256 workspace bytes";
+        ListSolutionResult baseline = ListSolver.Solve(initial, sufficient, values);
+        ListSolutionResult revised = ListSolver.Solve(learned, sufficient, values);
+        ListSolutionResult limited = ListSolver.Solve(learned, ListLearningChecks.Requirement + "Allow 255 workspace bytes", values);
+        Numeric.Require(baseline.status == 0 && baseline.version == 0 && baseline.plan.Algorithm() == 0 &&
+        revised.status == 0 && revised.version == 1 && revised.plan.Algorithm() == 1 && limited.plan.Algorithm() == 0,
+        "List plan selection failed");
+        int[] expected = new int[] {1023, 31, 0, 32};
+        Numeric.Require(baseline.execution.count == expected.Length && revised.execution.count == expected.Length,
+        "List results disagree in size");
+        for (int i = 0; i < expected.Length; i = i + 1) {
+            Numeric.Require(baseline.execution.items[i] == expected[i] && revised.execution.items[i] == expected[i],
+            "List results disagree in value or order");
+        }
+        ListSolutionResult missing = ListSolver.Solve(learned, ListLearningChecks.Requirement, values);
+        ListSolutionResult conflict = ListSolver.Solve(learned, sufficient + ". Keep all values", values);
+        Numeric.Require(missing.status == 1 && conflict.status == 2 && missing.plan == null && conflict.execution == null,
+        "List requirement rejection failed");
+        bool rejected = false;
+        try { ListSolver.Solve(learned, sufficient, new int[] {0, -1025}); }
+        catch (ArgumentException error) { rejected = true; }
+        Numeric.Require(rejected, "List execution accepted an out-of-domain filtered value");
+        ListLearningChecks.CheckFrequency(initial);
+        JsonValue result = JsonValue.NewObject();
+        result.PutBool("passed", true);
+        result.PutBool("workspaceFallbackChecked", true);
+        result.PutBool("requirementRejectionChecked", true);
+        result.PutBool("integerDomainChecked", true);
+        result.PutBool("snapshotIsolationChecked", true);
+        result.PutBool("frequencyChecked", true);
+        return result;
+    }
+
+    private static void CheckFrequency(ListKnowledge knowledge) {
+        const string request = "Input is an integer list. Keep values that occur exactly once. Return the list. At most 64 input items. Use Python. ";
+        int[] values = new int[] {2, 2, 3};
+        ListSolutionResult scan = ListSolver.Solve(knowledge, request + "Allow 0 workspace bytes.", values);
+        ListSolutionResult table = ListSolver.Solve(knowledge, request + "Allow 2048 workspace bytes.", values);
+        Numeric.Require(scan.status == 0 && table.status == 0 && scan.execution.count == 1 && table.execution.count == 1,
+        "List frequency count failed");
+        Numeric.Require(scan.execution.workspaceBytes == 0 && table.execution.workspaceBytes == ListFrequencyPlan.TableBytes,
+        "List frequency plan exceeded its workspace contract");
+        Numeric.Require(scan.execution.items[0] == 3 && table.execution.items[0] == 3,
+        "List frequency selection retained a repeated value");
+        const string occurrence = "Input is an integer list. Keep the second occurrence of each value. Return the list. At most 66 input items. Use Zan. ";
+        int[] repeated = new int[] {8, 4, 4, 8, 8};
+        ListSolutionResult ordered = ListSolver.Solve(knowledge, occurrence + "Allow 2048 workspace bytes.", repeated);
+        Numeric.Require(ordered.status == 0 && ordered.plan.Frequency().IsPrefix() && ordered.plan.Frequency().UsesTable(),
+        "List occurrence plan failed");
+        Numeric.Require(ordered.execution.count == 2 && ordered.execution.items[0] == 4 && ordered.execution.items[1] == 8,
+        "List occurrence selection lost second-position order");
+
+        ListFrequency interval = new ListFrequency(2, 3, ListCountScope.Prefix);
+        ListRequirement combined = new ListRequirement(0, 0, 66, 2048, 1, ListRequirement.FirstOccurrence, interval);
+        ListSolutionResult both = ListSolver.Solve(knowledge, combined, new int[] {8, 4, 4, 8, 8, 4, 8});
+        int[] expected = new int[] {4, 8, 8, 4};
+        Numeric.Require(both.status == 0 && both.plan.Frequency().UsesTable() && both.execution.count == expected.Length,
+        "List occurrence interval plan failed");
+        for (int i = 0; i < expected.Length; i = i + 1) {
+            Numeric.Require(both.execution.items[i] == expected[i], "List occurrence interval lost input order");
+        }
+    }
+}

@@ -1,0 +1,272 @@
+using System;
+using System.IO;
+using System.Json;
+using System.Net.External;
+using System.Net.Http;
+using System.Net.Http.Client;
+using Growth.Core;
+using Growth.Application;
+
+namespace Growth.Infrastructure;
+
+public class RequirementCoach {
+    private static string Instructions() {
+        return "Create one supervised teaching course for a bounded typed compositional grammar student. "
+        + "You supply explicit grammar rules and demonstrations; this is supervised rule acquisition, not discovery or induction of a grammar. "
+        + "Return only a JSON object with exactly schemaVersion:1 and lessons:[...]. "
+        + "There must be exactly 40 lessons, each with exactly rule and examples. "
+        + "Each rule has exactly pattern:string, action:integer, type:integer, slots:integer[], left:integer, right:integer. "
+        + "Each examples array contains exactly two objects, each with exactly inputs:[ProgramValue,...] and expected:ProgramValue. "
+        + "ProgramValue is exactly {type:0,scalar:<integer>} for an integer or {type:1,items:[<integers>]} for a list. "
+        + "Every integer, including intermediate results and expected values, must be in -1000000..1000000; lists have at most 64 items. "
+        + "Use compact JSON without indentation to fit the complete course in one response. "
+        + "Use small distinct demonstration integers from -9 to 9 and lists of zero to four such items, with negatives, zero and positives where useful. "
+        + "Grammar type and slot type 0 mean integer; 1 means integer list. slots lists capture types in placeholder order. "
+        + "A pattern contains only lowercase ASCII words a through z, single spaces, and independent placeholder tokens {0} and {1}. "
+        + "Patterns have at most 24 tokens and at least one literal word. Each slot placeholder occurs exactly once, in numeric order. "
+        + "No placeholders are allowed if slots is empty. One slot uses {0}; two slots use {0} then {1}. "
+        + "There are no cycles, references to other rule IDs, constant leaves, or actions beyond the ones listed here. "
+        + "Unary rules have slots with one item, left:0 and right:-1. Binary rules have two integer slots and different left/right indexes. "
+        + "There must be exactly two rules per primitive action 0 through 14: one exact canonical pattern specified below and one different English paraphrase that you choose. "
+        + "The two patterns for the same action must differ after case and whitespace normalization. "
+        + "Canonical primitive rules (action; output type; slots; left; right; pattern) are: "
+        + "0;0;[0];0;-1;negate {0}. "
+        + "1;0;[0];0;-1;absolute value of {0}. "
+        + "2;0;[0];0;-1;square of {0}. "
+        + "3;0;[0,0];0;1;add {0} and {1}. "
+        + "4;0;[0,0];1;0;subtract {0} from {1}. "
+        + "5;0;[0,0];0;1;multiply {0} and {1}. "
+        + "6;0;[0,0];0;1;minimum of {0} and {1}. "
+        + "7;0;[0,0];0;1;maximum of {0} and {1}. "
+        + "8;1;[1];0;-1;negate {0}. "
+        + "9;1;[1];0;-1;absolute value of {0}. "
+        + "10;1;[1];0;-1;square of {0}. "
+        + "11;1;[1];0;-1;positive items of {0}. "
+        + "12;1;[1];0;-1;nonnegative items of {0}. "
+        + "13;0;[1];0;-1;sum of {0}. "
+        + "14;0;[1];0;-1;count of {0}. "
+        + "The period ending each table entry is punctuation in this instruction, not part of its canonical pattern. "
+        + "All second primitive patterns have the same action, output type, slot types and operand order as their canonical rule; choose words matching that order. "
+        + "Each non-leaf demonstration inputs array contains exactly one value per capture slot in slot order. "
+        + "For binary rules compute expected using inputs[left] as the first operand and inputs[right] as the second. "
+        + "In particular subtract {0} from {1} computes inputs[1] minus inputs[0]. "
+        + "Primitive meanings: 0 integer negate; 1 integer absolute value; 2 integer square; 3 integer add; 4 integer subtract; "
+        + "5 integer multiply; 6 integer minimum; 7 integer maximum; 8 negate each list item; 9 absolute value of each list item; "
+        + "10 square each list item; 11 keep strictly positive list items; 12 keep nonnegative list items; "
+        + "13 sum of list items (empty sum is zero); 14 number of list items. List order is preserved. "
+        + "Also include exactly two leaf rules each for action -1 (x), -2 (y), and -3 (values): six leaf rules total. "
+        + "Their canonical patterns are exactly x, y, values respectively; choose one second English pattern for each. "
+        + "Leaf x and y have type:0; leaf values has type:1. Every leaf has slots:[],left:-1,right:-1. "
+        + "LEAF DEMONSTRATION EXCEPTION: although leaf slots is empty, every leaf example inputs must be exactly [xValue,yValue,valuesValue] "
+        + "where xValue and yValue are type:0 and valuesValue is type:1. "
+        + "Expected must equal inputs[0] for action -1, inputs[1] for action -2, inputs[2] for action -3, including all list items in order. "
+        + "Leaf inputs must not be empty, and an arbitrary output of the right type is invalid. "
+        + "Finally include exactly four identity rules action:-4: patterns return {0} and compute {0}, each once for type:0,slots:[0] "
+        + "and once for type:1,slots:[1]. All identity rules have left:0,right:-1; expected exactly equals inputs[0]. "
+        + "Patterns may be overloaded across different types, as with integer/list negate and identity; never repeat an identical rule. "
+        + "Do not include code, graphs, evaluation requests, markdown, reasoning, extra fields, or action numbers inside pattern words. "
+        + "Produce all 40 lessons and 80 checked demonstrations now in one response.";
+    }
+
+    private static string ExampleInstructions() {
+        return "Create one input-output teaching course for a bounded typed compositional grammar student. "
+        + "The student must infer a fixed primitive and its operand binding from the examples. "
+        + "Return only a compact JSON object with exactly schemaVersion:2 and lessons:[...]. "
+        + "There must be exactly 40 lessons and exactly four examples per lesson. "
+        + "Each lesson has exactly pattern:string,type:integer,slots:integer[],examples:[...]. "
+        + "Each example has exactly inputs:[ProgramValue,...] and expected:ProgramValue. "
+        + "Do not output rule, action, left, right, primitive identifiers, binding labels, code, graphs, evaluation requests, markdown, reasoning, or extra fields. "
+        + "ProgramValue is exactly {type:0,scalar:<integer>} for an integer or {type:1,items:[<integers>]} for a list. "
+        + "Every integer, including intermediate and expected values, must be in -1000000..1000000; lists have at most 64 items. "
+        + "Type and slot type 0 mean integer; 1 means integer list. slots lists capture types in placeholder order. "
+        + "Patterns must already be normalized: lowercase ASCII words a through z, single spaces, no leading or trailing spaces, "
+        + "and independent placeholder tokens {0} and {1}. At most 24 tokens and at least one literal word. "
+        + "A pattern with no slots has no placeholders. A one-slot pattern uses {0} exactly once. "
+        + "A two-slot pattern uses {0} then {1}, each exactly once. There are no constants, cycles, or rule references. "
+        + "For each primitive meaning below provide its exact canonical pattern and one different English paraphrase: 30 lessons total. "
+        + "The paraphrase has the same output type, slot types, and operand meaning as its canonical pattern. "
+        + "Integer negation; type:0; slots:[0]; pattern negate {0}. "
+        + "Integer absolute value; type:0; slots:[0]; pattern absolute value of {0}. "
+        + "Integer square; type:0; slots:[0]; pattern square of {0}. "
+        + "Integer addition; type:0; slots:[0,0]; pattern add {0} and {1}. "
+        + "Integer subtraction; type:0; slots:[0,0]; pattern subtract {0} from {1}. "
+        + "Integer multiplication; type:0; slots:[0,0]; pattern multiply {0} and {1}. "
+        + "Integer minimum; type:0; slots:[0,0]; pattern minimum of {0} and {1}. "
+        + "Integer maximum; type:0; slots:[0,0]; pattern maximum of {0} and {1}. "
+        + "Negate every list item; type:1; slots:[1]; pattern negate {0}. "
+        + "Absolute value of every list item; type:1; slots:[1]; pattern absolute value of {0}. "
+        + "Square every list item; type:1; slots:[1]; pattern square of {0}. "
+        + "Keep strictly positive list items; type:1; slots:[1]; pattern positive items of {0}. "
+        + "Keep nonnegative list items; type:1; slots:[1]; pattern nonnegative items of {0}. "
+        + "Sum list items, with empty sum zero; type:0; slots:[1]; pattern sum of {0}. "
+        + "Count list items; type:0; slots:[1]; pattern count of {0}. "
+        + "The periods ending these entries are instruction punctuation, not part of a pattern. List order is preserved. "
+        + "Every non-leaf example inputs contains one value per capture slot in slot order. "
+        + "In particular subtract {0} from {1} means the second input minus the first input. "
+        + "Also provide six leaf lessons: canonical patterns x, y, values plus one different English paraphrase each. "
+        + "Leaf x and y have type:0; values has type:1; all leaves have slots:[]. "
+        + "Every leaf example inputs must be exactly [xValue,yValue,valuesValue], with types integer,integer,list. "
+        + "The expected leaf value must equal the named environment value, including every list item in order. "
+        + "Finally provide four identity lessons: return {0} and compute {0}, each once for type:0,slots:[0] "
+        + "and once for type:1,slots:[1]. Each expected value equals its one input. "
+        + "Identical surfaces across different types are permitted; never repeat the same pattern, output type and slot types. "
+        + "Choose four distinct, discriminating examples per lesson using small integers from -9 to 9. "
+        + "Integer examples must include negative, zero and positive values; avoid values making distinct meanings agree. "
+        + "For binary lessons use unequal, non-symmetric operand pairs with negatives, zero and positives; avoid only equal or opposite pairs. "
+        + "For list lessons include mixed negative/zero/positive items, varied lengths and an empty list across the four examples. "
+        + "Include a mixed-sign list containing zero so strict-positive and nonnegative filters differ, "
+        + "and negative items with magnitude above one so negation, absolute value and square differ. "
+        + "For leaf environments vary x, y and values; x and y must differ. "
+        + "Use only the described teaching scope. Do not include held-out task texts or source code. "
+        + "Produce all 40 lessons and 160 input-output examples in one compact JSON response now.";
+    }
+
+    private static JsonValue Request(RequirementPlan plan, string instructions, int maxTokens) {
+        JsonValue root = JsonValue.NewObject();
+        root.PutStr("model", plan.model);
+        root.PutBool("stream", false);
+        root.PutInt("temperature", 0);
+        root.PutInt("max_tokens", maxTokens);
+        JsonValue format = JsonValue.NewObject();
+        format.PutStr("type", "text");
+        root.Put("response_format", format);
+        JsonValue template = JsonValue.NewObject();
+        template.PutBool("enable_thinking", false);
+        root.Put("chat_template_kwargs", template);
+        JsonValue messages = JsonValue.NewArray();
+        JsonValue system = JsonValue.NewObject();
+        system.PutStr("role", "system");
+        system.PutStr("content", "Return only the requested course JSON object. Do not output reasoning, thinking, markdown, or code.");
+        messages.Append(system);
+        JsonValue message = JsonValue.NewObject();
+        message.PutStr("role", "user");
+        message.PutStr("content", instructions);
+        messages.Append(message);
+        root.Put("messages", messages);
+        return root;
+    }
+
+    private static void SaveResponseMeta(string path, int statusCode, int timeoutMs, bool timedOut, string error) {
+        JsonValue root = JsonValue.NewObject();
+        root.PutInt("schemaVersion", 1);
+        root.PutInt("statusCode", statusCode);
+        root.PutInt("timeoutMs", timeoutMs);
+        root.PutBool("timedOut", timedOut);
+        root.PutStr("error", error);
+        RequirementFile.WriteNew(path, root.ToJson());
+    }
+
+    private static string ResponseContent(string body) {
+        JsonValue root = JsonValue.Parse(body);
+        Numeric.Require(root.IsObject(), "Coach response must be a JSON object");
+        JsonValue choices = JsonFields.Array(root, "choices", 1);
+        JsonValue choice = choices.At(0);
+        Numeric.Require(choice != null && choice.IsObject(), "Invalid coach choice");
+        JsonValue finish = JsonFields.Field(choice, "finish_reason");
+        Numeric.Require(finish.IsString() && finish.AsString("") == "stop", "Coach response did not finish normally");
+        JsonValue message = JsonFields.Field(choice, "message");
+        Numeric.Require(message.IsObject(), "Invalid coach message");
+        JsonValue content = JsonFields.Field(message, "content");
+        Numeric.Require(content.IsString(), "Coach message content must be JSON text");
+        return content.AsString("");
+    }
+
+    public static async RequirementLesson[] Fetch(RequirementPlan plan, string directory) {
+        Numeric.Require(plan != null, "Missing requirement learning plan");
+        plan.Validate();
+        Numeric.Require(Directory.Exists(directory), "Runner must prepare the requirement learning output directory");
+        string coursePath = Path.Combine(directory, "course.json");
+        RequirementFile.AssertNewFile(coursePath);
+        if (plan.curriculumPath.Length > 0) {
+            RequirementLesson[] lessons = RequirementFile.LoadCourse(plan.curriculumPath);
+            RequirementFile.SaveCourse(coursePath, lessons);
+            return lessons;
+        }
+
+        string content = await RequirementCoach.FetchText(plan, directory, RequirementCoach.Instructions(), 12000);
+        RequirementLesson[] course = RequirementFile.ParseCourse(content);
+        RequirementFile.SaveCourse(coursePath, course);
+        return course;
+    }
+
+    public static async RequirementExampleLesson[] FetchExamples(RequirementPlan plan, string directory) {
+        Numeric.Require(plan != null, "Missing requirement induction plan");
+        plan.Validate();
+        Numeric.Require(Directory.Exists(directory), "Runner must prepare the requirement induction output directory");
+        string rawPath = Path.Combine(directory, "course-raw.json");
+        string coursePath = Path.Combine(directory, "course.json");
+        RequirementFile.AssertNewFile(rawPath);
+        RequirementFile.AssertNewFile(coursePath);
+        string content;
+        if (plan.curriculumPath.Length > 0) {
+            content = File.ReadAllText(plan.curriculumPath);
+        } else {
+            content = await RequirementCoach.FetchText(plan, directory, RequirementCoach.ExampleInstructions(), 16000);
+        }
+        // Keep the exact course text even when parsing or inference rejects it.
+        RequirementFile.WriteNew(rawPath, content);
+        RequirementExampleLesson[] lessons = RequirementFile.ParseExampleCourse(content);
+        RequirementFile.SaveExampleCourse(coursePath, lessons);
+        return lessons;
+    }
+
+    internal static void RequireBoundedTransport(RequirementPlan plan, string transport) {
+        Numeric.Require(plan.curriculumPath == "" && plan.timeoutMs <= 30000, "Learning coach requires a network plan with timeoutMs up to 30000");
+        Numeric.Require(transport == "https" || (transport == "loopback-http" && plan.host == "127.0.0.1"
+        && plan.apiKeyEnvironment == ""), "Learning coach requires HTTPS or credential-free HTTP to 127.0.0.1");
+        Numeric.Require(!plan.path.StartsWith("//") && plan.path.IndexOf("\\") < 0 && plan.path.IndexOf("#") < 0,
+        "Learning coach requires an origin-relative path");
+    }
+
+    internal static async string FetchText(RequirementPlan plan, string directory, string instructions, int maxTokens,
+    string transport = "") {
+        bool bounded = transport != "";
+        if (bounded) { RequirementCoach.RequireBoundedTransport(plan, transport); }
+        string requestPath = Path.Combine(directory, "request.json");
+        string responsePath = Path.Combine(directory, "response.json");
+        string metaPath = Path.Combine(directory, "response-meta.json");
+        RequirementFile.AssertNewFile(requestPath);
+        RequirementFile.AssertNewFile(responsePath);
+        RequirementFile.AssertNewFile(metaPath);
+        string request = RequirementCoach.Request(plan, instructions, maxTokens).ToJson();
+        RequirementFile.WriteNew(requestPath, request);
+        HttpClient client = new HttpClient(plan.host, plan.port);
+        client.SetTimeout(plan.timeoutMs);
+        client.SetHeader("Content-Type", "application/json");
+        client.SetHeader("Accept", "application/json");
+        try {
+            if (bounded) {
+                ExternalCallPolicy policy = ExternalCallPolicy.Default().TotalTimeout(plan.timeoutMs)
+                .RequestLimit(4096).ResponseLimit(16384).Redirects(0).RetryAttempts(0);
+                if (transport == "https") { client.UseTls(); }
+                else { policy.AllowLocalHttp(); }
+                client.SetCallPolicy(policy);
+            }
+            if (plan.apiKeyEnvironment.Length > 0) {
+                string token = Environment.GetEnvironmentVariable(plan.apiKeyEnvironment).Trim();
+                Numeric.Require(token.Length > 0, "Configured coach API key environment variable is empty");
+                Numeric.Require(token.IndexOf("\r") < 0 && token.IndexOf("\n") < 0, "Invalid coach API key header");
+                client.SetBearerToken(token);
+            }
+            HttpResponse response;
+            try {
+                // One teacher request, including rejected courses; no retry policy is enabled.
+                response = await client.SendAsync("POST", plan.path, request);
+            } catch (HttpRequestException error) {
+                RequirementCoach.SaveResponseMeta(metaPath, 0, plan.timeoutMs,
+                error.Message.IndexOf("timed out") >= 0, bounded ? "Coach transport failed" : error.Message);
+                if (bounded) { throw new InvalidOperationException("Coach transport failed; see response-meta.json"); }
+                throw error;
+            }
+            if (!bounded) { RequirementFile.WriteNew(responsePath, response.body); }
+            RequirementCoach.SaveResponseMeta(metaPath, response.statusCode, plan.timeoutMs, false, "");
+            Numeric.Require(response.statusCode >= 200 && response.statusCode < 300,
+            "Coach returned HTTP " + Convert.ToString(response.statusCode));
+            if (!bounded) { return RequirementCoach.ResponseContent(response.body); }
+            try { return RequirementCoach.ResponseContent(response.body); }
+            catch (Exception) { throw new InvalidOperationException("Invalid coach response envelope"); }
+        } finally {
+            client.Dispose();
+        }
+    }
+}

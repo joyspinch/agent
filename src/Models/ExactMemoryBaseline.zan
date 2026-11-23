@@ -1,0 +1,30 @@
+using System.Collections.Generic;
+using Growth.Core;
+
+namespace Growth.Models;
+
+public class ExactMemoryBaseline : ITransitionPredictor {
+    private List<Sample> samples;
+    private int queries;
+    private int hits;
+
+    public ExactMemoryBaseline(List<Sample> samples) {
+        this.samples = samples;
+    }
+
+    public int Queries() { return this.queries; }
+    public int Hits() { return this.hits; }
+
+    public double Predict(double input, int operation) {
+        TransitionSpace.CheckInput(input, operation);
+        this.queries = this.queries + 1;
+        for (int i = 0; i < this.samples.Count; i = i + 1) {
+            Sample sample = this.samples[i];
+            if (sample.operation == operation && sample.input == input) {
+                this.hits = this.hits + 1;
+                return sample.target;
+            }
+        }
+        return input;
+    }
+}

@@ -1,0 +1,27 @@
+using Growth.Core;
+
+namespace Growth.Evaluation;
+
+public class SelectivePredictionTrace {
+    public double input;
+    public int[] operations;
+    public double[] expected;
+    public double[] predicted;
+    public int acceptedSteps;
+    // 0 = complete, 1 = pending, 2 = rejected, 3 = outside input domain.
+    public int refusalReason;
+
+    public SelectivePredictionTrace(double input, int[] operations) {
+        Numeric.Require(Numeric.IsFinite(input), "Prediction input must be finite");
+        Numeric.Require(operations != null && operations.Length > 0, "Prediction requires at least one operation");
+        this.input = input;
+        this.operations = new int[operations.Length];
+        this.expected = new double[operations.Length];
+        // Only the accepted prefix is numeric output; serializers must emit null for the remaining slots.
+        this.predicted = new double[operations.Length];
+        for (int step = 0; step < operations.Length; step = step + 1) {
+            TransitionSpace.CheckInput(input, operations[step]);
+            this.operations[step] = operations[step];
+        }
+    }
+}

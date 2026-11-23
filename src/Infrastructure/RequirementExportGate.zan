@@ -1,0 +1,47 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using Growth.Core;
+
+namespace Growth.Infrastructure;
+
+internal class RequirementExportGate {
+    private string python;
+    private string verifier;
+
+    public RequirementExportGate(string python, string verifier) {
+        Numeric.Require(Path.IsPathRooted(python) && File.Exists(python), "Pass an absolute path to a trusted Python executable");
+        Numeric.Require(Path.IsPathRooted(verifier) && File.Exists(verifier), "Pass an absolute path to the trusted export verifier");
+        this.python = python;
+        this.verifier = verifier;
+    }
+
+    public void Verify(string pending, string digest, RequirementExtensionCases extension = null) {
+        List<string> arguments = new List<string>();
+        arguments.Add("-I");
+        arguments.Add("-B");
+        arguments.Add(this.verifier);
+        arguments.Add(Environment.ProcessPath);
+        arguments.Add(pending);
+        arguments.Add(digest);
+        string expected = "REQUIREMENT-EXPORT-V1 " + digest + " tasks=66 cases=424";
+        int timeout = 120000;
+        if (extension != null) {
+            arguments.Add("--extension");
+            arguments.Add(extension.parentDigest);
+            arguments.Add(extension.priorPath);
+            arguments.Add(extension.priorDigest);
+            arguments.Add(extension.path);
+            arguments.Add(extension.digest);
+            expected = "REQUIREMENT-EXTENSION-EXPORT-V1 " + digest + " parent=" + extension.parentDigest
+            + " prior=" + extension.priorDigest + " acceptance=" + extension.digest
+            + " tasks=" + Convert.ToString(66 + extension.TaskCount()) + " cases=" + Convert.ToString(424 + extension.BehaviorCount());
+            timeout = 240000;
+        }
+        ProcessResult result = Process.CaptureSafe(this.python, arguments, timeout);
+        string receipt = result.Text().Trim();
+        Numeric.Require(result.Ok(), "Independent export verification failed (exit " + Convert.ToString(result.ExitCode()) + "): " + receipt);
+        Numeric.Require(receipt == expected, "Independent export verifier returned an invalid receipt");
+    }
+}

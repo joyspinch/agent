@@ -1,0 +1,161 @@
+using System;
+using System.Collections.Generic;
+using System.Json;
+using Growth.Application;
+using Growth.Core;
+
+namespace Growth.Infrastructure;
+
+internal class TaskLearningTopic {
+    public string pattern;
+    public int type;
+    public int[] slots;
+    public bool autonomous;
+    public JsonValue acceptance;
+    public TaskLearningGoal[] holdout;
+    public TaskLearningRetrieval retrieval;
+
+    public TaskLearningTopic(JsonValue topic) {
+        Numeric.Require(topic != null && topic.IsObject(), "Expected a learning topic object");
+        JsonValue source = topic.Get("retrieval");
+        this.autonomous = topic.Get("pattern") == null && topic.Get("type") == null && topic.Get("slots") == null;
+        if (this.autonomous) {
+            RequirementFile.Fields(topic, "|acceptance|holdout|retrieval|", source == null ? 2 : 3);
+            this.pattern = "";
+            this.type = -1;
+            this.slots = null;
+        } else {
+            bool hasSlots = topic.Get("slots") != null;
+            RequirementFile.Fields(topic, "|pattern|type|slots|acceptance|holdout|retrieval|",
+            (source == null ? 4 : 5) + (hasSlots ? 1 : 0));
+            int[] declaredSlots = hasSlots ? RequirementFile.ReadSlots(topic) : new int[]{ 1 };
+            this.Bind(RequirementFile.Text(topic, "pattern"), JsonFields.Integer(topic, "type", 0, 1), declaredSlots);
+        }
+        this.retrieval = source == null ? null : new TaskLearningRetrieval(source);
+        this.acceptance = JsonFields.Field(topic, "acceptance");
+        TaskLearningConfig.ValidateLedgerReference(this.acceptance, false);
+        this.holdout = TaskLearningGoal.ReadBatch(JsonFields.Field(topic, "holdout"));
+    }
+
+    public void Bind(string pattern, int type, int[] slots = null) {
+        int[] targetSlots = slots == null ? new int[]{ 1 } : slots;
+        GrammarRule.ValidatePattern(pattern, type, targetSlots);
+        Numeric.Require(targetSlots.Length >= 1 && targetSlots.Length <= 2, "Learning topic requires one or two slots");
+        if (targetSlots.Length == 1) {
+            Numeric.Require(type == 0 || targetSlots[0] == 1, "Unsupported learning topic slot signature");
+        } else {
+            Numeric.Require(type == 0 && targetSlots[0] == 0 && targetSlots[1] == 0,
+            "Binary learning topic requires integer slots and output");
+        }
+        this.pattern = pattern;
+        this.type = type;
+        this.slots = new int[targetSlots.Length];
+        for (int i = 0; i < targetSlots.Length; i = i + 1) { this.slots[i] = targetSlots[i]; }
+    }
+
+    public static bool SameSlots(int[] left, int[] right) {
+        if (left == null || right == null || left.Length != right.Length) { return false; }
+        for (int i = 0; i < left.Length; i = i + 1) {
+            if (left[i] != right[i]) { return false; }
+        }
+        return true;
+    }
+
+    public string Signature() {
+        string text = this.pattern + "|" + Convert.ToString(this.type);
+        for (int i = 0; i < this.slots.Length; i = i + 1) { text = text + "|" + Convert.ToString(this.slots[i]); }
+        return text;
+    }
+
+    public string Instructions() {
+        string slotJson = this.slots.Length == 2 ? "[0,0]" : (this.slots[0] == 1 ? "[1]" : "[0]");
+        string inputSpec = this.slots.Length == 2 ? "two scalar values"
+        : (this.slots[0] == 1 ? "one list value" : "one scalar value");
+        string exampleSpec = this.slots.Length == 2
+        ? "Use negative, zero and positive distinct integer input pairs with values from -9 to 9. "
+        : (this.slots[0] == 1
+        ? "Use empty and mixed-sign lists, include zero, and use distinct inputs with integers from -9 to 9. "
+        : "Use negative, zero and positive distinct integer inputs from -9 to 9. ");
+        return "Create one teaching lesson from input-output examples for a bounded typed expression student. "
+        + "Return only compact JSON with exactly schemaVersion:2 and lessons:[one lesson]. "
+        + "The lesson must have exactly pattern:\"" + this.pattern + "\",type:" + (this.type == 0 ? "0" : "1")
+        + ",slots:" + slotJson + ",examples:[four examples]. Each example has exactly inputs:[" + inputSpec + "] and expected:one value. "
+        + "List values are {\"type\":1,\"items\":[integers]}; scalar values are {\"type\":0,\"scalar\":integer}. "
+        + "Demonstrate the meaning of the pattern using only existing operations. "
+        + "Lists support elementwise negation, absolute value and square, positive and nonnegative filters, sum and count. "
+        + "Scalars support negation, absolute value, square, addition, subtraction, multiplication, minimum and maximum. "
+        + exampleSpec
+        + "Do not include code, identifiers for operations, extra fields, or reasoning.";
+    }
+}
+
+internal class TaskLearningConfig {
+    public TaskModules modules;
+    public RequirementPlan coach;
+    public string transport;
+    public string parentDigest;
+    public string parentSignature;
+    public JsonValue priorAcceptance;
+    public TaskLearningTopic[] topics;
+
+    public TaskLearningConfig(JsonValue config, string trustedKeys) {
+        RequirementFile.Fields(config, "|schemaVersion|modules|parentSha256|coach|transport|priorAcceptance|topics|", 7);
+        JsonFields.Integer(config, "schemaVersion", 1, 1);
+        this.modules = TaskModules.FromDocument(JsonFields.Field(config, "modules"));
+        Numeric.Require(this.modules.signatureDocument != null, "Task learning requires a signed parent index");
+        Numeric.Require(RequirementFile.Text(this.modules.signatureDocument, "trustedKeys") == trustedKeys,
+        "Task learning requires the same trusted keys for parent and publication");
+        this.parentDigest = TaskModules.ReadDigest(config, "parentSha256");
+        this.parentSignature = RequirementFile.Text(this.modules.signatureDocument, "signature");
+        this.coach = RequirementFile.ParsePlan(JsonFields.Field(config, "coach"));
+        this.transport = RequirementFile.Text(config, "transport");
+        RequirementCoach.RequireBoundedTransport(this.coach, this.transport);
+        this.priorAcceptance = JsonFields.Field(config, "priorAcceptance");
+        TaskLearningConfig.ValidateLedgerReference(this.priorAcceptance, true);
+        JsonValue rows = JsonFields.Field(config, "topics");
+        Numeric.Require(rows.IsArray() && rows.Count() >= 1 && rows.Count() <= 16, "Learning catalog requires one to sixteen topics");
+        this.topics = new TaskLearningTopic[rows.Count()];
+        HashSet<string> patterns = new HashSet<string>();
+        HashSet<string> holdouts = new HashSet<string>();
+        for (int i = 0; i < this.topics.Length; i = i + 1) {
+            TaskLearningTopic topic = new TaskLearningTopic(rows.At(i));
+            if (topic.autonomous) {
+                string key = topic.holdout[0].contract.text;
+                Numeric.Require(!holdouts.Contains(key), "Duplicate autonomous learning topic holdout");
+                holdouts.Add(key);
+            } else {
+                string key = topic.Signature();
+                Numeric.Require(!patterns.Contains(key), "Duplicate learning topic pattern");
+                patterns.Add(key);
+            }
+            this.topics[i] = topic;
+        }
+    }
+
+    internal static void ValidateLedgerReference(JsonValue reference, bool prior) {
+        bool signed = prior && reference.IsObject() && reference.Get("signature") != null;
+        RequirementFile.Fields(reference, "|path|sha256|signature|", signed ? 3 : 2);
+        Numeric.Require(reference.Get("signature") == null || signed, "Unexpected learning acceptance signature");
+        Numeric.Require(RequirementFile.Text(reference, "path").Trim() != "", "Missing learning acceptance path");
+        TaskModules.ReadDigest(reference, "sha256");
+        if (signed) { RequirementFile.Text(reference, "signature"); }
+    }
+
+    public JsonValue Extension(TaskLearningTopic topic, JsonValue lessons) {
+        JsonValue plan = JsonValue.NewObject();
+        plan.PutInt("schemaVersion", 1);
+        plan.PutStr("parentIndex", this.modules.expressionPath);
+        plan.PutStr("parentSha256", this.parentDigest);
+        plan.PutStr("parentSignature", this.parentSignature);
+        plan.PutStr("priorAcceptance", RequirementFile.Text(this.priorAcceptance, "path"));
+        plan.PutStr("priorAcceptanceSha256", TaskModules.ReadDigest(this.priorAcceptance, "sha256"));
+        if (this.priorAcceptance.Get("signature") != null) {
+            plan.PutStr("priorAcceptanceSignature", RequirementFile.Text(this.priorAcceptance, "signature"));
+        }
+        plan.PutStr("acceptance", RequirementFile.Text(topic.acceptance, "path"));
+        plan.PutStr("acceptanceSha256", TaskModules.ReadDigest(topic.acceptance, "sha256"));
+        plan.Put("lessons", lessons);
+        plan.PutBool("incremental", true);
+        return plan;
+    }
+}

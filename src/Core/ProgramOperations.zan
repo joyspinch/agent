@@ -1,0 +1,119 @@
+namespace Growth.Core;
+
+public class ProgramOperations {
+    public static int ActionCount() { return 15; }
+
+    public static int Bank(int action) {
+        Numeric.Require(action >= 0 && action < ProgramOperations.ActionCount(), "Invalid program action");
+        if (action < 3) { return 0; }
+        if (action < 8) { return 1; }
+        if (action < 13) { return 2; }
+        return 3;
+    }
+
+    public static int FirstAction(int bank) {
+        Numeric.Require(bank >= 0 && bank < 4, "Invalid program bank");
+        if (bank == 0) { return 0; }
+        if (bank == 1) { return 3; }
+        if (bank == 2) { return 8; }
+        return 13;
+    }
+
+    public static int BankActionCount(int bank) {
+        Numeric.Require(bank >= 0 && bank < 4, "Invalid program bank");
+        if (bank == 0) { return 3; }
+        if (bank == 1 || bank == 2) { return 5; }
+        return 2;
+    }
+
+    public static int BankFor(int leftType, int rightType, int outputType) {
+        Numeric.Require(leftType == 0 || leftType == 1, "Invalid program left type");
+        Numeric.Require(rightType == -1 || rightType == 0 || rightType == 1, "Invalid program right type");
+        Numeric.Require(outputType == 0 || outputType == 1, "Invalid program output type");
+        if (leftType == 0 && rightType == -1 && outputType == 0) { return 0; }
+        if (leftType == 0 && rightType == 0 && outputType == 0) { return 1; }
+        if (leftType == 1 && rightType == -1 && outputType == 1) { return 2; }
+        Numeric.Require(leftType == 1 && rightType == -1 && outputType == 0, "Unsupported program operator types or arity");
+        return 3;
+    }
+
+    private static int CheckedInteger(long value) {
+        Numeric.Require(value >= -ProgramValue.IntegerLimit && value <= ProgramValue.IntegerLimit, "Program operation result out of range");
+        return (int)value;
+    }
+
+    private static int IntegerResult(int action, int left, int right) {
+        Numeric.Require(action >= 0 && action < 8, "Invalid integer program action");
+        long a = (long)left;
+        long b = (long)right;
+        long value = 0;
+        if (action == 0) {
+            value = -a;
+        } else if (action == 1) {
+            value = a;
+            if (a < 0) { value = -a; }
+        } else if (action == 2) {
+            value = a * a;
+        } else if (action == 3) {
+            value = a + b;
+        } else if (action == 4) {
+            value = a - b;
+        } else if (action == 5) {
+            value = a * b;
+        } else if (action == 6) {
+            value = a;
+            if (b < a) { value = b; }
+        } else {
+            value = a;
+            if (b > a) { value = b; }
+        }
+        return ProgramOperations.CheckedInteger(value);
+    }
+
+    public static ProgramValue Apply(int action, ProgramValue left, ProgramValue right) {
+        int bank = ProgramOperations.Bank(action);
+        Numeric.Require(left != null, "Program left operand must not be null");
+        left.Validate();
+        if (bank == 1) {
+            Numeric.Require(right != null, "Binary program action requires a right operand");
+            right.Validate();
+            Numeric.Require(left.type == 0 && right.type == 0, "Binary program action requires integers");
+            return ProgramValue.Integer(ProgramOperations.IntegerResult(action, left.scalar, right.scalar));
+        }
+        Numeric.Require(right == null, "Unary program action requires a null right operand");
+        if (bank == 0) {
+            Numeric.Require(left.type == 0, "Integer program action requires an integer");
+            return ProgramValue.Integer(ProgramOperations.IntegerResult(action, left.scalar, 0));
+        }
+        Numeric.Require(left.type == 1, "List program action requires a list");
+        if (bank == 3) {
+            if (action == 14) { return ProgramValue.Integer(left.items.Length); }
+            long total = 0;
+            for (int i = 0; i < left.items.Length; i = i + 1) {
+                total = total + (long)left.items[i];
+            }
+            return ProgramValue.Integer(ProgramOperations.CheckedInteger(total));
+        }
+        int length = left.items.Length;
+        if (action == 11 || action == 12) {
+            length = 0;
+            for (int i = 0; i < left.items.Length; i = i + 1) {
+                if (left.items[i] > 0 || (action == 12 && left.items[i] == 0)) {
+                    length = length + 1;
+                }
+            }
+        }
+        int[] items = new int[length];
+        int next = 0;
+        for (int i = 0; i < left.items.Length; i = i + 1) {
+            if (action < 11) {
+                items[next] = ProgramOperations.IntegerResult(action - 8, left.items[i], 0);
+                next = next + 1;
+            } else if (left.items[i] > 0 || (action == 12 && left.items[i] == 0)) {
+                items[next] = left.items[i];
+                next = next + 1;
+            }
+        }
+        return ProgramValue.Sequence(items);
+    }
+}

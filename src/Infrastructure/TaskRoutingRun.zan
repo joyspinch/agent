@@ -1,0 +1,118 @@
+using System.Json;
+using Growth.Application;
+using Growth.Core;
+using Growth.Models;
+
+namespace Growth.Infrastructure;
+
+public class TaskRoutingRun {
+    public static void Solve(string modulesPath, string requestPath, string output, string libraryPath = "") {
+        ProgramLearningFile.AssertNewFile(output);
+        byte[] bytes = TaskSnapshotFiles.Read(requestPath, RecordTaskRun.MaximumRequestBytes);
+        JsonValue request = TaskSnapshotFiles.Parse(bytes);
+        int version = JsonFields.Integer(request, "schemaVersion", 1, 5);
+        Numeric.Require(version == 5 || libraryPath != "" || bytes.Length <= TaskSnapshotFiles.DocumentBytes,
+        "Invalid task snapshot file size: " + requestPath);
+        if (version == 5) {
+            Numeric.Require(libraryPath == "", "Task method library requires a schema 4 record request");
+            JsonValue program = request.Get("text") == null ? request : TaskFunctionText.Parse(request);
+            TaskRoutingRun.WriteResponse(output, "functions", TaskFunctionRun.Solve(modulesPath, program), true);
+            return;
+        }
+        if (version == 4) {
+            string selectedModule;
+            JsonValue goal = TaskGoalRun.Solve(modulesPath, request, requestPath, output, libraryPath, out selectedModule);
+            TaskRoutingRun.WriteResponse(output, selectedModule, goal, true);
+            return;
+        }
+        Numeric.Require(libraryPath == "", "Task method library requires a schema 4 record request");
+        if (version == 3) {
+            TaskRoutingRun.WriteResponse(output, "text-graph", TaskTextRun.Solve(modulesPath, request));
+            return;
+        }
+        if (version == 2) {
+            TaskRoutingRun.WriteResponse(output, "graph", TaskGraphRun.Solve(modulesPath, request));
+            return;
+        }
+        bool hasValues = request.Get("values") != null;
+        RequirementFile.Fields(request, "|schemaVersion|text|values|", hasValues ? 3 : 2);
+        string text = RequirementFile.Text(request, "text");
+        Numeric.Require(text.Length > 0 && text.Length <= 1536, "Task text must contain 1..1536 bytes");
+        string selection = "";
+        string calculation = "";
+        bool list = ListRequirementParser.SplitTask(text, out selection, out calculation);
+        Numeric.Require(list == hasValues, list ? "List task requires values" : "Expression task does not accept values");
+
+        TaskModules modules = TaskSnapshotStore.LoadModules(modulesPath);
+        string module = "expression";
+        JsonValue result;
+        if (list) {
+            int[] values = ListLearningFile.InputValues(request);
+            ListRequirementParse parsed = ListRequirementParser.Parse(selection);
+            if (calculation != "") {
+                module = "pipeline";
+                result = TaskRoutingRun.SolvePipeline(parsed, calculation, values, modules);
+            } else {
+                module = "list";
+                ListKnowledge knowledge = modules.LoadList();
+                ListPrefixMethod method = TaskRoutingRun.LoadMethod(parsed.requirement, modules);
+                result = ListLearningFile.Solution(ListSolver.SolveParsed(knowledge, parsed, values, method));
+            }
+        } else {
+            result = RequirementFile.Generated(modules.Predict(text));
+        }
+        TaskRoutingRun.WriteResponse(output, module, result);
+    }
+
+    private static void WriteResponse(string output, string module, JsonValue result, bool atomic = false) {
+        JsonValue response = JsonValue.NewObject();
+        response.PutInt("schemaVersion", 1);
+        response.PutStr("module", module);
+        response.Put("result", result);
+        if (atomic) { TaskSnapshotFiles.WriteNewDocument(output, response); }
+        else { ProgramLearningFile.WriteNew(output, response.ToJson()); }
+    }
+
+    private static ListPrefixMethod LoadMethod(ListRequirement requirement, TaskModules modules) {
+        if (modules.methodPath == "" || requirement == null) { return null; }
+        ListFrequency frequency = requirement.Frequency();
+        if (frequency == null || frequency.Scope() != ListCountScope.Prefix) { return null; }
+        return modules.LoadMethod();
+    }
+
+    private static JsonValue SolvePipeline(ListRequirementParse parsed, string calculation, int[] values, TaskModules modules) {
+        if (parsed.status != 0) { return TaskRoutingRun.PipelineResult(parsed.status, "list", parsed.detail); }
+        ListRequirement selection = parsed.requirement;
+        if (selection.Output() != 0 || selection.Target() != 0) {
+            return TaskRoutingRun.PipelineResult(1, "binding", "Pipeline selection requires ordered items and Python target");
+        }
+        RequirementPrediction prediction = modules.Predict(calculation);
+        if (prediction.status != 0) {
+            return TaskRoutingRun.PipelineResult(prediction.status, "expression", "Calculation could not be resolved uniquely");
+        }
+        StructuredProgram expression = prediction.BuildProgram();
+        if (!ListExpressionProgram.CanBind(expression)) {
+            return TaskRoutingRun.PipelineResult(1, "binding", "Pipeline calculation must reference values and cannot reference x or y");
+        }
+        ListKnowledge knowledge = modules.LoadList();
+        ListPrefixMethod method = TaskRoutingRun.LoadMethod(selection, modules);
+        ListPlan plan = ListSolver.Plan(knowledge, selection, values.Length, method);
+        ListExpressionProgram program = new ListExpressionProgram(plan, expression);
+        ProgramValue value = program.Execute(values);
+        return TaskRoutingRun.PipelineResult(0, "", "", prediction.expression.key, program.PythonSource(), value);
+    }
+
+    private static JsonValue PipelineResult(int status, string stage, string detail, string key = "", string source = "",
+    ProgramValue value = null) {
+        JsonValue result = JsonValue.NewObject();
+        result.PutInt("schemaVersion", 1);
+        result.PutStr("architecture", "list-expression-pipeline-v1");
+        result.PutInt("status", status);
+        result.PutStr("stage", stage);
+        result.PutStr("detail", detail);
+        result.PutStr("key", key);
+        result.PutStr("source", source);
+        if (value != null) { result.Put("value", RequirementFile.ValueJson(value)); }
+        return result;
+    }
+}

@@ -1,0 +1,54 @@
+namespace Growth.Core;
+
+public class ListRequirement {
+    public const int MaximumItems = 2048;
+    public const int MaximumWorkspaceBytes = 4096;
+    public const int AllOccurrences = -3;
+    public const int FirstOccurrence = 0;
+    public const int LastOccurrence = 1;
+
+    private int filter;
+    private int output;
+    private int maxItems;
+    private int workspaceBytes;
+    private int target;
+    private int occurrence;
+    private ListFrequency frequency;
+    private ListValueRange valueRange;
+
+    public ListRequirement(int filter, int output, int maxItems, int workspaceBytes, int target)
+    : this(filter, output, maxItems, workspaceBytes, target, ListRequirement.FirstOccurrence, null) { }
+
+    public ListRequirement(int filter, int output, int maxItems, int workspaceBytes, int target, int occurrence)
+    : this(filter, output, maxItems, workspaceBytes, target, occurrence, null) { }
+
+    public ListRequirement(int filter, int output, int maxItems, int workspaceBytes, int target, int occurrence,
+    ListFrequency frequency, ListValueRange valueRange = null) {
+        Numeric.Require(filter >= 0 && filter <= 7, "Invalid list filter");
+        Numeric.Require(output >= 0 && output <= 1, "Invalid list output");
+        Numeric.Require(maxItems >= 1 && maxItems <= ListRequirement.MaximumItems, "Input item limit must be 1..2048");
+        Numeric.Require(workspaceBytes >= 0 && workspaceBytes <= ListRequirement.MaximumWorkspaceBytes, "Workspace limit must be 0..4096 bytes");
+        Numeric.Require(target >= 0 && target <= 1, "Invalid list target");
+        Numeric.Require(occurrence == ListRequirement.FirstOccurrence || occurrence == ListRequirement.LastOccurrence
+        || (occurrence == ListRequirement.AllOccurrences && frequency == null), "Invalid list occurrence");
+        Numeric.Require(frequency == null || frequency.Scope() != ListCountScope.Prefix || occurrence == ListRequirement.FirstOccurrence,
+        "Prefix selection requires forward traversal");
+        this.filter = filter;
+        this.output = output;
+        this.maxItems = maxItems;
+        this.workspaceBytes = workspaceBytes;
+        this.target = target;
+        this.occurrence = occurrence;
+        this.frequency = frequency;
+        this.valueRange = valueRange;
+    }
+
+    public int Filter() { return this.filter; }
+    public int Output() { return this.output; }
+    public int MaxItems() { return this.maxItems; }
+    public int WorkspaceBytes() { return this.workspaceBytes; }
+    public int Target() { return this.target; }
+    public int Occurrence() { return this.occurrence; }
+    public ListFrequency Frequency() { return this.frequency; }
+    public ListValueRange ValueRange() { return this.valueRange; }
+}

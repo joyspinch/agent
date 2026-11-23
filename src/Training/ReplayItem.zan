@@ -1,0 +1,13 @@
+using Growth.Core;
+
+namespace Growth.Training;
+
+public class ReplayItem {
+    public Sample sample;
+    public int slot;
+
+    public ReplayItem(Sample sample, int slot) {
+        this.sample = sample;
+        this.slot = slot;
+    }
+}

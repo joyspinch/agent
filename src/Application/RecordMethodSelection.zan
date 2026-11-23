@@ -1,0 +1,118 @@
+using System;
+using System.Collections.Generic;
+using Growth.Core;
+using Growth.Evaluation;
+
+namespace Growth.Application;
+
+public class RecordMethodSelection {
+    public const int VerificationCases = 6;
+    public const int TimingBatches = 5;
+    public const int TimingRounds = 8;
+    public int strategy;
+    public double hashMicroseconds;
+    public double scanMicroseconds;
+
+    public static RecordMethodSelection Choose(RecordProgram program, RecordMethod method, int[] binding, int[] types) {
+        int[][][] cases = RecordMethodSelection.Cases(method, binding, types);
+        for (int i = 0; i < cases.Length; i = i + 1) {
+            int[][] rows = cases[i];
+            long[][] expected = RecordMethodEvaluation.Reference(method, binding, rows);
+            RecordMethodEvaluation.RequireEqual(expected, program.Execute(rows, RecordProgram.Hash));
+            RecordMethodEvaluation.RequireEqual(expected, program.Execute(rows, RecordProgram.Scan));
+        }
+
+        // Verification warms both implementations. Alternate timing order to limit ordering bias.
+        long[] hash = new long[RecordMethodSelection.TimingBatches];
+        long[] scan = new long[RecordMethodSelection.TimingBatches];
+        for (int batch = 0; batch < hash.Length; batch = batch + 1) {
+            if (batch % 2 == 0) {
+                hash[batch] = RecordMethodSelection.Time(program, cases, RecordProgram.Hash);
+                scan[batch] = RecordMethodSelection.Time(program, cases, RecordProgram.Scan);
+            } else {
+                scan[batch] = RecordMethodSelection.Time(program, cases, RecordProgram.Scan);
+                hash[batch] = RecordMethodSelection.Time(program, cases, RecordProgram.Hash);
+            }
+        }
+        RecordMethodSelection result = new RecordMethodSelection();
+        result.hashMicroseconds = (double)RecordMethodSelection.Median(hash);
+        result.scanMicroseconds = (double)RecordMethodSelection.Median(scan);
+        result.strategy = result.scanMicroseconds < result.hashMicroseconds ? RecordProgram.Scan : RecordProgram.Hash;
+        return result;
+    }
+
+    internal static int[][][] Cases(RecordMethod method, int[] binding, int[] types) {
+        List<int> points = new List<int>();
+        points.Add(0);
+        points.Add(-1);
+        points.Add(1);
+        points.Add(-RecordMethod.MaxValue);
+        points.Add(RecordMethod.MaxValue);
+        int[] group = method.Group();
+        RecordMethodSelection.AddPoints(points, group);
+        RecordMethodSelection.AddPoints(points, method.Sum());
+        RecordMethodSelection.AddPoints(points, method.Postfix());
+        bool[] keyFields = new bool[binding.Length];
+        for (int i = 0; i < group.Length; i = i + 1) {
+            int token = group[i];
+            if (token >= RecordMethod.FirstSlot && token < RecordMethod.OperatorBase) {
+                keyFields[token - RecordMethod.FirstSlot] = true;
+            }
+        }
+        int[][][] cases = new int[RecordMethodSelection.VerificationCases][][];
+        cases[0] = new int[0][];
+        int[] lengths = new int[]{ 1, 32, 128, 512, RecordMethod.MaxRows };
+        for (int profile = 0; profile < lengths.Length; profile = profile + 1) {
+            int[][] rows = new int[lengths[profile]][];
+            for (int rowIndex = 0; rowIndex < rows.Length; rowIndex = rowIndex + 1) {
+                int[] row = new int[types.Length];
+                for (int slot = 0; slot < binding.Length; slot = slot + 1) {
+                    int position = rowIndex + slot * (profile + 1);
+                    row[binding[slot]] = method.SlotType(slot) == RecordMethod.Boolean
+                    ? (position / (slot + 1) + profile) % 2 : points[position % points.Count];
+                }
+                for (int slot = 0; slot < keyFields.Length; slot = slot + 1) {
+                    if (!keyFields[slot] || method.SlotType(slot) != RecordMethod.Integer) { continue; }
+                    int field = binding[slot];
+                    if (profile == 2) { row[field] = rowIndex % 4 - 2; }
+                    if (profile == 3) { row[field] = rowIndex - rows.Length / 2; }
+                    if (profile == 4) { row[field] = -RecordMethod.MaxValue; }
+                }
+                rows[rowIndex] = row;
+            }
+            cases[profile + 1] = rows;
+        }
+        return cases;
+    }
+
+    private static void AddPoints(List<int> points, int[] code) {
+        for (int i = 0; i < code.Length; i = i + 1) {
+            int value = code[i];
+            if (value > RecordMethod.MaxValue) { continue; }
+            if (value > -RecordMethod.MaxValue) { points.Add(value - 1); }
+            points.Add(value);
+            if (value < RecordMethod.MaxValue) { points.Add(value + 1); }
+        }
+    }
+
+    private static long Time(RecordProgram program, int[][][] cases, int strategy) {
+        long start = Stopwatch.GetMicroseconds();
+        for (int round = 0; round < RecordMethodSelection.TimingRounds; round = round + 1) {
+            for (int i = 1; i < cases.Length; i = i + 1) { program.Execute(cases[i], strategy); }
+        }
+        return Stopwatch.GetMicroseconds() - start;
+    }
+
+    public static long Median(long[] measurements) {
+        for (int i = 1; i < measurements.Length; i = i + 1) {
+            long sample = measurements[i];
+            int j = i;
+            while (j > 0 && measurements[j - 1] > sample) {
+                measurements[j] = measurements[j - 1];
+                j = j - 1;
+            }
+            measurements[j] = sample;
+        }
+        return measurements[measurements.Length / 2];
+    }
+}

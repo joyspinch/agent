@@ -1,0 +1,227 @@
+using System.Collections.Generic;
+using Growth.Core;
+using Growth.Models;
+
+namespace Growth.Training;
+
+public class FeatureSelectionTrainer {
+    private int trainingGridSize;
+    private FeatureOperationState[] operations;
+    private BasisTransition[] models;
+    private int observedSamples;
+    private int fitSamples;
+    private int selectionSamples;
+    private int candidateFitObservations;
+    private int solveCount;
+    private int selectionPredictions;
+    private int refitPointInsertions;
+
+    public FeatureSelectionTrainer(int trainingGridSize) {
+        Numeric.Require(trainingGridSize >= 8 && trainingGridSize <= TransitionSpace.MaximumTrainingGridSize
+        && trainingGridSize % 4 == 0, "Invalid feature selection training grid");
+        this.trainingGridSize = trainingGridSize;
+        this.operations = new FeatureOperationState[TransitionSpace.OperationCount];
+        for (int operation = 0; operation < this.operations.Length; operation = operation + 1) {
+            this.operations[operation] = new FeatureOperationState(operation, trainingGridSize);
+        }
+        this.models = new BasisTransition[FeatureBasis.Count() + 1];
+        for (int kind = 0; kind < FeatureBasis.Count(); kind = kind + 1) {
+            this.models[kind] = new BasisTransition(kind);
+        }
+        this.models[FeatureBasis.Count()] = new BasisTransition(0);
+    }
+
+    public BasisTransition Model(int mode) {
+        Numeric.Require(mode >= 0 && mode < this.models.Length, "Invalid basis model mode");
+        return this.models[mode];
+    }
+
+    private double TrainingInput(int gridIndex) {
+        return -1.0 + 2.0 * (double)gridIndex / (double)(this.trainingGridSize - 1);
+    }
+
+    public void Observe(Sample sample) {
+        Numeric.Require(sample != null, "Missing feature selection sample");
+        TransitionSpace.CheckInput(sample.input, sample.operation);
+        Numeric.Require(sample.gridIndex >= 0 && sample.gridIndex < this.trainingGridSize,
+        "Feature selection grid index out of range");
+        Numeric.Require(sample.input == this.TrainingInput(sample.gridIndex), "Sample does not match the training grid");
+        Numeric.Require(Numeric.IsFinite(sample.target), "Feature selection target must be finite");
+        FeatureOperationState state = this.operations[sample.operation];
+        Numeric.Require(state.completed == 0, "Cannot observe a completed operation");
+        int priorCount = state.gridCounts[sample.gridIndex];
+        Numeric.Require(priorCount == 0 || state.targets[sample.gridIndex] == sample.target,
+        "Conflicting label for an existing training grid point");
+        Numeric.Require(this.observedSamples < 2147483647 && priorCount < 2147483647,
+        "Feature selection observation count overflow");
+        bool holdout = sample.gridIndex % 4 == 0;
+        if (holdout) {
+            Numeric.Require(this.selectionSamples < 2147483647 && state.selectionSamples < 2147483647,
+            "Feature selection holdout count overflow");
+        } else {
+            Numeric.Require(this.fitSamples < 2147483647 && state.fitSamples < 2147483647
+            && this.candidateFitObservations <= 2147483647 - FeatureBasis.Count(), "Feature fit count overflow");
+            BasisFit[] next = new BasisFit[FeatureBasis.Count()];
+            for (int kind = 0; kind < next.Length; kind = kind + 1) {
+                next[kind] = state.candidates[kind].Copy();
+                next[kind].Insert(sample.input, FeatureBasis.Value(sample.input, kind), sample.target, 1);
+            }
+            // All three updates must validate before publishing any statistics or observation counters.
+            state.candidates = next;
+        }
+        if (priorCount == 0) {
+            state.targets[sample.gridIndex] = sample.target;
+        }
+        state.gridCounts[sample.gridIndex] = priorCount + 1;
+        this.observedSamples = this.observedSamples + 1;
+        if (holdout) {
+            state.selectionSamples = state.selectionSamples + 1;
+            this.selectionSamples = this.selectionSamples + 1;
+        } else {
+            state.fitSamples = state.fitSamples + 1;
+            this.fitSamples = this.fitSamples + 1;
+            this.candidateFitObservations = this.candidateFitObservations + FeatureBasis.Count();
+        }
+    }
+
+    private double SelectionMse(FeatureOperationState state, int kind, double[] coefficients) {
+        double squaredError = 0.0;
+        int start = kind * 3;
+        for (int gridIndex = 0; gridIndex < this.trainingGridSize; gridIndex = gridIndex + 4) {
+            double input = this.TrainingInput(gridIndex);
+            double prediction = coefficients[start] + coefficients[start + 1] * input
+            + coefficients[start + 2] * FeatureBasis.Value(input, kind);
+            Numeric.Require(Numeric.IsFinite(prediction), "Non-finite selection prediction");
+            double error = prediction - state.targets[gridIndex];
+            Numeric.Require(Numeric.IsFinite(error), "Non-finite selection error");
+            double next = squaredError + error * error;
+            Numeric.Require(Numeric.IsFinite(next), "Non-finite selection squared error");
+            squaredError = next;
+        }
+        double score = squaredError / (double)(this.trainingGridSize / 4);
+        Numeric.Require(Numeric.IsFinite(score) && score >= 0.0, "Invalid selection MSE");
+        return score;
+    }
+
+    public void Finish(int operation) {
+        Numeric.Require(operation >= 0 && operation < this.operations.Length, "Invalid feature selection operation");
+        FeatureOperationState state = this.operations[operation];
+        Numeric.Require(state.completed == 0, "Feature selection operation already completed");
+        int selectionPoints = this.trainingGridSize / 4;
+        int predictionCost = FeatureBasis.Count() * selectionPoints;
+        int solveCost = FeatureBasis.Count() * 2;
+        Numeric.Require(this.solveCount <= 2147483647 - solveCost
+        && this.selectionPredictions <= 2147483647 - predictionCost
+        && this.refitPointInsertions <= 2147483647 - predictionCost, "Feature selection completion count overflow");
+        for (int gridIndex = 0; gridIndex < this.trainingGridSize; gridIndex = gridIndex + 4) {
+            Numeric.Require(state.gridCounts[gridIndex] > 0, "Missing selection grid point");
+        }
+        FeatureSelectionEvidence next = new FeatureSelectionEvidence(this.trainingGridSize);
+        next.operation = operation;
+        next.fitSamples = state.fitSamples;
+        next.selectionSamples = state.selectionSamples;
+        for (int gridIndex = 0; gridIndex < this.trainingGridSize; gridIndex = gridIndex + 1) {
+            next.gridCounts[gridIndex] = state.gridCounts[gridIndex];
+        }
+        for (int kind = 0; kind < FeatureBasis.Count(); kind = kind + 1) {
+            Numeric.Require(state.candidates[kind].Count() == state.fitSamples, "Basis fit count mismatch");
+            double[] coefficients = state.candidates[kind].Solve();
+            for (int i = 0; i < coefficients.Length; i = i + 1) {
+                next.candidateCoefficients[kind * 3 + i] = coefficients[i];
+            }
+        }
+        // Score only unique holdout points, before adding any holdout weight to a fit.
+        for (int kind = 0; kind < FeatureBasis.Count(); kind = kind + 1) {
+            next.selectionMse[kind] = this.SelectionMse(state, kind, next.candidateCoefficients);
+        }
+        int selected = 0;
+        for (int kind = 1; kind < FeatureBasis.Count(); kind = kind + 1) {
+            if (next.selectionMse[kind] < next.selectionMse[selected] - 1e-12) {
+                selected = kind;
+            }
+        }
+        next.selectedBasis = selected;
+        double runnerUp = next.selectionMse[selected == 0 ? 1 : 0];
+        for (int kind = 0; kind < FeatureBasis.Count(); kind = kind + 1) {
+            if (kind != selected && next.selectionMse[kind] < runnerUp) {
+                runnerUp = next.selectionMse[kind];
+            }
+        }
+        // Signed gap against the best other candidate; tolerance ties may produce a tiny negative gap.
+        next.runnerUpGap = runnerUp - next.selectionMse[selected];
+        Numeric.Require(Numeric.IsFinite(next.runnerUpGap), "Non-finite selection runner-up gap");
+        for (int kind = 0; kind < FeatureBasis.Count(); kind = kind + 1) {
+            BasisFit refit = state.candidates[kind].Copy();
+            for (int gridIndex = 0; gridIndex < this.trainingGridSize; gridIndex = gridIndex + 4) {
+                double input = this.TrainingInput(gridIndex);
+                refit.Insert(input, FeatureBasis.Value(input, kind), state.targets[gridIndex], state.gridCounts[gridIndex]);
+            }
+            Numeric.Require(refit.Count() == state.fitSamples + state.selectionSamples, "Basis refit count mismatch");
+            double[] coefficients = refit.Solve();
+            for (int i = 0; i < coefficients.Length; i = i + 1) {
+                next.refitCoefficients[kind * 3 + i] = coefficients[i];
+            }
+        }
+        FeatureModelUpdate[] updates = new FeatureModelUpdate[this.models.Length];
+        for (int mode = 0; mode < this.models.Length; mode = mode + 1) {
+            int kind = mode < FeatureBasis.Count() ? mode : selected;
+            updates[mode] = new FeatureModelUpdate(this.models[mode], operation, kind, next.refitCoefficients);
+        }
+        // Staged checkpoints have all passed the same restore checks; these copies cannot fail validation.
+        // Preserve predictor identity and every other operation's bits for callers holding Model(mode).
+        for (int mode = 0; mode < this.models.Length; mode = mode + 1) {
+            updates[mode].Publish(this.models[mode]);
+        }
+        state.evidence = next;
+        state.completed = 1;
+        this.solveCount = this.solveCount + solveCost;
+        this.selectionPredictions = this.selectionPredictions + predictionCost;
+        // Each cached point is one weighted insertion, regardless of the number of repeated queries.
+        this.refitPointInsertions = this.refitPointInsertions + predictionCost;
+    }
+
+    public List<FeatureSelectionEvidence> Evidence() {
+        List<FeatureSelectionEvidence> result = new List<FeatureSelectionEvidence>();
+        for (int operation = 0; operation < this.operations.Length; operation = operation + 1) {
+            FeatureOperationState state = this.operations[operation];
+            if (state.completed != 0) {
+                result.Add(state.evidence.Copy());
+            }
+        }
+        return result;
+    }
+
+    public int ObservedSamples() { return this.observedSamples; }
+    public int FitSamples() { return this.fitSamples; }
+    public int SelectionSamples() { return this.selectionSamples; }
+    public int CandidateFitObservations() { return this.candidateFitObservations; }
+    public int SolveCount() { return this.solveCount; }
+    public int SelectionPredictions() { return this.selectionPredictions; }
+    public int RefitPointInsertions() { return this.refitPointInsertions; }
+
+    public int StateBytes() {
+        // Fixed persistent int/double payload, including all four models, all reserved evidence,
+        // all-grid first labels/counts, three fits per operation, completion flags and eight trainer ints.
+        // For grid size G this is 4*(16*G+408) + 4*112 + 8*4 = 64*G+2112 bytes.
+        // Excludes object/array/reference overhead and caller-owned Evidence() snapshots; not measured RAM.
+        int bytes = 8 * 4;
+        for (int operation = 0; operation < this.operations.Length; operation = operation + 1) {
+            bytes = bytes + this.operations[operation].NumericPayloadBytes();
+        }
+        for (int mode = 0; mode < this.models.Length; mode = mode + 1) {
+            bytes = bytes + this.models[mode].NumericPayloadBytes();
+        }
+        return bytes;
+    }
+
+    public int SolveScratchBytes() {
+        // Conservative temporary numeric payload: complete staged evidence, four checkpoint arrays,
+        // one solver (120 bytes) and one copied refit (68 bytes). The solver allowance also covers
+        // the transient checkpoint validator's 112-byte arrays, used in a different phase.
+        // Equals 4*G+828 bytes; excludes local arithmetic/loop scalars and object/reference overhead.
+        int evidencePayload = this.operations[0].evidence.NumericPayloadBytes();
+        int checkpointArrays = this.models.Length * TransitionSpace.OperationCount * (4 + 3 * 8);
+        return evidencePayload + checkpointArrays + BasisFit.SolveScratchBytes()
+        + this.operations[0].candidates[0].NumericPayloadBytes();
+    }
+}

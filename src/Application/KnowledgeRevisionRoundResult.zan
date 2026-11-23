@@ -1,0 +1,14 @@
+using System.Collections.Generic;
+using Growth.Training;
+
+namespace Growth.Application;
+
+public class KnowledgeRevisionRoundResult {
+    public int round;
+    public string name;
+    public int oracleQueries;
+    public int evidenceCount;
+    public int maximumEvidenceCount;
+    public List<KnowledgeRevisionDecision> decisions;
+    public SelectiveModelMeasurement measurement;
+}

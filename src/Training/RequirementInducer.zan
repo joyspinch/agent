@@ -1,0 +1,136 @@
+using System;
+using System.Collections.Generic;
+using Growth.Core;
+using Growth.Models;
+
+namespace Growth.Training;
+
+public class RequirementInductionResult {
+    public CompositionalStudent learner;
+    public RequirementRuleInference[] outcomes;
+    public int accepted;
+    public int unknown;
+    public int ambiguous;
+}
+
+public class RequirementInducer {
+    private static void Add(List<GrammarRule> candidates, RequirementExampleLesson lesson, int action, int left, int right) {
+        candidates.Add(new GrammarRule(lesson.pattern, action, lesson.type, lesson.slots, left, right));
+    }
+
+    private static List<GrammarRule> Candidates(RequirementExampleLesson lesson) {
+        List<GrammarRule> result = new List<GrammarRule>();
+        if (lesson.slots.Length == 0) {
+            if (lesson.type == 0) {
+                RequirementInducer.Add(result, lesson, -1, -1, -1);
+                RequirementInducer.Add(result, lesson, -2, -1, -1);
+            } else { RequirementInducer.Add(result, lesson, -3, -1, -1); }
+        } else if (lesson.slots.Length == 2) {
+            for (int action = 3; action <= 7; action = action + 1) {
+                RequirementInducer.Add(result, lesson, action, 0, 1);
+                // Only subtraction is noncommutative in this fixed binary library.
+                if (action == 4) { RequirementInducer.Add(result, lesson, action, 1, 0); }
+            }
+        } else {
+            int inputType = lesson.slots[0];
+            if (inputType == lesson.type) { RequirementInducer.Add(result, lesson, -4, 0, -1); }
+            int bank = ProgramOperations.BankFor(inputType, -1, lesson.type);
+            int first = ProgramOperations.FirstAction(bank);
+            for (int offset = 0; offset < ProgramOperations.BankActionCount(bank); offset = offset + 1) {
+                RequirementInducer.Add(result, lesson, first + offset, 0, -1);
+            }
+        }
+        return result;
+    }
+
+    private static bool Matches(GrammarRule candidate, RequirementExampleLesson lesson) {
+        for (int example = 0; example < lesson.inputs.Length; example = example + 1) {
+            ProgramValue[] inputs = lesson.inputs[example];
+            ProgramValue actual;
+            if (candidate.action >= -3 && candidate.action <= -1) { actual = inputs[-candidate.action - 1]; }
+            else if (candidate.action == -4) { actual = inputs[0]; }
+            else {
+                try {
+                    actual = ProgramOperations.Apply(candidate.action, inputs[candidate.left],
+                    candidate.right == -1 ? null : inputs[candidate.right]);
+                } catch (ArgumentException error) {
+                    // Input shape and values were validated first. An operation may still overflow.
+                    return false;
+                }
+            }
+            if (!actual.SameValue(lesson.expected[example])) { return false; }
+        }
+        return true;
+    }
+
+    public static RequirementRuleInference Infer(RequirementExampleLesson lesson) {
+        Numeric.Require(lesson != null, "Missing example lesson");
+        lesson.Validate();
+        List<GrammarRule> candidates = RequirementInducer.Candidates(lesson);
+        List<GrammarRule> survivors = new List<GrammarRule>();
+        for (int i = 0; i < candidates.Count; i = i + 1) {
+            if (RequirementInducer.Matches(candidates[i], lesson)) { survivors.Add(candidates[i]); }
+        }
+        GrammarRule[] rules = new GrammarRule[survivors.Count];
+        for (int i = 0; i < rules.Length; i = i + 1) { rules[i] = survivors[i]; }
+        return new RequirementRuleInference(candidates.Count, rules);
+    }
+
+    public static void ValidateCourse(RequirementExampleLesson[] lessons) {
+        Numeric.Require(lessons != null && lessons.Length == 40, "Example course requires forty lessons");
+        for (int i = 0; i < lessons.Length; i = i + 1) {
+            Numeric.Require(lessons[i] != null, "Missing example course lesson");
+            lessons[i].Validate();
+            Numeric.Require(lessons[i].inputs.Length == 4, "Example course requires four demonstrations per lesson");
+            for (int j = 0; j < i; j = j + 1) {
+                Numeric.Require(lessons[i].Signature() != lessons[j].Signature(), "Duplicate example course lesson");
+            }
+        }
+    }
+
+    public static RequirementInductionResult Learn(RequirementExampleLesson[] lessons) {
+        RequirementInducer.ValidateCourse(lessons);
+        RequirementInductionResult result = new RequirementInductionResult();
+        result.outcomes = new RequirementRuleInference[lessons.Length];
+        List<GrammarRule> accepted = new List<GrammarRule>();
+        for (int i = 0; i < lessons.Length; i = i + 1) {
+            RequirementRuleInference outcome = RequirementInducer.Infer(lessons[i]);
+            result.outcomes[i] = outcome;
+            if (outcome.status == 0) {
+                accepted.Add(outcome.candidates[0].Copy());
+                result.accepted = result.accepted + 1;
+            } else if (outcome.status == 1) { result.unknown = result.unknown + 1; }
+            else { result.ambiguous = result.ambiguous + 1; }
+        }
+        GrammarRule[] rules = new GrammarRule[accepted.Count];
+        for (int i = 0; i < rules.Length; i = i + 1) { rules[i] = accepted[i]; }
+        result.learner = new CompositionalStudent();
+        result.learner.Restore(rules);
+        return result;
+    }
+
+    public static RequirementDemonstration[] Demonstrations(RequirementInductionResult result) {
+        Numeric.Require(result != null && result.learner != null, "Missing induced student");
+        GrammarRule[] rules = result.learner.Snapshot();
+        RequirementDemonstration[] demonstrations = new RequirementDemonstration[rules.Length];
+        for (int i = 0; i < rules.Length; i = i + 1) {
+            demonstrations[i] = RequirementInducer.Demonstrate(rules[i]);
+        }
+        return demonstrations;
+    }
+
+    public static RequirementDemonstration Demonstrate(GrammarRule rule) {
+        RequirementExpression first = null;
+        RequirementExpression second = null;
+        string text = rule.pattern;
+        if (rule.slots.Length >= 1) {
+            first = RequirementExpression.Leaf(rule.slots[0] == 1 ? -3 : -1);
+            text = text.Replace("{0}", first.key);
+        }
+        if (rule.slots.Length == 2) {
+            second = RequirementExpression.Leaf(rule.slots[1] == 1 ? -3 : -2);
+            text = text.Replace("{1}", second.key);
+        }
+        return new RequirementDemonstration(RequirementTokens.Normalize(text), rule.Bind(first, second));
+    }
+}

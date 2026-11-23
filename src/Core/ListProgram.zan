@@ -1,0 +1,239 @@
+namespace Growth.Core;
+
+public class ListExecution {
+    public int[] items;
+    public int count;
+    public int work;
+    public int workspaceBytes;
+}
+
+public class ListProgram {
+    public static void ValidateInput(int[] values, int maximum) {
+        Numeric.Require(values != null && values.Length <= maximum, "List input exceeds its declared length limit");
+        for (int i = 0; i < values.Length; i = i + 1) {
+            Numeric.Require(values[i] >= ListPlan.MinimumValue && values[i] <= ListPlan.MaximumValue,
+            "List value is outside the declared integer domain");
+        }
+    }
+
+    private static bool Includes(int filter, int value) {
+        if (filter == 0) { return true; }
+        if (filter == 1) { return value > 0; }
+        if (filter == 2) { return value >= 0; }
+        if (filter == 3) { return value < 0; }
+        if (filter == 4) { return value <= 0; }
+        if (filter == 5) { return value == 0; }
+        if (filter == 6) { return value != 0; }
+        return false;
+    }
+
+    private static bool Mark(int[] seen, int value) {
+        int index = value - ListPlan.MinimumValue;
+        int word = index / 32;
+        int mask = 1 << (index % 32);
+        bool duplicate = (seen[word] & mask) != 0;
+        seen[word] = seen[word] | mask;
+        return duplicate;
+    }
+
+    public static ListExecution Run(ListPlan plan, int[] values) {
+        Numeric.Require(plan != null, "Missing list plan");
+        ListProgram.ValidateInput(values, plan.MaxItems());
+        ListFrequencyPlan frequency = plan.Frequency();
+        if (frequency != null) {
+            return frequency.UsesAdjacentScan() ? ListProgram.RunAdjacentPrefix(plan, frequency, values)
+            : ListProgram.RunFrequency(plan, frequency, values);
+        }
+        int algorithm = plan.Algorithm();
+        int filter = plan.Filter();
+        ListValueRange range = plan.ValueRange();
+        bool keepLast = plan.Occurrence() == ListRequirement.LastOccurrence;
+        int start = keepLast ? values.Length - 1 : 0;
+        int end = keepLast ? -1 : values.Length;
+        int step = keepLast ? -1 : 1;
+        int[] seen = algorithm == 1 ? new int[ListPlan.BitmapWords] : null;
+        int[] output = plan.Output() == 0 ? new int[values.Length] : null;
+        ListExecution result = new ListExecution();
+        result.workspaceBytes = seen != null ? ListPlan.BitmapBytes : 0;
+        result.work = seen != null ? ListPlan.BitmapWords : 0;
+        int first = 0;
+        for (int i = start; i != end; i = i + step) {
+            int value = values[i];
+            if ((range != null && !range.Includes(value)) || !ListProgram.Includes(filter, value)) { continue; }
+            bool duplicate = false;
+            if (algorithm == 2 && seen == null) {
+                if (result.count == 0) { first = value; }
+                else {
+                    result.work = result.work + 1;
+                    if (value == first) { continue; }
+                    seen = new int[ListPlan.BitmapWords];
+                    ListProgram.Mark(seen, first);
+                    result.workspaceBytes = ListPlan.BitmapBytes;
+                    result.work = result.work + ListPlan.BitmapWords + 1;
+                }
+            }
+            if (seen != null) {
+                duplicate = ListProgram.Mark(seen, value);
+                result.work = result.work + 1;
+            } else if (algorithm == 0 && plan.Occurrence() != ListRequirement.AllOccurrences) {
+                // Equal values pass the same filter, so comparisons can use the original input.
+                for (int previous = start; previous != i; previous = previous + step) {
+                    result.work = result.work + 1;
+                    if (values[previous] == value) { duplicate = true; break; }
+                }
+            }
+            if (duplicate) { continue; }
+            if (output != null) { output[result.count] = value; }
+            result.count = result.count + 1;
+        }
+        return ListProgram.Complete(result, output, keepLast);
+    }
+
+    private static ListExecution RunFrequency(ListPlan plan, ListFrequencyPlan frequency, int[] values) {
+        int filter = plan.Filter();
+        ListValueRange range = plan.ValueRange();
+        int saturation = frequency.Saturation();
+        bool keepLast = plan.Occurrence() == ListRequirement.LastOccurrence;
+        int start = keepLast ? values.Length - 1 : 0;
+        int end = keepLast ? -1 : values.Length;
+        int step = keepLast ? -1 : 1;
+        int[] output = plan.Output() == 0 ? new int[values.Length] : null;
+        ListExecution result = new ListExecution();
+        bool prefix = frequency.IsPrefix();
+        int bits = frequency.CounterBits();
+        byte[] frequencies = null;
+        if (frequency.UsesTable()) {
+            result.workspaceBytes = frequency.WorkspaceBytes();
+            frequencies = new byte[result.workspaceBytes];
+            result.work = result.workspaceBytes;
+            if (!prefix) {
+                for (int i = 0; i < values.Length; i = i + 1) {
+                    int value = values[i];
+                    if ((range != null && !range.Includes(value)) || !ListProgram.Includes(filter, value)) { continue; }
+                    ListProgram.IncrementFrequency(frequencies, value - ListPlan.MinimumValue, saturation);
+                    result.work = result.work + 1;
+                }
+            }
+        }
+        ListFrequency interval = frequency.Interval();
+        for (int i = start; i != end; i = i + step) {
+            int value = values[i];
+            if ((range != null && !range.Includes(value)) || !ListProgram.Includes(filter, value)) { continue; }
+            int count;
+            if (frequencies != null) {
+                int offset = value - ListPlan.MinimumValue;
+                if (prefix) {
+                    count = bits == 8 ? ListProgram.IncrementFrequency(frequencies, offset, saturation)
+                    : ListProgram.IncrementPackedFrequency(frequencies, offset * bits, bits, saturation);
+                } else {
+                    count = frequencies[offset] & 255;
+                    frequencies[offset] = 0;
+                }
+                result.work = result.work + 1;
+            } else if (prefix) {
+                count = ListProgram.CountEqual(values, value, i - 1, -1, -1, saturation, result);
+            } else {
+                count = ListProgram.CountRepresentative(values, i, start, end, step, saturation, result);
+            }
+            if (!interval.Includes(count)) { continue; }
+            if (output != null) { output[result.count] = value; }
+            result.count = result.count + 1;
+        }
+        return ListProgram.Complete(result, output, keepLast);
+    }
+
+    private static ListExecution RunAdjacentPrefix(ListPlan plan, ListFrequencyPlan frequency, int[] values) {
+        ListExecution result = new ListExecution();
+        ListFrequency interval = frequency.Interval();
+        if (values.Length < interval.Minimum()) { return ListProgram.Complete(result, null, false); }
+
+        int filter = plan.Filter();
+        ListValueRange range = plan.ValueRange();
+        int saturation = frequency.Saturation();
+        int[] output = plan.Output() == 0 ? new int[values.Length] : null;
+        int previousCount = 0;
+        for (int i = 0; i < values.Length; i = i + 1) {
+            int value = values[i];
+            if ((range != null && !range.Includes(value)) || !ListProgram.Includes(filter, value)) { continue; }
+            int count = 1;
+            if (i > 0 && saturation > 1) {
+                result.work = result.work + 1;
+                // Equal neighbors pass the same filter, so the previous position has a count.
+                if (values[i - 1] == value) {
+                    count = previousCount < saturation ? previousCount + 1 : saturation;
+                } else {
+                    count = ListProgram.CountEqual(values, value, i - 2, -1, -1, saturation, result);
+                }
+            }
+            previousCount = count;
+            if (!interval.Includes(count)) { continue; }
+            if (output != null) { output[result.count] = value; }
+            result.count = result.count + 1;
+        }
+        return ListProgram.Complete(result, output, false);
+    }
+
+    private static int CountRepresentative(int[] values, int index, int start, int end, int step, int saturation,
+    ListExecution result) {
+        int value = values[index];
+        for (int i = start; i != index; i = i + step) {
+            result.work = result.work + 1;
+            if (values[i] == value) { return 0; }
+        }
+        return ListProgram.CountEqual(values, value, index + step, end, step, saturation, result);
+    }
+
+    private static int IncrementFrequency(byte[] frequencies, int offset, int saturation) {
+        int count = frequencies[offset] & 255;
+        if (count < saturation) {
+            count = count + 1;
+            frequencies[offset] = (byte)count;
+        }
+        return count;
+    }
+
+    private static int IncrementPackedFrequency(byte[] frequencies, int bit, int bits, int saturation) {
+        int offset = bit / 8;
+        int shift = bit % 8;
+        int width = shift + bits;
+        int window = frequencies[offset] & 255;
+        if (width > 8) { window = window | ((frequencies[offset + 1] & 255) << 8); }
+        if (width > 16) { window = window | ((frequencies[offset + 2] & 255) << 16); }
+        int count = (window >> shift) & ((1 << bits) - 1);
+        if (count >= saturation) { return count; }
+
+        // The increment is within this counter's capacity, so it cannot carry into its neighbor.
+        window = window + (1 << shift);
+        frequencies[offset] = (byte)(window & 255);
+        if (width > 8) { frequencies[offset + 1] = (byte)((window >> 8) & 255); }
+        if (width > 16) { frequencies[offset + 2] = (byte)((window >> 16) & 255); }
+        return count + 1;
+    }
+
+    private static int CountEqual(int[] values, int value, int start, int end, int step, int saturation,
+    ListExecution result) {
+        int count = 1;
+        for (int i = start; i != end && count < saturation; i = i + step) {
+            result.work = result.work + 1;
+            if (values[i] == value) { count = count + 1; }
+        }
+        return count;
+    }
+
+    private static ListExecution Complete(ListExecution result, int[] output, bool keepLast) {
+        int size = output == null ? 0 : result.count;
+        result.items = new int[size];
+        for (int i = 0; i < size; i = i + 1) { result.items[i] = output[i]; }
+        if (keepLast && output != null) {
+            int swaps = size / 2;
+            for (int i = 0; i < swaps; i = i + 1) {
+                int opposite = size - 1 - i;
+                int value = result.items[i];
+                result.items[i] = result.items[opposite];
+                result.items[opposite] = value;
+            }
+            result.work = result.work + swaps;
+        }
+        return result;
+    }
+}

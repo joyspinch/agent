@@ -1,0 +1,112 @@
+using System.Collections.Generic;
+using Growth.Core;
+
+namespace Growth.Training;
+
+public class ListPolicyTraining {
+    public ListKnowledge candidate;
+    public int probes;
+    public int validationCases;
+    // Two input vectors per bucket, ordered by bucket then size.
+    public int[][] buildInputs;
+    public int[][] confirmationInputs;
+    // Work totals indexed by bucket.
+    public int[] scanWork;
+    public int[] bitmapWork;
+    public int[] confirmationScanWork;
+    public int[] confirmationBitmapWork;
+    public bool passed;
+}
+
+public class ListPolicyTrainer {
+    public static ListPolicyTraining Train(ListKnowledge prior) {
+        Numeric.Require(prior != null, "Missing prior list knowledge");
+        ListPolicyTraining result = new ListPolicyTraining();
+        result.candidate = prior;
+        int[] buildSizes = new int[] {8, 16, 64, 128, 256, 512};
+        int[] confirmationSizes = new int[] {7, 15, 63, 127, 255, 511};
+        result.buildInputs = new int[buildSizes.Length][];
+        result.confirmationInputs = new int[confirmationSizes.Length][];
+        result.scanWork = new int[ListKnowledge.BucketCount];
+        result.bitmapWork = new int[ListKnowledge.BucketCount];
+        result.confirmationScanWork = new int[ListKnowledge.BucketCount];
+        result.confirmationBitmapWork = new int[ListKnowledge.BucketCount];
+        bool correct = true;
+        for (int i = 0; i < buildSizes.Length; i = i + 1) {
+            int[] values = ListPolicyTrainer.BuildProbe(buildSizes[i]);
+            result.buildInputs[i] = values;
+            if (!ListPolicyTrainer.Compare(values, result.scanWork, result.bitmapWork)) { correct = false; }
+            result.probes = result.probes + 1;
+        }
+        for (int i = 0; i < confirmationSizes.Length; i = i + 1) {
+            int[] values = ListPolicyTrainer.ConfirmationProbe(confirmationSizes[i]);
+            result.confirmationInputs[i] = values;
+            if (!ListPolicyTrainer.Compare(values, result.confirmationScanWork, result.confirmationBitmapWork)) { correct = false; }
+            result.validationCases = result.validationCases + 1;
+        }
+
+        int version = prior.Version();
+        if (correct && version < ListKnowledge.MaximumVersion) {
+            int[] choices = new int[ListKnowledge.BucketCount];
+            for (int bucket = 0; bucket < choices.Length; bucket = bucket + 1) {
+                if (result.bitmapWork[bucket] < result.scanWork[bucket]
+                && result.confirmationBitmapWork[bucket] < result.confirmationScanWork[bucket]) {
+                    choices[bucket] = 1;
+                }
+            }
+            result.candidate = new ListKnowledge(version + 1, choices);
+            result.passed = true;
+        }
+        return result;
+    }
+
+    private static int[] BuildProbe(int size) {
+        int[] values = new int[size];
+        for (int i = 0; i < size; i = i + 1) {
+            // The odd stride makes each generated prefix distinct over this domain.
+            values[i] = (29 * i + size) % 2048 - 1024;
+        }
+        return values;
+    }
+
+    private static int[] ConfirmationProbe(int size) {
+        int[] values = new int[size];
+        for (int i = 0; i < size; i = i + 1) {
+            values[i] = (113 * i + 17 + size) % 1024 - 512;
+        }
+        values[0] = 1023;
+        values[1] = -1024;
+        values[size - 3] = 1023;
+        values[size - 2] = 0;
+        values[size - 1] = -1024;
+        return values;
+    }
+
+    private static bool Compare(int[] values, int[] scanWork, int[] bitmapWork) {
+        List<int> expected = new List<int>();
+        for (int i = 0; i < values.Length; i = i + 1) {
+            int value = values[i];
+            if (!expected.Contains(value)) { expected.Add(value); }
+        }
+        ListRequirement requirement = new ListRequirement(0, 0, values.Length, ListPlan.BitmapBytes, 1);
+        ListExecution scan = ListProgram.Run(new ListPlan(requirement, 0), values);
+        ListExecution bitmap = ListProgram.Run(new ListPlan(requirement, 1), values);
+        int bucket = ListKnowledge.Bucket(values.Length);
+        scanWork[bucket] = scanWork[bucket] + scan.work;
+        bitmapWork[bucket] = bitmapWork[bucket] + bitmap.work;
+        return scan.work >= 0 && bitmap.work == ListPlan.BitmapWords + values.Length
+        && ListPolicyTrainer.Matches(scan, expected, 0)
+        && ListPolicyTrainer.Matches(bitmap, expected, ListPlan.BitmapBytes);
+    }
+
+    internal static bool Matches(ListExecution execution, List<int> expected, int workspaceBytes) {
+        if (execution.count != expected.Count || execution.workspaceBytes != workspaceBytes
+        || execution.items.Length != expected.Count) {
+            return false;
+        }
+        for (int i = 0; i < expected.Count; i = i + 1) {
+            if (execution.items[i] != expected[i]) { return false; }
+        }
+        return true;
+    }
+}

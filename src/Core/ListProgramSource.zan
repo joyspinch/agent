@@ -1,0 +1,350 @@
+using System;
+
+namespace Growth.Core;
+
+public class ListProgramSource {
+    public static string Emit(ListPlan plan) {
+        Numeric.Require(plan != null, "List plan must not be null");
+        bool python = plan.Target() == 0;
+        string rejection = ListProgramSource.Rejection(plan, python);
+        if (python) {
+            return ListProgramSource.EmitPython(plan, rejection, "solve");
+        }
+        return ListProgramSource.EmitZan(plan, rejection);
+    }
+
+    private static string FilterRejection(int filter, bool python) {
+        if (filter == 1) { return "value <= 0"; }
+        if (filter == 2) { return "value < 0"; }
+        if (filter == 3) { return "value >= 0"; }
+        if (filter == 4) { return "value > 0"; }
+        if (filter == 5) { return "value != 0"; }
+        if (filter == 6) { return "value == 0"; }
+        if (filter == 7) { return python ? "True" : "true"; }
+        return "";
+    }
+
+    private static string Rejection(ListPlan plan, bool python) {
+        string sign = ListProgramSource.FilterRejection(plan.Filter(), python);
+        ListValueRange range = plan.ValueRange();
+        if (range == null) { return sign; }
+        string join = python ? " or " : " || ";
+        string bounds = "value < " + Convert.ToString(range.Minimum()) + join + "value > " + Convert.ToString(range.Maximum());
+        return sign == "" ? bounds : sign + join + bounds;
+    }
+
+    internal static string EmitSelection(ListPlan plan) {
+        return ListProgramSource.EmitPython(plan, ListProgramSource.Rejection(plan, true), "_select");
+    }
+
+    public static string PythonStage(ListPlan plan, int index) {
+        Numeric.Require(plan.Target() == 0, "Task graph list stage requires Python target");
+        return ListProgramSource.EmitPython(plan, ListProgramSource.Rejection(plan, true), "_stage" + Convert.ToString(index));
+    }
+
+    public static string PythonInputCheck(int maximumItems, string parameter = "values") {
+        return "    if type(" + parameter + ") is not list or len(" + parameter + ") > " + Convert.ToString(maximumItems) + ":\n"
+        + "        raise ValueError(\"Expected a list within the item limit\")\n"
+        + "    for value in " + parameter + ":\n"
+        + "        if type(value) is not int or value < " + Convert.ToString(ListPlan.MinimumValue)
+        + " or value > " + Convert.ToString(ListPlan.MaximumValue) + ":\n"
+        + "            raise ValueError(\"List item is outside the integer domain\")\n";
+    }
+
+    private static string EmitPython(ListPlan plan, string rejection, string name) {
+        bool countOnly = plan.Output() == 1;
+        bool keepLast = plan.Occurrence() == ListRequirement.LastOccurrence;
+        string outputStatement = countOnly ? "count += 1\n" : "result.append(value)\n";
+        string source = "def " + name + "(values):\n" + ListProgramSource.PythonInputCheck(plan.MaxItems()) + "\n";
+        ListFrequencyPlan frequency = plan.Frequency();
+        if (frequency != null && frequency.UsesAdjacentScan()) {
+            source = source + "    if len(values) < " + Convert.ToString(frequency.Interval().Minimum()) + ":\n"
+            + (countOnly ? "        return 0\n" : "        return []\n");
+        }
+        source = source + (countOnly ? "    count = 0\n" : "    result = []\n");
+        if (frequency != null) {
+            source = source + ListProgramSource.FrequencyPython(frequency, keepLast, rejection);
+        } else { source = source + ListProgramSource.DedupPython(plan, keepLast, rejection, outputStatement); }
+        source = source + "        " + outputStatement;
+        if (keepLast && !countOnly) { source = source + "    result.reverse()\n"; }
+        return source + (countOnly ? "    return count\n" : "    return result\n");
+    }
+
+    private static string DedupPython(ListPlan plan, bool keepLast, string rejection, string outputStatement) {
+        bool lazyBitmap = plan.Algorithm() == 2;
+        bool bitmap = lazyBitmap || plan.Algorithm() == 1;
+        string firstSentinel = Convert.ToString(ListPlan.MinimumValue - 1);
+        string domainOffset = Convert.ToString(-ListPlan.MinimumValue);
+        string source = "";
+        if (bitmap) {
+            if (lazyBitmap) {
+                source = source + "    first = " + firstSentinel + "\n"
+                + "    seen = None\n";
+            } else {
+                source = source + "    seen = bytearray(" + Convert.ToString(ListPlan.BitmapBytes) + ")\n";
+            }
+            source = source + (keepLast ? "    for value in reversed(values):\n" : "    for value in values:\n");
+        } else if (plan.Occurrence() == ListRequirement.AllOccurrences) {
+            source = "    for value in values:\n";
+        } else if (keepLast) {
+            source = source + "    for i in range(len(values) - 1, -1, -1):\n"
+            + "        value = values[i]\n";
+        } else {
+            source = source + "    for i, value in enumerate(values):\n";
+        }
+        if (rejection != "") {
+            source = source + "        if " + rejection + ":\n"
+            + "            continue\n";
+        }
+        if (lazyBitmap) {
+            source = source + "        if seen is None:\n"
+            + "            if value == first:\n"
+            + "                continue\n"
+            + "            if first == " + firstSentinel + ":\n"
+            + "                first = value\n"
+            + "                " + outputStatement
+            + "                continue\n"
+            + "            seen = bytearray(" + Convert.ToString(ListPlan.BitmapBytes) + ")\n"
+            + "            first_offset = first + " + domainOffset + "\n"
+            + "            seen[first_offset // 8] = 1 << (first_offset % 8)\n";
+        }
+        if (bitmap) {
+            source = source + "        offset = value + " + domainOffset + "\n"
+            + "        slot = offset // 8\n"
+            + "        mask = 1 << (offset % 8)\n"
+            + "        if (seen[slot] & mask) != 0:\n"
+            + "            continue\n"
+            + "        seen[slot] |= mask\n";
+        } else if (plan.Occurrence() != ListRequirement.AllOccurrences) {
+            string probeStart = keepLast ? "len(values) - 1" : "0";
+            string probeCondition = keepLast ? "j > i" : "j < i";
+            string probeStep = keepLast ? "j -= 1" : "j += 1";
+            source = source + "        j = " + probeStart + "\n"
+            + "        while " + probeCondition + " and values[j] != value:\n"
+            + "            " + probeStep + "\n"
+            + "        if " + probeCondition + ":\n"
+            + "            continue\n";
+        }
+        return source;
+    }
+
+    private static string FrequencyPython(ListFrequencyPlan plan, bool keepLast, string rejection) {
+        string filter = rejection == "" ? "" : "        if " + rejection + ":\n            continue\n";
+        string cap = Convert.ToString(plan.Saturation());
+        string offset = "        offset = value + " + Convert.ToString(-ListPlan.MinimumValue) + "\n";
+        bool prefix = plan.IsPrefix();
+        string source;
+        if (plan.UsesPackedTable()) {
+            int bits = plan.CounterBits();
+            string width = Convert.ToString(bits);
+            string mask = Convert.ToString((1 << bits) - 1);
+            source = "    frequencies = bytearray(" + Convert.ToString(plan.WorkspaceBytes()) + ")\n"
+            + "    for value in values:\n" + filter
+            + "        bit = (value + " + Convert.ToString(-ListPlan.MinimumValue) + ") * " + width + "\n"
+            + "        offset = bit // 8\n        shift = bit % 8\n        width = shift + " + width + "\n"
+            + "        window = frequencies[offset]\n"
+            + "        if width > 8:\n            window |= frequencies[offset + 1] << 8\n"
+            + "        if width > 16:\n            window |= frequencies[offset + 2] << 16\n"
+            + "        occurrences = (window >> shift) & " + mask + "\n"
+            + "        if occurrences < " + cap + ":\n            occurrences += 1\n            window += 1 << shift\n"
+            + "            frequencies[offset] = window & 255\n"
+            + "            if width > 8:\n                frequencies[offset + 1] = (window >> 8) & 255\n"
+            + "            if width > 16:\n                frequencies[offset + 2] = (window >> 16) & 255\n";
+        } else if (plan.UsesTable()) {
+            source = "    frequencies = bytearray(" + Convert.ToString(ListFrequencyPlan.TableBytes) + ")\n"
+            + "    for value in values:\n" + filter + offset
+            + "        if frequencies[offset] < " + cap + ":\n"
+            + "            frequencies[offset] += 1\n";
+            if (!prefix) {
+                source = source + (keepLast ? "    for value in reversed(values):\n" : "    for value in values:\n") + filter + offset;
+            }
+            source = source + "        occurrences = frequencies[offset]\n";
+            if (!prefix) { source = source + "        frequencies[offset] = 0\n"; }
+        } else if (plan.UsesAdjacentScan()) {
+            source = "    previous_count = 0\n    for i, value in enumerate(values):\n" + filter
+            + "        occurrences = 1\n        if i > 0 and " + cap + " > 1:\n"
+            + "            if values[i - 1] == value:\n"
+            + "                occurrences = previous_count + 1 if previous_count < " + cap + " else " + cap + "\n"
+            + "            else:\n                for j in range(i - 2, -1, -1):\n"
+            + "                    if occurrences >= " + cap + ":\n                        break\n"
+            + "                    if values[j] == value:\n                        occurrences += 1\n"
+            + "        previous_count = occurrences\n";
+        } else {
+            source = (keepLast ? "    for i in range(len(values) - 1, -1, -1):\n        value = values[i]\n"
+            : "    for i, value in enumerate(values):\n") + filter;
+            if (!prefix) {
+                string limit = keepLast ? "j > i" : "j < i";
+                source = source + "        j = " + (keepLast ? "len(values) - 1" : "0") + "\n"
+                + "        while " + limit + " and values[j] != value:\n"
+                + (keepLast ? "            j -= 1\n" : "            j += 1\n")
+                + "        if " + limit + ":\n            continue\n";
+            }
+            source = source + "        occurrences = 1\n"
+            + (keepLast || prefix ? "        for j in range(i - 1, -1, -1):\n" : "        for j in range(i + 1, len(values)):\n")
+            + "            if occurrences >= " + cap + ":\n                break\n"
+            + "            if values[j] == value:\n                occurrences += 1\n";
+        }
+        return source + "        if occurrences < " + Convert.ToString(plan.Interval().Minimum())
+        + " or occurrences > " + Convert.ToString(plan.Interval().Maximum()) + ":\n            continue\n";
+    }
+
+    private static string EmitZan(ListPlan plan, string rejection) {
+        bool countOnly = plan.Output() == 1;
+        bool keepLast = plan.Occurrence() == ListRequirement.LastOccurrence;
+        string outputStatement = countOnly ? "count = count + 1;\n" : "result.Add(value);\n";
+        string source = "using System;\n";
+        if (!countOnly) {
+            source = source + "using System.Collections.Generic;\n";
+        }
+        source = source + "\npublic class ListSolution {\n"
+        + "    public static " + (countOnly ? "int" : "int[]") + " Solve(int[] values) {\n"
+        + "        if (values == null || values.Length > " + Convert.ToString(plan.MaxItems()) + ") {\n"
+        + "            throw new ArgumentException(\"Expected an array within the item limit\");\n"
+        + "        }\n"
+        + "        for (int i = 0; i < values.Length; i = i + 1) {\n"
+        + "            int value = values[i];\n"
+        + "            if (value < " + Convert.ToString(ListPlan.MinimumValue)
+        + " || value > " + Convert.ToString(ListPlan.MaximumValue) + ") {\n"
+        + "                throw new ArgumentException(\"List item is outside the integer domain\");\n"
+        + "            }\n"
+        + "        }\n\n";
+
+        ListFrequencyPlan frequency = plan.Frequency();
+        if (frequency != null && frequency.UsesAdjacentScan()) {
+            source = source + "        if (values.Length < " + Convert.ToString(frequency.Interval().Minimum()) + ") {\n"
+            + (countOnly ? "            return 0;\n" : "            return new int[0];\n") + "        }\n";
+        }
+        source = source + (countOnly ? "        int count = 0;\n" : "        List<int> result = new List<int>();\n");
+        if (frequency != null) { source = source + ListProgramSource.FrequencyZan(frequency, keepLast, rejection); }
+        else { source = source + ListProgramSource.DedupZan(plan, keepLast, rejection, outputStatement); }
+        source = source + "            " + outputStatement + "        }\n";
+        if (keepLast && !countOnly) { source = source + "        result.Reverse();\n"; }
+        return source + (countOnly ? "        return count;\n" : "        return result.ToArray();\n") + "    }\n}\n";
+    }
+
+    private static string DedupZan(ListPlan plan, bool keepLast, string rejection, string outputStatement) {
+        bool lazyBitmap = plan.Algorithm() == 2;
+        bool bitmap = lazyBitmap || plan.Algorithm() == 1;
+        string firstSentinel = Convert.ToString(ListPlan.MinimumValue - 1);
+        string domainOffset = Convert.ToString(-ListPlan.MinimumValue);
+        string source = "";
+        if (lazyBitmap) {
+            source = source + "        int first = " + firstSentinel + ";\n"
+            + "        int[] seen = null;\n";
+        } else if (bitmap) {
+            source = source + "        int[] seen = new int[" + Convert.ToString(ListPlan.BitmapWords) + "];\n";
+        }
+        source = source + (keepLast ? "        for (int i = values.Length - 1; i >= 0; i = i - 1) {\n"
+        : "        for (int i = 0; i < values.Length; i = i + 1) {\n")
+        + "            int value = values[i];\n";
+        if (rejection != "") {
+            source = source + "            if (" + rejection + ") {\n"
+            + "                continue;\n"
+            + "            }\n";
+        }
+        if (lazyBitmap) {
+            source = source + "            if (seen == null) {\n"
+            + "                if (value == first) {\n"
+            + "                    continue;\n"
+            + "                }\n"
+            + "                if (first == " + firstSentinel + ") {\n"
+            + "                    first = value;\n"
+            + "                    " + outputStatement
+            + "                    continue;\n"
+            + "                }\n"
+            + "                seen = new int[" + Convert.ToString(ListPlan.BitmapWords) + "];\n"
+            + "                int firstOffset = first + " + domainOffset + ";\n"
+            + "                seen[firstOffset / 32] = 1 << (firstOffset % 32);\n"
+            + "            }\n";
+        }
+        if (bitmap) {
+            source = source + "            int offset = value + " + domainOffset + ";\n"
+            + "            int word = offset / 32;\n"
+            + "            int mask = 1 << (offset % 32);\n"
+            + "            if ((seen[word] & mask) != 0) {\n"
+            + "                continue;\n"
+            + "            }\n"
+            + "            seen[word] = seen[word] | mask;\n";
+        } else if (plan.Occurrence() != ListRequirement.AllOccurrences) {
+            string probeStart = keepLast ? "values.Length - 1" : "0";
+            string probeCondition = keepLast ? "j > i" : "j < i";
+            string probeStep = keepLast ? "j - 1" : "j + 1";
+            source = source + "            int j = " + probeStart + ";\n"
+            + "            while (" + probeCondition + " && values[j] != value) {\n"
+            + "                j = " + probeStep + ";\n"
+            + "            }\n"
+            + "            if (" + probeCondition + ") {\n"
+            + "                continue;\n"
+            + "            }\n";
+        }
+        return source;
+    }
+
+    private static string FrequencyZan(ListFrequencyPlan plan, bool keepLast, string rejection) {
+        string filter = rejection == "" ? "" : "            if (" + rejection + ") {\n                continue;\n            }\n";
+        string cap = Convert.ToString(plan.Saturation());
+        string offset = "            int offset = value + " + Convert.ToString(-ListPlan.MinimumValue) + ";\n";
+        const string forward = "        for (int i = 0; i < values.Length; i = i + 1) {\n";
+        string ordered = keepLast ? "        for (int i = values.Length - 1; i >= 0; i = i - 1) {\n" : forward;
+        const string value = "            int value = values[i];\n";
+        bool prefix = plan.IsPrefix();
+        string source;
+        if (plan.UsesPackedTable()) {
+            int bits = plan.CounterBits();
+            string width = Convert.ToString(bits);
+            string mask = Convert.ToString((1 << bits) - 1);
+            source = "        byte[] frequencies = new byte[" + Convert.ToString(plan.WorkspaceBytes()) + "];\n"
+            + forward + value + filter
+            + "            int bit = (value + " + Convert.ToString(-ListPlan.MinimumValue) + ") * " + width + ";\n"
+            + "            int offset = bit / 8;\n            int shift = bit % 8;\n            int width = shift + " + width + ";\n"
+            + "            int window = frequencies[offset] & 255;\n"
+            + "            if (width > 8) {\n                window = window | ((frequencies[offset + 1] & 255) << 8);\n            }\n"
+            + "            if (width > 16) {\n                window = window | ((frequencies[offset + 2] & 255) << 16);\n            }\n"
+            + "            int occurrences = (window >> shift) & " + mask + ";\n"
+            + "            if (occurrences < " + cap + ") {\n                occurrences = occurrences + 1;\n"
+            + "                window = window + (1 << shift);\n                frequencies[offset] = (byte)(window & 255);\n"
+            + "                if (width > 8) {\n                    frequencies[offset + 1] = (byte)((window >> 8) & 255);\n                }\n"
+            + "                if (width > 16) {\n                    frequencies[offset + 2] = (byte)((window >> 16) & 255);\n                }\n"
+            + "            }\n";
+        } else if (plan.UsesTable()) {
+            const string load = "            int occurrences = frequencies[offset] & 255;\n";
+            source = "        byte[] frequencies = new byte[" + Convert.ToString(ListFrequencyPlan.TableBytes) + "];\n"
+            + forward + value + filter + offset + load + "            if (occurrences < " + cap + ") {\n";
+            if (prefix) {
+                source = source + "                occurrences = occurrences + 1;\n"
+                + "                frequencies[offset] = (byte)occurrences;\n            }\n";
+            } else {
+                source = source + "                frequencies[offset] = (byte)(occurrences + 1);\n            }\n        }\n"
+                + ordered + value + filter + offset + load + "            frequencies[offset] = 0;\n";
+            }
+        } else if (plan.UsesAdjacentScan()) {
+            source = "        int previousCount = 0;\n" + forward + value + filter
+            + "            int occurrences = 1;\n            if (i > 0 && " + cap + " > 1) {\n"
+            + "                if (values[i - 1] == value) {\n"
+            + "                    occurrences = previousCount < " + cap + " ? previousCount + 1 : " + cap + ";\n"
+            + "                } else {\n"
+            + "                    for (int k = i - 2; k >= 0 && occurrences < " + cap + "; k = k - 1) {\n"
+            + "                        if (values[k] == value) {\n                            occurrences = occurrences + 1;\n                        }\n"
+            + "                    }\n                }\n            }\n"
+            + "            previousCount = occurrences;\n";
+        } else {
+            source = ordered + value + filter;
+            if (!prefix) {
+                string limit = keepLast ? "j > i" : "j < i";
+                source = source + "            int j = " + (keepLast ? "values.Length - 1" : "0") + ";\n"
+                + "            while (" + limit + " && values[j] != value) {\n"
+                + "                j = " + (keepLast ? "j - 1" : "j + 1") + ";\n            }\n"
+                + "            if (" + limit + ") {\n                continue;\n            }\n";
+            }
+            source = source + "            int occurrences = 1;\n"
+            + (keepLast || prefix ? "            for (int k = i - 1; k >= 0; k = k - 1) {\n"
+            : "            for (int k = i + 1; k < values.Length; k = k + 1) {\n")
+            + "                if (occurrences >= " + cap + ") {\n                    break;\n                }\n"
+            + "                if (values[k] == value) {\n                    occurrences = occurrences + 1;\n                }\n"
+            + "            }\n";
+        }
+        return source + "            if (occurrences < " + Convert.ToString(plan.Interval().Minimum())
+        + " || occurrences > " + Convert.ToString(plan.Interval().Maximum()) + ") {\n"
+        + "                continue;\n            }\n";
+    }
+}

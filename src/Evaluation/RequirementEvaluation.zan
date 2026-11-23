@@ -1,0 +1,167 @@
+using System.Collections.Generic;
+using Growth.Core;
+using Growth.Tasks;
+
+namespace Growth.Evaluation;
+
+public class RequirementTaskEvaluation {
+    public string id;
+    public string text;
+    public string expectedKey;
+    public string key;
+    public string source;
+    public int kind;
+    public int status;
+    public int work;
+    public int ruleCount;
+    public int cases;
+    public int passed;
+    public bool structureCorrect;
+}
+
+public class RequirementEvaluationResult {
+    public int atomicTasks;
+    public int atomicCorrect;
+    public int compositeTasks;
+    public int compositeCorrect;
+    public int rejectionTasks;
+    public int rejectionCorrect;
+    public int accepted;
+    public int unknown;
+    public int ambiguous;
+    public int budget;
+    public int behaviorCases;
+    public int behaviorPassed;
+    public List<RequirementTaskEvaluation> tasks;
+}
+
+public class RequirementEvaluation {
+    private static RequirementEvaluationResult Measure(RequirementPredictor student, RequirementDemonstration[] demonstrations,
+    List<RequirementTask> tasks) {
+        bool memory = demonstrations != null;
+        Numeric.Require(memory || student != null, "Missing requirement predictor");
+        string[] texts = new string[0];
+        if (memory) {
+            texts = new string[demonstrations.Length];
+            for (int i = 0; i < demonstrations.Length; i = i + 1) {
+                RequirementDemonstration demonstration = demonstrations[i];
+                Numeric.Require(demonstration != null && demonstration.expression != null,
+                "Invalid requirement memorization demonstration");
+                texts[i] = RequirementTokens.Normalize(demonstration.text);
+            }
+        }
+        RequirementEvaluationResult result = new RequirementEvaluationResult();
+        result.tasks = new List<RequirementTaskEvaluation>();
+        for (int index = 0; index < tasks.Count; index = index + 1) {
+            RequirementTask task = tasks[index];
+            RequirementTaskEvaluation row = new RequirementTaskEvaluation();
+            row.id = task.id;
+            row.text = task.text;
+            row.kind = task.kind;
+            row.key = "";
+            row.expectedKey = "";
+            row.source = "";
+            RequirementExpression expression = null;
+            if (memory) {
+                string text = RequirementTokens.Normalize(task.text);
+                bool conflict = false;
+                for (int i = 0; i < demonstrations.Length; i = i + 1) {
+                    row.work = row.work + 1;
+                    if (text == texts[i]) {
+                        RequirementExpression matched = demonstrations[i].expression;
+                        if (expression == null) {
+                            expression = matched;
+                        } else if (expression.key != matched.key) {
+                            conflict = true;
+                        }
+                    }
+                }
+                // Exact full-text lookup never invokes the learned grammar or resolves a conflict by order.
+                row.status = expression == null ? 1 : 0;
+                if (conflict) {
+                    row.status = 2;
+                    expression = null;
+                }
+            } else {
+                RequirementPrediction prediction = student.Predict(task.text);
+                Numeric.Require(prediction != null, "Missing requirement prediction");
+                row.status = prediction.status;
+                row.work = prediction.work;
+                row.ruleCount = prediction.ruleCount;
+                expression = prediction.expression;
+            }
+            Numeric.Require(row.status >= 0 && row.status <= 3 && row.work >= 0 && row.ruleCount >= 0,
+            "Invalid requirement prediction status or counters");
+            Numeric.Require((row.status == 0) == (expression != null),
+            "Requirement prediction expression does not match its status");
+
+            // Freeze the full-text parse before looking at expected structure or executing the oracle.
+            StructuredProgram program = null;
+            if (expression != null) {
+                row.key = expression.key;
+                program = expression.BuildProgram();
+                row.source = program.PythonSource("solve");
+            }
+            if (task.kind == RequirementTasks.RejectionKind) {
+                // Ambiguity and exhausted budgets remain visible failures, rather than successful rejection.
+                row.structureCorrect = row.status == 1;
+                result.rejectionTasks = result.rejectionTasks + 1;
+                if (row.structureCorrect) { result.rejectionCorrect = result.rejectionCorrect + 1; }
+            } else {
+                row.expectedKey = task.expression.key;
+                row.structureCorrect = expression != null && expression.key == task.expression.key &&
+                expression.type == task.expression.type && expression.nodeCount == task.expression.nodeCount;
+                row.cases = RequirementTasks.InputCount();
+                StructuredProgram oracle = task.expression.BuildProgram();
+                for (int input = 0; input < row.cases; input = input + 1) {
+                    int x = RequirementTasks.X(input);
+                    int y = RequirementTasks.Y(input);
+                    int[] values = RequirementTasks.Values(input);
+                    ProgramValue expected = oracle.Execute(x, y, values);
+                    if (program != null) {
+                        ProgramValue actual = program.Execute(x, y, values);
+                        if (actual.SameValue(expected)) { row.passed = row.passed + 1; }
+                    }
+                }
+                if (task.kind == RequirementTasks.AtomicKind) {
+                    result.atomicTasks = result.atomicTasks + 1;
+                    if (row.structureCorrect) { result.atomicCorrect = result.atomicCorrect + 1; }
+                } else {
+                    result.compositeTasks = result.compositeTasks + 1;
+                    if (row.structureCorrect) { result.compositeCorrect = result.compositeCorrect + 1; }
+                }
+            }
+            if (row.status == 0) {
+                result.accepted = result.accepted + 1;
+            } else if (row.status == 1) {
+                result.unknown = result.unknown + 1;
+            } else if (row.status == 2) {
+                result.ambiguous = result.ambiguous + 1;
+            } else {
+                result.budget = result.budget + 1;
+            }
+            result.behaviorCases = result.behaviorCases + row.cases;
+            result.behaviorPassed = result.behaviorPassed + row.passed;
+            result.tasks.Add(row);
+        }
+        return result;
+    }
+
+    public static RequirementEvaluationResult Run(RequirementPredictor student) {
+        return RequirementEvaluation.RunOn(student, RequirementTasks.All());
+    }
+
+    public static RequirementEvaluationResult RunOn(RequirementPredictor student, List<RequirementTask> tasks) {
+        Numeric.Require(student != null, "Missing requirement student");
+        return RequirementEvaluation.Measure(student, null, tasks);
+    }
+
+    public static RequirementEvaluationResult RunMemorization(RequirementDemonstration[] demonstrations) {
+        return RequirementEvaluation.RunMemorizationOn(demonstrations, RequirementTasks.All());
+    }
+
+    public static RequirementEvaluationResult RunMemorizationOn(RequirementDemonstration[] demonstrations, List<RequirementTask> tasks) {
+        Numeric.Require(demonstrations != null, "Missing requirement memorization demonstrations");
+        return RequirementEvaluation.Measure(null, demonstrations, tasks);
+    }
+}

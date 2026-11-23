@@ -1,0 +1,126 @@
+using System.Collections.Generic;
+using System.Json;
+using Growth.Application;
+using Growth.Core;
+using Growth.Evaluation;
+
+namespace Growth.Infrastructure;
+
+public class SelectiveJson {
+    private static JsonValue Integers(int[] values) {
+        JsonValue result = JsonValue.NewArray();
+        for (int i = 0; i < values.Length; i = i + 1) {
+            result.Append(JsonValue.NewInt(values[i]));
+        }
+        return result;
+    }
+
+    private static double Coverage(int accepted, int count) {
+        return count == 0 ? 0.0 : (double)accepted / (double)count;
+    }
+
+    private static void ConditionalMetric(JsonValue obj, string key, double value, int count) {
+        if (count == 0) {
+            obj.Put(key, JsonValue.Parse("null"));
+        } else {
+            Numeric.Require(Numeric.IsFinite(value) && value >= 0.0, "Invalid selective metric: " + key);
+            obj.PutDouble(key, value);
+        }
+    }
+
+    public static JsonValue Predictions(List<SelectivePredictionTrace> traces, bool includeExpected) {
+        Numeric.Require(traces != null, "Missing selective prediction records");
+        JsonValue records = JsonValue.NewArray();
+        JsonValue nullValue = JsonValue.Parse("null");
+        for (int i = 0; i < traces.Count; i = i + 1) {
+            SelectivePredictionTrace trace = traces[i];
+            Numeric.Require(trace != null && Numeric.IsFinite(trace.input), "Invalid selective prediction input");
+            Numeric.Require(trace.operations != null && trace.predicted != null, "Missing selective prediction arrays");
+            Numeric.Require(trace.operations.Length > 0 && trace.predicted.Length == trace.operations.Length, "Selective prediction shape mismatch");
+            Numeric.Require(trace.acceptedSteps >= 0 && trace.acceptedSteps <= trace.operations.Length, "Invalid accepted prefix length");
+            Numeric.Require(trace.refusalReason >= 0 && trace.refusalReason <= 3, "Invalid selective refusal reason");
+            Numeric.Require((trace.acceptedSteps == trace.operations.Length && trace.refusalReason == 0) || (trace.acceptedSteps < trace.operations.Length && trace.refusalReason > 0), "Selective refusal/prefix mismatch");
+            if (includeExpected) {
+                Numeric.Require(trace.expected != null && trace.expected.Length == trace.operations.Length, "Selective expectation shape mismatch");
+            }
+            JsonValue expected = JsonValue.NewArray();
+            JsonValue predicted = JsonValue.NewArray();
+            for (int step = 0; step < trace.operations.Length; step = step + 1) {
+                Numeric.Require(trace.operations[step] >= 0 && trace.operations[step] < TransitionSpace.OperationCount, "Invalid selective prediction operation");
+                if (includeExpected) {
+                    Numeric.Require(Numeric.IsFinite(trace.expected[step]), "Non-finite selective expectation");
+                    expected.AppendDouble(trace.expected[step]);
+                }
+                if (step < trace.acceptedSteps) {
+                    Numeric.Require(Numeric.IsFinite(trace.predicted[step]), "Non-finite selective prediction");
+                    predicted.AppendDouble(trace.predicted[step]);
+                } else {
+                    predicted.Append(nullValue);
+                }
+            }
+            JsonValue record = JsonValue.NewObject();
+            record.PutDouble("input", trace.input);
+            record.Put("operations", SelectiveJson.Integers(trace.operations));
+            if (includeExpected) {
+                record.Put("expected", expected);
+            }
+            record.Put("predicted", predicted);
+            record.Put("acceptedSteps", JsonValue.NewInt(trace.acceptedSteps));
+            record.Put("refusalReason", JsonValue.NewInt(trace.refusalReason));
+            records.Append(record);
+        }
+        JsonValue root = JsonValue.NewObject();
+        root.Put("schemaVersion", JsonValue.NewInt(1));
+        root.Put("predictionKind", JsonValue.NewStr("selective-transition-v1"));
+        root.Put("records", records);
+        return root;
+    }
+
+    public static JsonValue Measurement(SelectiveModelMeasurement result) {
+        Numeric.Require(result != null && result.evaluation != null, "Missing selective measurement");
+        Numeric.Require(result.mode != null && result.mode.Length > 0, "Missing selective measurement mode");
+        SelectiveEvaluationResult evaluation = result.evaluation;
+        Numeric.Require(evaluation.singleAccepted != null && evaluation.singleCount != null && evaluation.singleMae != null, "Missing selective single-step arrays");
+        Numeric.Require(evaluation.singleAccepted.Length == TransitionSpace.OperationCount && evaluation.singleCount.Length == TransitionSpace.OperationCount && evaluation.singleMae.Length == TransitionSpace.OperationCount, "Selective single-step shape mismatch");
+        Numeric.Require(evaluation.compositionCount >= 0 && evaluation.compositionAccepted >= 0 && evaluation.compositionAccepted <= evaluation.compositionCount, "Invalid selective composition counts");
+        Numeric.Require(evaluation.compositionSuccesses >= 0 && evaluation.compositionSuccesses <= evaluation.compositionAccepted, "Invalid selective composition successes");
+        Numeric.Require(evaluation.trajectorySteps >= 0 && evaluation.totalTrajectorySteps >= evaluation.trajectorySteps, "Invalid selective trajectory counts");
+        Numeric.Require(evaluation.pendingRefusals >= 0 && evaluation.modelRefusals >= 0 && evaluation.domainRefusals >= 0 && evaluation.outOfRange >= 0, "Invalid selective refusal counts");
+        JsonValue coverage = JsonValue.NewArray();
+        JsonValue singleMae = JsonValue.NewArray();
+        for (int operation = 0; operation < TransitionSpace.OperationCount; operation = operation + 1) {
+            int accepted = evaluation.singleAccepted[operation];
+            int count = evaluation.singleCount[operation];
+            Numeric.Require(accepted >= 0 && count >= accepted, "Invalid selective single-step counts");
+            coverage.AppendDouble(SelectiveJson.Coverage(accepted, count));
+            if (accepted == 0) {
+                singleMae.Append(JsonValue.Parse("null"));
+            } else {
+                double mae = evaluation.singleMae[operation];
+                Numeric.Require(Numeric.IsFinite(mae) && mae >= 0.0, "Invalid selective single-step error");
+                singleMae.AppendDouble(mae);
+            }
+        }
+        JsonValue metrics = JsonValue.NewObject();
+        metrics.Put("mode", JsonValue.NewStr(result.mode));
+        metrics.Put("singleAccepted", SelectiveJson.Integers(evaluation.singleAccepted));
+        metrics.Put("singleCount", SelectiveJson.Integers(evaluation.singleCount));
+        metrics.Put("singleCoverage", coverage);
+        metrics.Put("singleMae", singleMae);
+        metrics.Put("compositionCount", JsonValue.NewInt(evaluation.compositionCount));
+        metrics.Put("compositionAccepted", JsonValue.NewInt(evaluation.compositionAccepted));
+        metrics.PutDouble("compositionCoverage", SelectiveJson.Coverage(evaluation.compositionAccepted, evaluation.compositionCount));
+        SelectiveJson.ConditionalMetric(metrics, "compositionMae", evaluation.compositionMae, evaluation.compositionAccepted);
+        SelectiveJson.ConditionalMetric(metrics, "compositionMaxError", evaluation.compositionMaxError, evaluation.compositionAccepted);
+        SelectiveJson.ConditionalMetric(metrics, "conditionalSuccessRate", SelectiveJson.Coverage(evaluation.compositionSuccesses, evaluation.compositionAccepted), evaluation.compositionAccepted);
+        metrics.PutDouble("overallSuccessRate", SelectiveJson.Coverage(evaluation.compositionSuccesses, evaluation.compositionCount));
+        metrics.Put("trajectorySteps", JsonValue.NewInt(evaluation.trajectorySteps));
+        metrics.Put("totalTrajectorySteps", JsonValue.NewInt(evaluation.totalTrajectorySteps));
+        SelectiveJson.ConditionalMetric(metrics, "trajectoryMae", evaluation.trajectoryMae, evaluation.trajectorySteps);
+        metrics.Put("pendingRefusals", JsonValue.NewInt(evaluation.pendingRefusals));
+        metrics.Put("modelRefusals", JsonValue.NewInt(evaluation.modelRefusals));
+        metrics.Put("domainRefusals", JsonValue.NewInt(evaluation.domainRefusals));
+        metrics.Put("outOfRange", JsonValue.NewInt(evaluation.outOfRange));
+        return metrics;
+    }
+}

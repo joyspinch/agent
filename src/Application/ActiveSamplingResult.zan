@@ -1,0 +1,10 @@
+using System.Collections.Generic;
+
+namespace Growth.Application;
+
+public class ActiveSamplingResult {
+    public int trainingGridSize;
+    public int fitLabelsPerOperation;
+    public int selectionLabelsPerOperation;
+    public List<ActiveSamplingRunResult> runs;
+}

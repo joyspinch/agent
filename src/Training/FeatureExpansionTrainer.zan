@@ -1,0 +1,367 @@
+using System;
+using System.Collections.Generic;
+using Growth.Core;
+using Growth.Models;
+
+namespace Growth.Training;
+
+public class FeatureExpansionTrainer {
+    private int trainingGridSize;
+    private ExpansionOperationState[] operations;
+    private GuardedTransition[] models;
+    private double maximumMse;
+    private double maximumAbsoluteError;
+    private int observedSamples;
+    private int fitSamples;
+    private int selectionSamples;
+    private int confirmationSamples;
+    private int candidateFitObservations;
+    private int candidateFitPointInsertions;
+    private int solveCount;
+    private int selectionPredictions;
+    private int confirmationPredictions;
+    private int refitPointInsertions;
+    private int expansionOperations;
+
+    public FeatureExpansionTrainer(int trainingGridSize, double maximumMse, double maximumAbsoluteError) {
+        Numeric.Require(trainingGridSize >= 8 && trainingGridSize <= TransitionSpace.MaximumTrainingGridSize
+        && trainingGridSize % 4 == 0, "Invalid feature expansion training grid");
+        Numeric.Require(Numeric.IsFinite(maximumMse) && maximumMse >= 0.0
+        && Numeric.IsFinite(maximumAbsoluteError) && maximumAbsoluteError >= 0.0,
+        "Invalid feature expansion thresholds");
+        this.trainingGridSize = trainingGridSize;
+        this.maximumMse = maximumMse;
+        this.maximumAbsoluteError = maximumAbsoluteError;
+        this.operations = new ExpansionOperationState[TransitionSpace.OperationCount];
+        for (int operation = 0; operation < this.operations.Length; operation = operation + 1) {
+            this.operations[operation] = new ExpansionOperationState(operation, trainingGridSize);
+        }
+        this.models = new GuardedTransition[2];
+        this.models[0] = new GuardedTransition(ExpansionFeature.BaseCount());
+        this.models[1] = new GuardedTransition(ExpansionFeature.Count());
+    }
+
+    public GuardedTransition Model(int mode) {
+        Numeric.Require(mode >= 0 && mode < this.models.Length, "Invalid expansion model mode");
+        return this.models[mode];
+    }
+
+    private double TrainingInput(int gridIndex) {
+        return -1.0 + 2.0 * (double)gridIndex / (double)(this.trainingGridSize - 1);
+    }
+
+    private static int AddCount(int count, int addition) {
+        Numeric.Require(count >= 0 && addition >= 0 && count <= 2147483647 - addition,
+        "Feature expansion count overflow");
+        return count + addition;
+    }
+
+    private static int MultiplyCount(int count, int multiplier) {
+        Numeric.Require(count >= 0 && multiplier > 0 && count <= 2147483647 / multiplier,
+        "Feature expansion count overflow");
+        return count * multiplier;
+    }
+
+    public void Observe(Sample sample) {
+        Numeric.Require(sample != null, "Missing feature expansion sample");
+        TransitionSpace.CheckInput(sample.input, sample.operation);
+        Numeric.Require(sample.gridIndex >= 0 && sample.gridIndex < this.trainingGridSize,
+        "Feature expansion grid index out of range");
+        Numeric.Require(sample.input == this.TrainingInput(sample.gridIndex), "Sample does not match the training grid");
+        Numeric.Require(Numeric.IsFinite(sample.target), "Feature expansion target must be finite");
+        ExpansionOperationState state = this.operations[sample.operation];
+        Numeric.Require(state.completed == 0, "Cannot observe a completed operation");
+        int priorCount = state.gridCounts[sample.gridIndex];
+        Numeric.Require(priorCount == 0 || state.targets[sample.gridIndex] == sample.target,
+        "Conflicting label for an existing training grid point");
+        int nextCount = FeatureExpansionTrainer.AddCount(priorCount, 1);
+        int nextObserved = FeatureExpansionTrainer.AddCount(this.observedSamples, 1);
+        int nextFit = this.fitSamples;
+        int nextSelection = this.selectionSamples;
+        int nextConfirmation = this.confirmationSamples;
+        int split = sample.gridIndex % 4;
+        if (split >= 2) {
+            nextFit = FeatureExpansionTrainer.AddCount(nextFit, 1);
+        } else if (split == 1) {
+            nextSelection = FeatureExpansionTrainer.AddCount(nextSelection, 1);
+        } else {
+            nextConfirmation = FeatureExpansionTrainer.AddCount(nextConfirmation, 1);
+        }
+        // Cache only after all checks; observed duplicates change weight, never sufficient statistics.
+        if (priorCount == 0) {
+            state.targets[sample.gridIndex] = sample.target;
+        }
+        state.gridCounts[sample.gridIndex] = nextCount;
+        this.observedSamples = nextObserved;
+        this.fitSamples = nextFit;
+        this.selectionSamples = nextSelection;
+        this.confirmationSamples = nextConfirmation;
+    }
+
+    private bool Passes(double mse, double maximumError) {
+        return mse <= this.maximumMse && maximumError <= this.maximumAbsoluteError;
+    }
+
+    private void CheckCompletionCounters(FeatureExpansionEvidence evidence, int distinctWinners) {
+        int quarter = this.trainingGridSize / 4;
+        FeatureExpansionTrainer.AddCount(this.candidateFitObservations,
+        FeatureExpansionTrainer.MultiplyCount(evidence.fitSamples, evidence.candidateCount));
+        FeatureExpansionTrainer.AddCount(this.candidateFitPointInsertions,
+        FeatureExpansionTrainer.MultiplyCount(this.trainingGridSize / 2, evidence.candidateCount));
+        FeatureExpansionTrainer.AddCount(this.solveCount, evidence.candidateCount + distinctWinners);
+        FeatureExpansionTrainer.AddCount(this.selectionPredictions,
+        FeatureExpansionTrainer.MultiplyCount(quarter, evidence.candidateCount));
+        FeatureExpansionTrainer.AddCount(this.confirmationPredictions, quarter * this.models.Length);
+        FeatureExpansionTrainer.AddCount(this.refitPointInsertions, quarter * distinctWinners);
+        FeatureExpansionTrainer.AddCount(this.expansionOperations, evidence.expanded);
+    }
+
+    private void ScoreUniquePoints(ExpansionOperationState state, int kind, double[] coefficients,
+    int coefficientStart, int split, double[] mse, double[] maximumError, int scoreIndex) {
+        double squaredError = 0.0;
+        double largestError = 0.0;
+        for (int gridIndex = split; gridIndex < this.trainingGridSize; gridIndex = gridIndex + 4) {
+            double input = this.TrainingInput(gridIndex);
+            double prediction = coefficients[coefficientStart] + coefficients[coefficientStart + 1] * input
+            + coefficients[coefficientStart + 2] * ExpansionFeature.Value(input, kind);
+            Numeric.Require(Numeric.IsFinite(prediction), "Non-finite feature expansion score prediction");
+            double error = prediction - state.targets[gridIndex];
+            Numeric.Require(Numeric.IsFinite(error), "Non-finite feature expansion score error");
+            double next = squaredError + error * error;
+            Numeric.Require(Numeric.IsFinite(next), "Non-finite feature expansion squared error");
+            squaredError = next;
+            double magnitude = Math.Abs(error);
+            if (magnitude > largestError) {
+                largestError = magnitude;
+            }
+        }
+        double score = squaredError / (double)(this.trainingGridSize / 4);
+        Numeric.Require(Numeric.IsFinite(score) && score >= 0.0
+        && Numeric.IsFinite(largestError) && largestError >= 0.0, "Invalid feature expansion score");
+        mse[scoreIndex] = score;
+        maximumError[scoreIndex] = largestError;
+    }
+
+    private void FitCandidate(ExpansionOperationState state, FeatureExpansionEvidence evidence,
+    BasisFit[] candidates, int kind) {
+        BasisFit fit = new BasisFit();
+        for (int gridIndex = 0; gridIndex < this.trainingGridSize; gridIndex = gridIndex + 1) {
+            if (gridIndex % 4 >= 2) {
+                double input = this.TrainingInput(gridIndex);
+                fit.Insert(input, ExpansionFeature.Value(input, kind), state.targets[gridIndex], state.gridCounts[gridIndex]);
+            }
+        }
+        Numeric.Require(fit.Count() == evidence.fitSamples, "Expansion candidate fit count mismatch");
+        double[] coefficients = fit.Solve();
+        for (int index = 0; index < coefficients.Length; index = index + 1) {
+            evidence.candidateCoefficients[kind * 3 + index] = coefficients[index];
+        }
+        candidates[kind] = fit;
+        this.ScoreUniquePoints(state, kind, evidence.candidateCoefficients, kind * 3, 1,
+        evidence.selectionMse, evidence.selectionMaxError, kind);
+    }
+
+    private void Refit(ExpansionOperationState state, FeatureExpansionEvidence evidence,
+    BasisFit fit, int kind, int mode) {
+        BasisFit refit = fit.Copy();
+        // Selection multiplicities join the frozen fit; confirmation labels never enter any fit.
+        for (int gridIndex = 1; gridIndex < this.trainingGridSize; gridIndex = gridIndex + 4) {
+            double input = this.TrainingInput(gridIndex);
+            refit.Insert(input, ExpansionFeature.Value(input, kind), state.targets[gridIndex], state.gridCounts[gridIndex]);
+        }
+        Numeric.Require(refit.Count() == evidence.fitSamples + evidence.selectionSamples,
+        "Expansion refit count mismatch");
+        double[] coefficients = refit.Solve();
+        for (int index = 0; index < coefficients.Length; index = index + 1) {
+            evidence.refitCoefficients[mode * 3 + index] = coefficients[index];
+        }
+    }
+
+    private void ValidateEvidence(FeatureExpansionEvidence evidence) {
+        Numeric.Require(evidence.operation >= 0 && evidence.operation < this.operations.Length
+        && evidence.fitSamples > 0 && evidence.selectionSamples > 0 && evidence.confirmationSamples > 0,
+        "Invalid feature expansion evidence counts");
+        Numeric.Require((evidence.candidateCount == ExpansionFeature.BaseCount() && evidence.expanded == 0)
+        || (evidence.candidateCount == ExpansionFeature.Count() && evidence.expanded == 1),
+        "Invalid feature expansion candidate count");
+        for (int kind = 0; kind < ExpansionFeature.Count(); kind = kind + 1) {
+            bool unused = kind >= evidence.candidateCount;
+            for (int index = 0; index < 3; index = index + 1) {
+                double coefficient = evidence.candidateCoefficients[kind * 3 + index];
+                Numeric.Require(Numeric.IsFinite(coefficient) && Math.Abs(coefficient) <= 1000.0
+                && (!unused || coefficient == 0.0), "Invalid expansion evidence candidate coefficient");
+            }
+            Numeric.Require(Numeric.IsFinite(evidence.selectionMse[kind]) && evidence.selectionMse[kind] >= 0.0
+            && Numeric.IsFinite(evidence.selectionMaxError[kind]) && evidence.selectionMaxError[kind] >= 0.0,
+            "Invalid expansion evidence selection score");
+            Numeric.Require(!unused || (evidence.selectionMse[kind] == 0.0 && evidence.selectionMaxError[kind] == 0.0),
+            "Unused expansion candidate slots must be zero");
+        }
+        Numeric.Require(evidence.selectedFeatures[0] >= 0 && evidence.selectedFeatures[0] < ExpansionFeature.BaseCount(),
+        "Invalid guarded evidence feature");
+        int baseWinner = evidence.selectedFeatures[0];
+        int expectedExpansion = this.Passes(evidence.selectionMse[baseWinner], evidence.selectionMaxError[baseWinner]) ? 0 : 1;
+        Numeric.Require(evidence.expanded == expectedExpansion, "Expansion trigger does not match selection evidence");
+        for (int mode = 0; mode < this.models.Length; mode = mode + 1) {
+            int kind = evidence.selectedFeatures[mode];
+            Numeric.Require(kind >= 0 && kind < evidence.candidateCount, "Invalid selected expansion evidence feature");
+            for (int index = 0; index < 3; index = index + 1) {
+                double coefficient = evidence.refitCoefficients[mode * 3 + index];
+                Numeric.Require(Numeric.IsFinite(coefficient) && Math.Abs(coefficient) <= 1000.0,
+                "Invalid expansion evidence refit coefficient");
+            }
+            Numeric.Require(Numeric.IsFinite(evidence.confirmationMse[mode]) && evidence.confirmationMse[mode] >= 0.0
+            && Numeric.IsFinite(evidence.confirmationMaxError[mode]) && evidence.confirmationMaxError[mode] >= 0.0,
+            "Invalid expansion evidence confirmation score");
+            int reason = 0;
+            if (!this.Passes(evidence.selectionMse[kind], evidence.selectionMaxError[kind])) {
+                reason = 1;
+            } else if (!this.Passes(evidence.confirmationMse[mode], evidence.confirmationMaxError[mode])) {
+                reason = 2;
+            }
+            Numeric.Require(evidence.reasons[mode] == reason && evidence.statuses[mode] == (reason == 0 ? 1 : 2),
+            "Invalid expansion evidence acceptance status");
+        }
+    }
+
+    public void Finish(int operation) {
+        Numeric.Require(operation >= 0 && operation < this.operations.Length, "Invalid feature expansion operation");
+        ExpansionOperationState state = this.operations[operation];
+        Numeric.Require(state.completed == 0, "Feature expansion operation already completed");
+        FeatureExpansionEvidence next = new FeatureExpansionEvidence(this.trainingGridSize);
+        next.operation = operation;
+        next.candidateCount = ExpansionFeature.BaseCount();
+        for (int gridIndex = 0; gridIndex < this.trainingGridSize; gridIndex = gridIndex + 1) {
+            int count = state.gridCounts[gridIndex];
+            Numeric.Require(count > 0, "Missing feature expansion training grid point");
+            Numeric.Require(Numeric.IsFinite(state.targets[gridIndex]), "Non-finite cached feature expansion target");
+            next.gridCounts[gridIndex] = count;
+            int split = gridIndex % 4;
+            if (split >= 2) {
+                next.fitSamples = FeatureExpansionTrainer.AddCount(next.fitSamples, count);
+            } else if (split == 1) {
+                next.selectionSamples = FeatureExpansionTrainer.AddCount(next.selectionSamples, count);
+            } else {
+                next.confirmationSamples = FeatureExpansionTrainer.AddCount(next.confirmationSamples, count);
+            }
+        }
+        FeatureExpansionTrainer.AddCount(next.fitSamples, next.selectionSamples);
+        // Check known work before each phase; exact costs are checked again once the winners are fixed.
+        this.CheckCompletionCounters(next, 1);
+        BasisFit[] candidates = new BasisFit[ExpansionFeature.Count()];
+        for (int kind = 0; kind < ExpansionFeature.BaseCount(); kind = kind + 1) {
+            this.FitCandidate(state, next, candidates, kind);
+        }
+        int baseWinner = 0;
+        for (int kind = 1; kind < ExpansionFeature.BaseCount(); kind = kind + 1) {
+            if (next.selectionMse[kind] < next.selectionMse[baseWinner] - 1e-12) {
+                baseWinner = kind;
+            }
+        }
+        int expandedWinner = baseWinner;
+        if (!this.Passes(next.selectionMse[baseWinner], next.selectionMaxError[baseWinner])) {
+            next.expanded = 1;
+            next.candidateCount = ExpansionFeature.Count();
+            this.CheckCompletionCounters(next, 1);
+            // Score the entire fixed expansion even if an earlier candidate passes the thresholds.
+            for (int kind = ExpansionFeature.BaseCount(); kind < ExpansionFeature.Count(); kind = kind + 1) {
+                this.FitCandidate(state, next, candidates, kind);
+                if (next.selectionMse[kind] < next.selectionMse[expandedWinner] - 1e-12) {
+                    expandedWinner = kind;
+                }
+            }
+        }
+        next.selectedFeatures[0] = baseWinner;
+        next.selectedFeatures[1] = expandedWinner;
+        int distinctWinners = baseWinner == expandedWinner ? 1 : 2;
+        this.CheckCompletionCounters(next, distinctWinners);
+        this.Refit(state, next, candidates[baseWinner], baseWinner, 0);
+        if (distinctWinners == 1) {
+            for (int index = 0; index < 3; index = index + 1) {
+                next.refitCoefficients[3 + index] = next.refitCoefficients[index];
+            }
+        } else {
+            this.Refit(state, next, candidates[expandedWinner], expandedWinner, 1);
+        }
+        // Both refits are fixed before any confirmation score; rejection never starts another search.
+        for (int mode = 0; mode < this.models.Length; mode = mode + 1) {
+            int kind = next.selectedFeatures[mode];
+            this.ScoreUniquePoints(state, kind, next.refitCoefficients, mode * 3, 0,
+            next.confirmationMse, next.confirmationMaxError, mode);
+            int reason = 0;
+            if (!this.Passes(next.selectionMse[kind], next.selectionMaxError[kind])) {
+                reason = 1;
+            } else if (!this.Passes(next.confirmationMse[mode], next.confirmationMaxError[mode])) {
+                reason = 2;
+            }
+            next.reasons[mode] = reason;
+            next.statuses[mode] = reason == 0 ? 1 : 2;
+        }
+        this.ValidateEvidence(next);
+        ExpansionModelUpdate[] updates = new ExpansionModelUpdate[this.models.Length];
+        for (int mode = 0; mode < this.models.Length; mode = mode + 1) {
+            updates[mode] = new ExpansionModelUpdate(this.models[mode], operation, mode, next);
+        }
+        // All checks and allocations precede publication. Preserve model identities and noncurrent bits.
+        for (int mode = 0; mode < this.models.Length; mode = mode + 1) {
+            updates[mode].Publish(this.models[mode]);
+        }
+        state.evidence = next;
+        state.completed = 1;
+        this.candidateFitObservations = this.candidateFitObservations + next.candidateCount * next.fitSamples;
+        this.candidateFitPointInsertions = this.candidateFitPointInsertions + next.candidateCount * (this.trainingGridSize / 2);
+        this.solveCount = this.solveCount + next.candidateCount + distinctWinners;
+        this.selectionPredictions = this.selectionPredictions + next.candidateCount * (this.trainingGridSize / 4);
+        this.confirmationPredictions = this.confirmationPredictions + this.models.Length * (this.trainingGridSize / 4);
+        this.refitPointInsertions = this.refitPointInsertions + distinctWinners * (this.trainingGridSize / 4);
+        this.expansionOperations = this.expansionOperations + next.expanded;
+    }
+
+    public List<FeatureExpansionEvidence> Evidence() {
+        List<FeatureExpansionEvidence> result = new List<FeatureExpansionEvidence>();
+        for (int operation = 0; operation < this.operations.Length; operation = operation + 1) {
+            ExpansionOperationState state = this.operations[operation];
+            if (state.completed != 0) {
+                result.Add(state.evidence.Copy());
+            }
+        }
+        return result;
+    }
+
+    public int ObservedSamples() { return this.observedSamples; }
+    public int FitSamples() { return this.fitSamples; }
+    public int SelectionSamples() { return this.selectionSamples; }
+    public int ConfirmationSamples() { return this.confirmationSamples; }
+    public int CandidateFitObservations() { return this.candidateFitObservations; }
+    public int CandidateFitPointInsertions() { return this.candidateFitPointInsertions; }
+    public int SolveCount() { return this.solveCount; }
+    public int SelectionPredictions() { return this.selectionPredictions; }
+    public int ConfirmationPredictions() { return this.confirmationPredictions; }
+    public int RefitPointInsertions() { return this.refitPointInsertions; }
+    public int ExpansionOperations() { return this.expansionOperations; }
+
+    public int StateBytes() {
+        // Fixed numeric capacity: four states at 16*G+372, two 132-byte models, twelve ints, two doubles.
+        // Equals 64*G+1816; excludes object/array/reference overhead and caller-owned Evidence() copies.
+        int bytes = 12 * 4 + 2 * 8;
+        for (int operation = 0; operation < this.operations.Length; operation = operation + 1) {
+            bytes = bytes + this.operations[operation].NumericPayloadBytes();
+        }
+        for (int mode = 0; mode < this.models.Length; mode = mode + 1) {
+            bytes = bytes + this.models[mode].NumericPayloadBytes();
+        }
+        return bytes;
+    }
+
+    public int SolveScratchBytes() {
+        // Conservative Finish temporary numeric payload: staged evidence (4*G+368), six fits plus
+        // one copied refit (7*68), one solve matrix/result (120), two checkpoint snapshots (2*128),
+        // and one restore validator (132). Different phases are deliberately summed: 4*G+1352.
+        // Excludes persistent state, object/array/reference overhead, call frames, local arithmetic/
+        // loop scalars and caller-owned Evidence() copies; this is a bound, not observed process RAM.
+        int fitPayload = 4 + 8 * 8;
+        int checkpointArrays = this.models.Length * (this.models[0].NumericPayloadBytes() - 4);
+        return this.operations[0].evidence.NumericPayloadBytes() + (ExpansionFeature.Count() + 1) * fitPayload
+        + BasisFit.SolveScratchBytes() + checkpointArrays + this.models[0].NumericPayloadBytes();
+    }
+}

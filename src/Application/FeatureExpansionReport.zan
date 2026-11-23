@@ -1,0 +1,23 @@
+using System.Collections.Generic;
+using Growth.Training;
+
+namespace Growth.Application;
+
+public class FeatureExpansionReport {
+    public List<FeatureExpansionEvidence> operations;
+    public int observedSamples;
+    public int fitSamples;
+    public int selectionSamples;
+    public int confirmationSamples;
+    public int candidateFitObservations;
+    public int candidateFitPointInsertions;
+    public int solveCount;
+    public int selectionPredictions;
+    public int confirmationPredictions;
+    public int refitPointInsertions;
+    public int expansionOperations;
+    public int trainerStateNumericPayloadBound;
+    public int solveTemporaryNumericPayloadBound;
+    public double maximumMse;
+    public double maximumAbsoluteError;
+}

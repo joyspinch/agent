@@ -1,0 +1,99 @@
+using System.Collections.Generic;
+
+namespace Growth.Models;
+
+// Each expression denotes a subset of the three integer sign classes.
+internal class ListSignPredicate {
+    private const int Negative = 1;
+    private const int Zero = 2;
+    private const int Positive = 4;
+    private const int All = 7;
+    private const int Invalid = -1;
+    private const int MaximumDepth = 32;
+
+    private List<string> tokens;
+    private int position;
+
+    public ListSignPredicate(string text) {
+        this.tokens = new List<string>();
+        int start = 0;
+        for (int i = 0; i <= text.Length; i = i + 1) {
+            int code = i < text.Length ? text[i] & 255 : ' ';
+            if (code != ' ' && code != '(' && code != ')') { continue; }
+            if (i > start) { this.tokens.Add(text.Substring(start, i - start)); }
+            if (code != ' ') { this.tokens.Add(text.Substring(i, 1)); }
+            start = i + 1;
+        }
+    }
+
+    public int ReadFilter(bool drop) {
+        int mask = this.ReadOr(0);
+        if (mask == ListSignPredicate.Invalid || this.position != this.tokens.Count) { return ListSignPredicate.Invalid; }
+        if (drop) { mask = mask ^ ListSignPredicate.All; }
+        // Keep the existing wire IDs for all, positive, nonnegative and negative.
+        if (mask == ListSignPredicate.All) { return 0; }
+        if (mask == ListSignPredicate.Positive) { return 1; }
+        if (mask == (ListSignPredicate.Zero | ListSignPredicate.Positive)) { return 2; }
+        if (mask == ListSignPredicate.Negative) { return 3; }
+        if (mask == (ListSignPredicate.Negative | ListSignPredicate.Zero)) { return 4; }
+        if (mask == ListSignPredicate.Zero) { return 5; }
+        if (mask == (ListSignPredicate.Negative | ListSignPredicate.Positive)) { return 6; }
+        return 7;
+    }
+
+    private bool Take(string token) {
+        if (this.position >= this.tokens.Count || this.tokens[this.position] != token) { return false; }
+        this.position = this.position + 1;
+        return true;
+    }
+
+    private int ReadOr(int depth) {
+        int mask = this.ReadAnd(depth);
+        while (mask != ListSignPredicate.Invalid && this.Take("or")) {
+            int right = this.ReadAnd(depth);
+            if (right == ListSignPredicate.Invalid) { return right; }
+            mask = mask | right;
+        }
+        return mask;
+    }
+
+    private int ReadAnd(int depth) {
+        int mask = this.ReadUnary(depth);
+        while (mask != ListSignPredicate.Invalid && this.Take("and")) {
+            int right = this.ReadUnary(depth);
+            if (right == ListSignPredicate.Invalid) { return right; }
+            mask = mask & right;
+        }
+        return mask;
+    }
+
+    private int ReadUnary(int depth) {
+        if (depth >= ListSignPredicate.MaximumDepth) { return ListSignPredicate.Invalid; }
+        if (this.Take("not")) {
+            int mask = this.ReadUnary(depth + 1);
+            return mask == ListSignPredicate.Invalid ? mask : mask ^ ListSignPredicate.All;
+        }
+        if (this.Take("(")) {
+            int mask = this.ReadOr(depth + 1);
+            return this.Take(")") ? mask : ListSignPredicate.Invalid;
+        }
+        if (this.Take("positive")) { return ListSignPredicate.Positive; }
+        if (this.Take("negative")) { return ListSignPredicate.Negative; }
+        if (this.Take("zero")) { return ListSignPredicate.Zero; }
+        if (this.Take("nonnegative")) { return ListSignPredicate.Zero | ListSignPredicate.Positive; }
+        if (this.Take("nonpositive")) { return ListSignPredicate.Negative | ListSignPredicate.Zero; }
+        if (this.Take("nonzero")) { return ListSignPredicate.Negative | ListSignPredicate.Positive; }
+        if (this.Take("all")) { return ListSignPredicate.All; }
+        if (this.Take("greater")) { return this.ReadComparison("than", ListSignPredicate.Positive); }
+        if (this.Take("less")) { return this.ReadComparison("than", ListSignPredicate.Negative); }
+        if (this.Take("at")) {
+            if (this.Take("least")) { return this.Take("zero") ? ListSignPredicate.Zero | ListSignPredicate.Positive : ListSignPredicate.Invalid; }
+            if (this.Take("most")) { return this.Take("zero") ? ListSignPredicate.Negative | ListSignPredicate.Zero : ListSignPredicate.Invalid; }
+        }
+        return ListSignPredicate.Invalid;
+    }
+
+    private int ReadComparison(string relation, int mask) {
+        return this.Take(relation) && this.Take("zero") ? mask : ListSignPredicate.Invalid;
+    }
+}

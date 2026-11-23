@@ -1,0 +1,340 @@
+using System;
+using Growth.Core;
+using Growth.Models;
+using Growth.Training;
+using Growth.Evaluation;
+
+namespace Growth.Verification;
+
+public partial class FeatureExpansionChecks {
+    private const string RefusalMessage = "Guarded prediction refused: operation pending/rejected or input outside [-1,1]";
+
+    private static void RejectRestore(GuardedTransition model, int[] statuses, int[] features, double[] coefficients, string message) {
+        int[] previousStatuses = model.StatusSnapshot();
+        int[] previousFeatures = model.FeatureSnapshot();
+        double[] previousCoefficients = model.Snapshot();
+        FeatureExpansionChecks.Reject((int ignored) => { model.Restore(statuses, features, coefficients); }, message);
+        FeatureExpansionChecks.SameInts(model.StatusSnapshot(), previousStatuses, "Invalid restore partially changed status arrays");
+        FeatureExpansionChecks.SameInts(model.FeatureSnapshot(), previousFeatures, "Invalid restore partially changed feature arrays");
+        FeatureExpansionChecks.SameDoubles(model.Snapshot(), previousCoefficients, "Invalid restore partially changed coefficient bits");
+    }
+
+    private static void AlterRestorePrefix(int[] statuses, int[] features, double[] coefficients) {
+        // A valid, different early operation exposes partial writes before a bad final coordinate.
+        statuses[0] = 2;
+        features[0] = -1;
+        for (int i = 0; i < 3; i = i + 1) { coefficients[i] = 0.0; }
+    }
+
+    private static void RestoreCheck(int limit) {
+        double nan = BitConverter.Int64BitsToDouble(9221120237041090560L);
+        double infinity = BitConverter.Int64BitsToDouble(9218868437227405312L);
+        GuardedTransition model = new GuardedTransition(limit);
+        int[] statuses = model.StatusSnapshot();
+        int[] features = model.FeatureSnapshot();
+        double[] coefficients = model.Snapshot();
+        statuses[0] = 1;
+        features[0] = 0;
+        coefficients[0] = 0.125;
+        coefficients[1] = -0.25;
+        coefficients[2] = 0.375;
+        statuses[2] = 2;
+        statuses[3] = 1;
+        features[3] = limit - 1;
+        coefficients[9] = -1000.0;
+        coefficients[10] = 1000.0;
+        coefficients[11] = -0.0;
+        model.Restore(statuses, features, coefficients);
+        FeatureExpansionChecks.SameInts(model.StatusSnapshot(), statuses, "Valid restore changed statuses");
+        FeatureExpansionChecks.SameInts(model.FeatureSnapshot(), features, "Valid restore changed features");
+        FeatureExpansionChecks.SameDoubles(model.Snapshot(), coefficients, "Valid restore changed coefficient bits");
+        ITransitionPredictor numeric = model;
+        SelectiveTransitionPredictor selective = model;
+        Numeric.Require(numeric.Predict(0.5, 0) == 0.09375 && selective.CanPredict(-1.0, 0)
+        && selective.CanPredict(1.0, 3), "Restored model did not preserve inference contracts or closed domain endpoints");
+        statuses[0] = -1;
+        features[0] = -1;
+        coefficients[0] = nan;
+        Numeric.Require(model.Status(0) == 1 && model.Feature(0) == 0 && model.Coefficient(0, 0) == 0.125,
+        "Guarded Restore retained caller arrays");
+        FeatureExpansionChecks.RejectRestore(model, null, model.FeatureSnapshot(), model.Snapshot(), "Missing guarded checkpoint arrays");
+        FeatureExpansionChecks.RejectRestore(model, model.StatusSnapshot(), null, model.Snapshot(), "Missing guarded checkpoint arrays");
+        FeatureExpansionChecks.RejectRestore(model, model.StatusSnapshot(), model.FeatureSnapshot(), null, "Missing guarded checkpoint arrays");
+        FeatureExpansionChecks.RejectRestore(model, new int[3], model.FeatureSnapshot(), model.Snapshot(), "Guarded checkpoint shape mismatch");
+        FeatureExpansionChecks.RejectRestore(model, model.StatusSnapshot(), new int[5], model.Snapshot(), "Guarded checkpoint shape mismatch");
+        FeatureExpansionChecks.RejectRestore(model, model.StatusSnapshot(), model.FeatureSnapshot(), new double[11], "Guarded checkpoint shape mismatch");
+        for (int invalid = 0; invalid < 2; invalid = invalid + 1) {
+            statuses = model.StatusSnapshot();
+            features = model.FeatureSnapshot();
+            coefficients = model.Snapshot();
+            FeatureExpansionChecks.AlterRestorePrefix(statuses, features, coefficients);
+            statuses[3] = invalid == 0 ? -1 : 3;
+            FeatureExpansionChecks.RejectRestore(model, statuses, features, coefficients, "Invalid guarded checkpoint status");
+            statuses = model.StatusSnapshot();
+            features = model.FeatureSnapshot();
+            coefficients = model.Snapshot();
+            FeatureExpansionChecks.AlterRestorePrefix(statuses, features, coefficients);
+            features[3] = invalid == 0 ? -1 : limit;
+            FeatureExpansionChecks.RejectRestore(model, statuses, features, coefficients, "Guarded checkpoint feature out of range");
+        }
+        double[] invalidCoefficients = new double[4];
+        invalidCoefficients[0] = nan;
+        invalidCoefficients[1] = infinity;
+        invalidCoefficients[2] = 1000.01;
+        invalidCoefficients[3] = -1000.01;
+        for (int invalid = 0; invalid < invalidCoefficients.Length; invalid = invalid + 1) {
+            statuses = model.StatusSnapshot();
+            features = model.FeatureSnapshot();
+            coefficients = model.Snapshot();
+            FeatureExpansionChecks.AlterRestorePrefix(statuses, features, coefficients);
+            coefficients[11] = invalidCoefficients[invalid];
+            FeatureExpansionChecks.RejectRestore(model, statuses, features, coefficients, "Guarded checkpoint coefficient out of bounds");
+        }
+        for (int inactive = 0; inactive < 2; inactive = inactive + 1) {
+            statuses = model.StatusSnapshot();
+            features = model.FeatureSnapshot();
+            coefficients = model.Snapshot();
+            FeatureExpansionChecks.AlterRestorePrefix(statuses, features, coefficients);
+            statuses[3] = inactive == 0 ? 0 : 2;
+            FeatureExpansionChecks.RejectRestore(model, statuses, features, coefficients, "Inactive guarded checkpoint feature must be -1");
+            features[3] = -1;
+            coefficients[9] = 0.0;
+            coefficients[10] = 0.0;
+            coefficients[11] = inactive == 0 ? 0.25 : nan;
+            FeatureExpansionChecks.RejectRestore(model, statuses, features, coefficients, "Inactive guarded checkpoint coefficients must be zero");
+        }
+        for (int operation = 0; operation < 3; operation = operation + 1) {
+            FeatureExpansionChecks.Reject((int ignored) => { model.CanPredict(nan, operation); }, "Prediction input must be finite");
+            FeatureExpansionChecks.Reject((int ignored) => { model.CanPredict(infinity, operation); }, "Prediction input must be finite");
+            FeatureExpansionChecks.Reject((int ignored) => { model.Predict(nan, operation); }, "Prediction input must be finite");
+            FeatureExpansionChecks.Reject((int ignored) => { model.Predict(-infinity, operation); }, "Prediction input must be finite");
+            if (operation > 0) {
+                Numeric.Require(!model.CanPredict(0.25, operation), "Pending or rejected model advertised a numeric prediction");
+                FeatureExpansionChecks.Reject((int ignored) => { model.Predict(0.25, operation); }, FeatureExpansionChecks.RefusalMessage);
+            }
+        }
+        for (int outside = 0; outside < 2; outside = outside + 1) {
+            double input = outside == 0 ? -1.000001 : 1.000001;
+            Numeric.Require(!model.CanPredict(input, 0), "Out-of-domain model advertised a numeric prediction");
+            FeatureExpansionChecks.Reject((int ignored) => { model.Predict(input, 0); }, FeatureExpansionChecks.RefusalMessage);
+        }
+        for (int invalid = 0; invalid < 2; invalid = invalid + 1) {
+            int operation = invalid == 0 ? -1 : 4;
+            FeatureExpansionChecks.Reject((int ignored) => { model.Status(operation); }, "Invalid operation");
+            FeatureExpansionChecks.Reject((int ignored) => { model.Feature(operation); }, "Invalid operation");
+            FeatureExpansionChecks.Reject((int ignored) => { model.Coefficient(operation, 0); }, "Invalid operation");
+            FeatureExpansionChecks.Reject((int ignored) => { model.CanPredict(0.25, operation); }, "Invalid operation");
+            FeatureExpansionChecks.Reject((int ignored) => { model.Predict(0.25, operation); }, "Invalid operation");
+            int index = invalid == 0 ? -1 : 3;
+            FeatureExpansionChecks.Reject((int ignored) => { model.Coefficient(0, index); }, "Coefficient index out of range");
+        }
+    }
+
+    private static void FeatureAndModelCheck() {
+        Numeric.Require(ExpansionFeature.BaseCount() == 3 && ExpansionFeature.Count() == 6
+        && ExpansionFeature.Name(0) == "square" && ExpansionFeature.Name(1) == "sine"
+        && ExpansionFeature.Name(2) == "absolute" && ExpansionFeature.Name(3) == "cubic"
+        && ExpansionFeature.Name(4) == "input-sine" && ExpansionFeature.Name(5) == "input-absolute",
+        "Bounded expansion feature identity changed");
+        double nan = BitConverter.Int64BitsToDouble(9221120237041090560L);
+        double infinity = BitConverter.Int64BitsToDouble(9218868437227405312L);
+        for (int kind = 0; kind < 6; kind = kind + 1) {
+            for (int i = 0; i < 9; i = i + 1) {
+                double input = -1.0 + 0.25 * (double)i;
+                Numeric.Require(Math.Abs(ExpansionFeature.Value(input, kind) - FeatureExpansionChecks.Feature(input, kind)) < 1e-15,
+                "Expansion feature differs from its independent hand equation");
+            }
+            FeatureExpansionChecks.Reject((int ignored) => { ExpansionFeature.Value(nan, kind); }, "Feature input must be finite");
+            FeatureExpansionChecks.Reject((int ignored) => { ExpansionFeature.Value(infinity, kind); }, "Feature input must be finite");
+        }
+        FeatureExpansionChecks.Reject((int ignored) => { ExpansionFeature.Value(0.2, -1); }, "Invalid expansion feature");
+        FeatureExpansionChecks.Reject((int ignored) => { ExpansionFeature.Name(6); }, "Invalid expansion feature");
+        FeatureExpansionChecks.Reject((int ignored) => { ExpansionFeature.Value(1e200, 5); }, "Non-finite expansion feature value");
+        FeatureExpansionChecks.Reject((int ignored) => { GuardedTransition rejected = new GuardedTransition(0); }, "Guarded feature limit must be 3 or 6");
+        FeatureExpansionChecks.Reject((int ignored) => { GuardedTransition rejected = new GuardedTransition(4); }, "Guarded feature limit must be 3 or 6");
+        for (int mode = 0; mode < 2; mode = mode + 1) {
+            int limit = mode == 0 ? 3 : 6;
+            GuardedTransition model = new GuardedTransition(limit);
+            Numeric.Require(model.FeatureLimit() == limit && model.NumericPayloadBytes() == 132
+            && model.Architecture() == "guarded-expansion-transition-v1", "Guarded model identity or numeric payload mismatch");
+            for (int operation = 0; operation < 4; operation = operation + 1) {
+                Numeric.Require(model.Status(operation) == 0 && model.Feature(operation) == -1 && !model.CanPredict(0.25, operation),
+                "Unseen model did not remain pending and unavailable");
+                for (int i = 0; i < 3; i = i + 1) {
+                    Numeric.Require(BitConverter.DoubleToInt64Bits(model.Coefficient(operation, i)) == 0L, "Pending model coefficients are not canonical zero");
+                }
+                FeatureExpansionChecks.Reject((int ignored) => { model.Predict(0.25, operation); }, FeatureExpansionChecks.RefusalMessage);
+            }
+            FeatureExpansionChecks.RestoreCheck(limit);
+        }
+    }
+
+    private static FeatureExpansionTrainer CompletedTrainer(int size) {
+        FeatureExpansionTrainer trainer = FeatureExpansionChecks.Trainer(size);
+        FeatureExpansionChecks.ObservePoints(trainer, 3, FeatureExpansionChecks.Targets(size, 3, 1), FeatureExpansionChecks.Counts(size, 3, true), -1);
+        trainer.Finish(3);
+        return trainer;
+    }
+
+    private static void RejectionCheck() {
+        int size = 8;
+        FeatureExpansionTrainer trainer = FeatureExpansionChecks.CompletedTrainer(size);
+        double[] targets = FeatureExpansionChecks.Targets(size, 0, 0);
+        double input = FeatureExpansionChecks.Input(2, size);
+        double nan = BitConverter.Int64BitsToDouble(9221120237041090560L);
+        double infinity = BitConverter.Int64BitsToDouble(9218868437227405312L);
+        for (int i = 0; i < 3; i = i + 1) { trainer.Observe(new Sample(0, i, FeatureExpansionChecks.Input(i, size), targets[i])); }
+        FeatureExpansionChecks.RejectTrainer(trainer, (int ignored) => { trainer.Observe(null); }, "Missing feature expansion sample");
+        FeatureExpansionChecks.RejectTrainer(trainer, (int ignored) => { trainer.Observe(new Sample(-1, 2, input, targets[2])); }, "Invalid operation");
+        FeatureExpansionChecks.RejectTrainer(trainer, (int ignored) => { trainer.Observe(new Sample(4, 2, input, targets[2])); }, "Invalid operation");
+        FeatureExpansionChecks.RejectTrainer(trainer, (int ignored) => { trainer.Observe(new Sample(0, -1, input, 0.0)); }, "Feature expansion grid index out of range");
+        FeatureExpansionChecks.RejectTrainer(trainer, (int ignored) => { trainer.Observe(new Sample(0, size, input, 0.0)); }, "Feature expansion grid index out of range");
+        FeatureExpansionChecks.RejectTrainer(trainer, (int ignored) => { trainer.Observe(new Sample(0, 2, input + 0.001, targets[2])); }, "Sample does not match the training grid");
+        FeatureExpansionChecks.RejectTrainer(trainer, (int ignored) => { trainer.Observe(new Sample(0, 2, nan, targets[2])); }, "Prediction input must be finite");
+        FeatureExpansionChecks.RejectTrainer(trainer, (int ignored) => { trainer.Observe(new Sample(0, 2, infinity, targets[2])); }, "Prediction input must be finite");
+        FeatureExpansionChecks.RejectTrainer(trainer, (int ignored) => { trainer.Observe(new Sample(0, 2, input, nan)); }, "Feature expansion target must be finite");
+        FeatureExpansionChecks.RejectTrainer(trainer, (int ignored) => { trainer.Observe(new Sample(0, 0, -1.0, infinity)); }, "Feature expansion target must be finite");
+        for (int i = 0; i < 3; i = i + 1) {
+            FeatureExpansionChecks.RejectTrainer(trainer, (int ignored) => {
+                trainer.Observe(new Sample(0, i, FeatureExpansionChecks.Input(i, size), targets[i] + 0.1));
+            }, "Conflicting label for an existing training grid point");
+        }
+        FeatureExpansionChecks.RejectTrainer(trainer, (int ignored) => { trainer.Observe(new Sample(3, 0, -1.0, 0.0)); }, "Cannot observe a completed operation");
+        FeatureExpansionChecks.RejectTrainer(trainer, (int ignored) => { trainer.Finish(3); }, "Feature expansion operation already completed");
+        FeatureExpansionChecks.RejectTrainer(trainer, (int ignored) => { trainer.Finish(-1); }, "Invalid feature expansion operation");
+        FeatureExpansionChecks.RejectTrainer(trainer, (int ignored) => { trainer.Finish(4); }, "Invalid feature expansion operation");
+        FeatureExpansionChecks.RejectTrainer(trainer, (int ignored) => { trainer.Model(-1); }, "Invalid expansion model mode");
+        FeatureExpansionChecks.RejectTrainer(trainer, (int ignored) => { trainer.Model(2); }, "Invalid expansion model mode");
+        int[] counts = FeatureExpansionChecks.Counts(size, 0, true);
+        FeatureExpansionChecks.ObservePoints(trainer, 0, targets, counts, -1);
+        for (int i = 0; i < 3; i = i + 1) { counts[i] = 2; }
+        trainer.Finish(0);
+        FeatureExpansionChecks.CheckEvidence(FeatureExpansionChecks.EvidenceFor(trainer, 0), 0, targets, counts);
+        FeatureExpansionChecks.Reject((int ignored) => { FeatureExpansionChecks.Trainer(7); }, "Invalid feature expansion training grid");
+        FeatureExpansionChecks.Reject((int ignored) => { FeatureExpansionChecks.Trainer(10); }, "Invalid feature expansion training grid");
+        FeatureExpansionChecks.Reject((int ignored) => { FeatureExpansionChecks.Trainer(1028); }, "Invalid feature expansion training grid");
+        FeatureExpansionChecks.Reject((int ignored) => { FeatureExpansionTrainer rejected = new FeatureExpansionTrainer(size, -1.0, 0.003); }, "Invalid feature expansion thresholds");
+        FeatureExpansionChecks.Reject((int ignored) => { FeatureExpansionTrainer rejected = new FeatureExpansionTrainer(size, nan, 0.003); }, "Invalid feature expansion thresholds");
+        FeatureExpansionChecks.Reject((int ignored) => { FeatureExpansionTrainer rejected = new FeatureExpansionTrainer(size, 1e-6, infinity); }, "Invalid feature expansion thresholds");
+        FeatureExpansionChecks.Reject((int ignored) => { FeatureExpansionTrainer rejected = new FeatureExpansionTrainer(size, 1e-6, -0.003); }, "Invalid feature expansion thresholds");
+    }
+
+    private static void FinishFailureCheck() {
+        int size = 8;
+        for (int missingIndex = 0; missingIndex < 3; missingIndex = missingIndex + 1) {
+            FeatureExpansionTrainer trainer = FeatureExpansionChecks.CompletedTrainer(size);
+            double[] targets = FeatureExpansionChecks.Targets(size, 0, 0);
+            int[] counts = FeatureExpansionChecks.Counts(size, 0, true);
+            counts[missingIndex] = 0;
+            FeatureExpansionChecks.ObservePoints(trainer, 0, targets, counts, -1);
+            FeatureExpansionChecks.RejectTrainer(trainer, (int ignored) => { trainer.Finish(0); }, "Missing feature expansion training grid point");
+            trainer.Observe(new Sample(0, missingIndex, FeatureExpansionChecks.Input(missingIndex, size), targets[missingIndex]));
+            counts[missingIndex] = 1;
+            trainer.Finish(0);
+            FeatureExpansionEvidence evidence = FeatureExpansionChecks.EvidenceFor(trainer, 0);
+            FeatureExpansionChecks.CheckEvidence(evidence, 0, targets, counts);
+            FeatureExpansionChecks.CheckPublished(trainer, evidence);
+        }
+        for (int fixture = 0; fixture < 5; fixture = fixture + 1) {
+            FeatureExpansionTrainer trainer = FeatureExpansionChecks.CompletedTrainer(size);
+            double[] targets = FeatureExpansionChecks.Targets(size, 0, 0);
+            for (int i = 0; i < size; i = i + 1) {
+                if (fixture == 0 && i % 4 == 1) { targets[i] = 1e200; }
+                if (fixture == 1 && i % 4 == 0) { targets[i] = 1e200; }
+                if (fixture == 2 && i % 4 == 1) { targets[i] = 1e6; }
+                if (fixture == 3 && i % 4 >= 2) { targets[i] = 6e307; }
+                if (fixture == 4 && i % 4 >= 2) { targets[i] = targets[i] + 1e6; }
+            }
+            FeatureExpansionChecks.ObservePoints(trainer, 0, targets, FeatureExpansionChecks.Counts(size, 0, true), -1);
+            string message = fixture < 2 ? "Non-finite feature expansion squared error"
+            : (fixture == 3 ? "Non-finite basis sufficient statistics" : "Basis coefficient out of bounds");
+            FeatureExpansionChecks.RejectTrainer(trainer, (int ignored) => { trainer.Finish(0); }, message);
+            FeatureExpansionChecks.RejectTrainer(trainer, (int ignored) => { trainer.Finish(0); }, message);
+        }
+    }
+
+    private static void RankAndOverflowCheck() {
+        // Complete legal expansion grids are full-rank; exercise the shared solver directly.
+        BasisFit fit = new BasisFit();
+        fit.Insert(0.0, 0.0, 0.1, 2);
+        FeatureExpansionChecks.Reject((int ignored) => { fit.Solve(); }, "Insufficient basis fit observations");
+        fit.Insert(0.0, 0.0, 0.1, 2);
+        FeatureExpansionChecks.Reject((int ignored) => { fit.Solve(); }, "Singular basis normal equation");
+        fit.Insert(-1.0, 1.0, 0.1 - 0.2 + 0.3, 1);
+        fit.Insert(1.0, 1.0, 0.1 + 0.2 + 0.3, 1);
+        double[] before = fit.Solve();
+        Numeric.Require(Math.Abs(before[0] - 0.1) < 1e-12 && Math.Abs(before[1] - 0.2) < 1e-12
+        && Math.Abs(before[2] - 0.3) < 1e-12, "Rank failure mutated sufficient statistics before recovery");
+        double nan = BitConverter.Int64BitsToDouble(9221120237041090560L);
+        double infinity = BitConverter.Int64BitsToDouble(9218868437227405312L);
+        FeatureExpansionChecks.Reject((int ignored) => { fit.Insert(nan, 0.0, 0.0, 1); }, "Basis fit sample must be finite");
+        FeatureExpansionChecks.Reject((int ignored) => { fit.Insert(0.0, infinity, 0.0, 1); }, "Basis fit sample must be finite");
+        FeatureExpansionChecks.Reject((int ignored) => { fit.Insert(0.0, 0.0, nan, 1); }, "Basis fit sample must be finite");
+        FeatureExpansionChecks.Reject((int ignored) => { fit.Insert(0.5, 0.25, 6e307, 4); }, "Non-finite basis sufficient statistics");
+        FeatureExpansionChecks.Reject((int ignored) => { fit.Insert(0.0, 0.0, 0.0, 0); }, "Invalid basis fit observation count");
+        FeatureExpansionChecks.Reject((int ignored) => { fit.Insert(0.0, 0.0, 0.0, 2147483647); }, "Invalid basis fit observation count");
+        Numeric.Require(fit.Count() == 6, "Rejected solver insertion changed observation count");
+        FeatureExpansionChecks.SameDoubles(fit.Solve(), before, "Rejected solver insertion changed solution bits");
+        BasisFit saturated = new BasisFit();
+        saturated.Insert(0.0, 0.0, 0.0, 2147483647);
+        FeatureExpansionChecks.Reject((int ignored) => { saturated.Insert(0.0, 0.0, 0.0, 1); }, "Invalid basis fit observation count");
+        Numeric.Require(saturated.Count() == 2147483647, "Solver count overflow partially committed");
+    }
+
+    private static void SelectivePrefixCheck() {
+        GuardedTransition model = new GuardedTransition(6);
+        int[] statuses = model.StatusSnapshot();
+        int[] features = model.FeatureSnapshot();
+        double[] coefficients = model.Snapshot();
+        statuses[0] = 1;
+        features[0] = 0;
+        coefficients[0] = 0.125;
+        coefficients[1] = 0.25;
+        statuses[2] = 2;
+        statuses[3] = 1;
+        features[3] = 3;
+        coefficients[9] = 1.5;
+        model.Restore(statuses, features, coefficients);
+        int[] operations = new int[3];
+        operations[1] = 1;
+        SelectivePredictionTrace pending = SelectiveEvaluation.Predict(model, 0.4, operations);
+        Numeric.Require(pending.acceptedSteps == 1 && pending.refusalReason == 1
+        && Math.Abs(pending.predicted[0] - 0.225) < 1e-15, "Pending refusal did not retain exactly the accepted prefix");
+        operations[0] = 2;
+        Numeric.Require(pending.operations[0] == 0, "Selective trace retained caller operation array");
+        operations[0] = 0;
+        operations[1] = 2;
+        SelectivePredictionTrace rejected = SelectiveEvaluation.Predict(model, 0.4, operations);
+        Numeric.Require(rejected.acceptedSteps == 1 && rejected.refusalReason == 2
+        && BitConverter.DoubleToInt64Bits(rejected.predicted[0]) == BitConverter.DoubleToInt64Bits(pending.predicted[0]),
+        "Model refusal changed the already predicted prefix");
+        operations[1] = 3;
+        SelectivePredictionTrace outside = SelectiveEvaluation.Predict(model, 0.4, operations);
+        Numeric.Require(outside.acceptedSteps == 2 && outside.refusalReason == 3 && outside.predicted[1] == 1.5,
+        "Out-of-domain output was not retained before the following step refused");
+        SelectivePredictionTrace initialOutside = SelectiveEvaluation.Predict(model, -1.01, operations);
+        Numeric.Require(initialOutside.acceptedSteps == 0 && initialOutside.refusalReason == 3,
+        "Out-of-domain starting input advanced the predictor");
+        int[] lastOutside = new int[2];
+        lastOutside[1] = 3;
+        SelectivePredictionTrace completed = SelectiveEvaluation.Predict(model, 0.4, lastOutside);
+        Numeric.Require(completed.acceptedSteps == 2 && completed.refusalReason == 0 && completed.predicted[1] == 1.5,
+        "Final finite out-of-domain output was incorrectly discarded");
+        operations[1] = 0;
+        pending.predicted[0] = 999.0;
+        pending.operations[0] = 3;
+        SelectivePredictionTrace safe = SelectiveEvaluation.Predict(model, 0.4, operations);
+        Numeric.Require(safe.acceptedSteps == 3 && safe.refusalReason == 0
+        && Math.Abs(safe.predicted[2] - 0.1703125) < 1e-15, "Completed selective trace depended on a previous trace");
+        FeatureExpansionChecks.Reject((int ignored) => { SelectiveEvaluation.Predict(null, 0.4, operations); }, "Missing selective predictor");
+        FeatureExpansionChecks.Reject((int ignored) => { SelectiveEvaluation.Predict(model, 0.4, null); }, "Prediction requires at least one operation");
+        FeatureExpansionChecks.Reject((int ignored) => { SelectiveEvaluation.Predict(model, 0.4, new int[0]); }, "Prediction requires at least one operation");
+        double nan = BitConverter.Int64BitsToDouble(9221120237041090560L);
+        FeatureExpansionChecks.Reject((int ignored) => { SelectiveEvaluation.Predict(model, nan, operations); }, "Prediction input must be finite");
+        operations[2] = 4;
+        FeatureExpansionChecks.Reject((int ignored) => { SelectiveEvaluation.Predict(model, 0.4, operations); }, "Invalid operation");
+        FeatureExpansionChecks.SameInts(model.StatusSnapshot(), statuses, "Selective traces mutated model statuses");
+        FeatureExpansionChecks.SameInts(model.FeatureSnapshot(), features, "Selective traces mutated model features");
+        FeatureExpansionChecks.SameDoubles(model.Snapshot(), coefficients, "Selective traces mutated model coefficient bits");
+    }
+}

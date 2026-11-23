@@ -1,0 +1,84 @@
+using System.Json;
+using Growth.Application;
+using Growth.Core;
+using Growth.Training;
+
+namespace Growth.Infrastructure;
+
+public class KnowledgeRevisionJson {
+    private static JsonValue Decision(KnowledgeRevisionDecision result) {
+        Numeric.Require(result != null, "Missing knowledge revision decision");
+        Numeric.Require(result.outcome >= 0 && result.outcome <= 3, "Invalid knowledge revision outcome");
+        Numeric.Require(Numeric.IsFinite(result.incumbentSelectionMse) && result.incumbentSelectionMse >= 0.0 && Numeric.IsFinite(result.incumbentSelectionMaxError) && result.incumbentSelectionMaxError >= 0.0, "Invalid incumbent selection scores");
+        Numeric.Require(Numeric.IsFinite(result.incumbentConfirmationMse) && result.incumbentConfirmationMse >= 0.0 && Numeric.IsFinite(result.incumbentConfirmationMaxError) && result.incumbentConfirmationMaxError >= 0.0, "Invalid incumbent confirmation scores");
+        JsonValue decision = JsonValue.NewObject();
+        decision.Put("operation", JsonValue.NewInt(result.operation));
+        decision.Put("attempt", JsonValue.NewInt(result.attempt));
+        decision.Put("previousVersion", JsonValue.NewInt(result.previousVersion));
+        decision.Put("version", JsonValue.NewInt(result.version));
+        decision.Put("outcome", JsonValue.NewInt(result.outcome));
+        decision.Put("hadIncumbent", JsonValue.NewBool(result.hadIncumbent));
+        decision.PutDouble("incumbentSelectionMse", result.incumbentSelectionMse);
+        decision.PutDouble("incumbentSelectionMaxError", result.incumbentSelectionMaxError);
+        decision.PutDouble("incumbentConfirmationMse", result.incumbentConfirmationMse);
+        decision.PutDouble("incumbentConfirmationMaxError", result.incumbentConfirmationMaxError);
+        decision.Put("candidate", FeatureExpansionJson.Evidence(result.candidate));
+        decision.Put("servingStatus", JsonValue.NewInt(result.servingStatus));
+        return decision;
+    }
+
+    private static JsonValue Round(KnowledgeRevisionRoundResult result) {
+        Numeric.Require(result != null && result.decisions != null, "Missing knowledge revision round");
+        JsonValue decisions = JsonValue.NewArray();
+        for (int i = 0; i < result.decisions.Count; i = i + 1) {
+            decisions.Append(KnowledgeRevisionJson.Decision(result.decisions[i]));
+        }
+        JsonValue round = JsonValue.NewObject();
+        round.Put("round", JsonValue.NewInt(result.round));
+        round.Put("name", JsonValue.NewStr(result.name));
+        round.Put("oracleQueries", JsonValue.NewInt(result.oracleQueries));
+        round.Put("evidenceCount", JsonValue.NewInt(result.evidenceCount));
+        round.Put("maximumEvidenceCount", JsonValue.NewInt(result.maximumEvidenceCount));
+        round.Put("decisions", decisions);
+        round.Put("measurement", SelectiveJson.Measurement(result.measurement));
+        return round;
+    }
+
+    private static JsonValue Run(KnowledgeRevisionRunResult result) {
+        Numeric.Require(result != null && result.rounds != null, "Missing knowledge revision run");
+        JsonValue rounds = JsonValue.NewArray();
+        for (int i = 0; i < result.rounds.Count; i = i + 1) {
+            rounds.Append(KnowledgeRevisionJson.Round(result.rounds[i]));
+        }
+        JsonValue run = JsonValue.NewObject();
+        run.Put("id", JsonValue.NewStr(result.id));
+        run.Put("seed", JsonValue.NewInt(result.seed));
+        run.Put("order", JsonValue.NewStr(result.order));
+        run.Put("oracleQueries", JsonValue.NewInt(result.oracleQueries));
+        run.Put("rounds", rounds);
+        return run;
+    }
+
+    public static JsonValue Serialize(KnowledgeRevisionResult result) {
+        Numeric.Require(result != null && result.runs != null, "Missing knowledge revision result");
+        JsonValue outcomes = JsonValue.NewArray();
+        outcomes.Append(JsonValue.NewStr("kept"));
+        outcomes.Append(JsonValue.NewStr("learned"));
+        outcomes.Append(JsonValue.NewStr("revised"));
+        outcomes.Append(JsonValue.NewStr("rejected"));
+        JsonValue runs = JsonValue.NewArray();
+        for (int i = 0; i < result.runs.Count; i = i + 1) {
+            runs.Append(KnowledgeRevisionJson.Run(result.runs[i]));
+        }
+        JsonValue root = JsonValue.NewObject();
+        root.Put("schemaVersion", JsonValue.NewInt(1));
+        root.Put("experiment", JsonValue.NewStr("bounded-knowledge-revision-v1"));
+        root.Put("trainingGridSize", JsonValue.NewInt(result.trainingGridSize));
+        root.Put("maxEvidenceCount", JsonValue.NewInt(4));
+        root.Put("checkpointScope", JsonValue.NewStr("inference-only"));
+        root.Put("trainingResumeSupported", JsonValue.NewBool(false));
+        root.Put("outcomes", outcomes);
+        root.Put("runs", runs);
+        return root;
+    }
+}

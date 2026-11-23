@@ -1,0 +1,54 @@
+namespace Growth.Core;
+
+public class ProgramValue {
+    public const int IntegerLimit = 1000000;
+    public const int MaximumListLength = 64;
+
+    public int type;
+    public int scalar;
+    public int[] items;
+
+    private ProgramValue(int type, int scalar, int[] items) {
+        this.type = type;
+        this.scalar = scalar;
+        this.items = items;
+        this.Validate();
+    }
+
+    public static ProgramValue Integer(int value) {
+        return new ProgramValue(0, value, new int[0]);
+    }
+
+    public static ProgramValue Sequence(int[] values) {
+        Numeric.Require(values != null, "Program list must not be null");
+        Numeric.Require(values.Length <= ProgramValue.MaximumListLength, "Program list exceeds 64 items");
+        int[] copy = new int[values.Length];
+        for (int i = 0; i < values.Length; i = i + 1) {
+            copy[i] = values[i];
+        }
+        return new ProgramValue(1, 0, copy);
+    }
+
+    public bool SameValue(ProgramValue other) {
+        if (this.type != other.type || this.scalar != other.scalar || this.items.Length != other.items.Length) { return false; }
+        for (int i = 0; i < this.items.Length; i = i + 1) {
+            if (this.items[i] != other.items[i]) { return false; }
+        }
+        return true;
+    }
+
+    public void Validate() {
+        Numeric.Require(this.type == 0 || this.type == 1, "Invalid program value type");
+        Numeric.Require(this.scalar >= -ProgramValue.IntegerLimit && this.scalar <= ProgramValue.IntegerLimit, "Program scalar out of range");
+        Numeric.Require(this.items != null, "Program value items must not be null");
+        Numeric.Require(this.items.Length <= ProgramValue.MaximumListLength, "Program list exceeds 64 items");
+        if (this.type == 0) {
+            Numeric.Require(this.items.Length == 0, "Integer program value must not contain items");
+        } else {
+            Numeric.Require(this.scalar == 0, "List program value must have zero scalar");
+        }
+        for (int i = 0; i < this.items.Length; i = i + 1) {
+            Numeric.Require(this.items[i] >= -ProgramValue.IntegerLimit && this.items[i] <= ProgramValue.IntegerLimit, "Program list item out of range");
+        }
+    }
+}

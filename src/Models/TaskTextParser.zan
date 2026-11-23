@@ -1,0 +1,360 @@
+using System.Collections.Generic;
+using Growth.Core;
+
+namespace Growth.Models;
+
+public class TaskTextStage {
+    public string name = "";
+    public string input = "";
+    public string expression = "";
+    public bool continuation;
+    public ListRequirementParse selection;
+    public TaskTextConditional conditional;
+    public TaskTextRepeat repeat;
+    public int errorStatus = 1;
+    public string error = "";
+    public int sourceStart;
+    public int sourceEnd;
+}
+
+public class TaskTextArm {
+    public const int MaximumBlockStages = 8;
+    public string name = "";
+    public string expression;
+    public TaskTextConditional conditional;
+    // Keep the parsed children in their original collection and transfer it to the arm.
+    public List<TaskTextArm> block;
+
+    internal TaskTextArm(string expression) { this.expression = expression; }
+    internal TaskTextArm(TaskTextConditional conditional) { this.conditional = conditional; }
+    internal TaskTextArm(List<TaskTextArm> block) { this.block = block; }
+}
+
+public class TaskTextRepeat {
+    public const int MaximumCount = 16;
+    public int count;
+    public string seed;
+    public string body;
+
+    internal TaskTextRepeat(int count, string seed, string body) {
+        this.count = count;
+        this.seed = seed;
+        this.body = body;
+    }
+}
+
+public class TaskTextConditional {
+    public const int MaximumDepth = 3;
+    public string test;
+    public string condition;
+    public TaskTextArm whenTrue;
+    public TaskTextArm whenFalse;
+
+    internal TaskTextConditional(string test, string condition, TaskTextArm whenTrue, TaskTextArm whenFalse) {
+        this.test = test;
+        this.condition = condition;
+        this.whenTrue = whenTrue;
+        this.whenFalse = whenFalse;
+    }
+}
+
+public class TaskTextParser {
+    private List<TaskTextStage> stages = new List<TaskTextStage>();
+    private List<string> selection = new List<string>();
+    private TaskTextStage pending;
+    private int clauseStart;
+    private int clauseEnd;
+
+    public static TaskTextStage[] Parse(string text) {
+        Numeric.Require(text != null && text.Length > 0 && text.Length <= 8192, "Task text must contain 1..8192 bytes");
+        TaskTextParser parser = new TaskTextParser();
+        parser.Clauses(text);
+        parser.Flush();
+        Numeric.Require(parser.stages.Count > 0, "Task text must contain a clause");
+        return parser.stages.ToArray();
+    }
+
+    private void Clauses(string text) {
+        string clause = "";
+        int word = 0;
+        int start = 0;
+        int depth = 0;
+        for (int i = 0; i <= text.Length; i = i + 1) {
+            int code = i == text.Length ? '.' : text[i] & 255;
+            bool boundary = code == '.' || code == '\r' || code == '\n' || (code == ';' && depth == 0);
+            if (!boundary && code != ' ' && code != '\t') {
+                bool letter = (code >= 'a' && code <= 'z') || (code >= 'A' && code <= 'Z');
+                Numeric.Require(letter || (code >= '0' && code <= '9') || code == '-' || code == ','
+                || code == '(' || code == ')' || code == ';', "Invalid character in task requirement text");
+                if (code == '(') { depth = depth + 1; }
+                if (code == ')' && depth > 0) { depth = depth - 1; }
+                continue;
+            }
+            if (i > word) {
+                if (clause != "") { clause = clause + " "; }
+                clause = clause + text.Substring(word, i - word);
+            }
+            word = i + 1;
+            if (boundary) {
+                if (clause != "") {
+                    this.clauseStart = start;
+                    while (this.clauseStart < i && (text[this.clauseStart] & 255) <= 32) { this.clauseStart = this.clauseStart + 1; }
+                    this.clauseEnd = i;
+                    this.Clause(clause.ToLower());
+                }
+                clause = "";
+                start = i + 1;
+                depth = 0;
+            }
+        }
+    }
+
+    private void Clause(string clause) {
+        bool continuation = clause.StartsWith("then ");
+        if (continuation) { clause = clause.Substring(5); }
+        string input = "";
+        if (clause.StartsWith("from ")) {
+            this.Flush();
+            int comma = clause.IndexOf(",");
+            if (comma < 0) {
+                this.Invalid("List input reference requires a comma before the list clause");
+                return;
+            }
+            input = clause.Substring(5, comma - 5).Trim();
+            clause = clause.Substring(comma + 1).Trim();
+            if (input == "" || clause == "") {
+                this.Invalid("Missing list input reference or clause");
+                return;
+            }
+        }
+        bool conditional = clause.StartsWith("if ") && clause.IndexOf(",") >= 0;
+        bool repeat = clause == "repeat" || clause.StartsWith("repeat ");
+        string name = "";
+        bool named = false;
+        int delimiter = conditional || repeat ? TaskTextParser.TopLevelDelimiter(clause, " as ", 0) : clause.IndexOf(" as ");
+        if (delimiter >= 0 || clause.EndsWith(" as")) {
+            named = true;
+            if (delimiter >= 0) { name = clause.Substring(delimiter + 4); }
+            else { delimiter = clause.Length - 3; }
+            clause = clause.Substring(0, delimiter);
+        }
+        if (named && !TaskTextParser.ValidName(name)) {
+            this.Invalid("Result name must be a single ASCII word of at most 32 letters");
+            return;
+        }
+        if (ListRequirementParser.IsListClause(clause)) {
+            if (this.pending == null) {
+                this.pending = new TaskTextStage();
+                this.pending.input = input;
+                this.pending.sourceStart = this.clauseStart;
+            }
+            this.pending.sourceEnd = this.clauseEnd;
+            if (named) {
+                if (!ListRequirementParser.IsOutputClause(clause) || this.pending.name != "") {
+                    this.Invalid("Name a list result on its output clause");
+                    return;
+                }
+                this.pending.name = name;
+            }
+            this.selection.Add(clause);
+            return;
+        }
+        this.Flush();
+        if (input != "") {
+            this.Invalid("An explicit list input must be followed by a list clause");
+            return;
+        }
+        TaskTextStage stage = new TaskTextStage();
+        stage.sourceStart = this.clauseStart;
+        stage.sourceEnd = this.clauseEnd;
+        stage.name = name;
+        if (conditional) {
+            stage.conditional = TaskTextParser.Conditional(clause, 1, stage);
+            if (stage.conditional == null && stage.error == "") {
+                stage.error = "Expected if EXPRESSION is positive, negative or zero, then ARM, otherwise ARM";
+            }
+        } else if (repeat) {
+            stage.repeat = TaskTextParser.Repeat(clause, stage);
+            if (stage.repeat == null && stage.error == "") {
+                stage.error = "Expected repeat N times from (EXPRESSION), do (EXPRESSION) with N in 0..16";
+            }
+        } else {
+            stage.expression = clause;
+            stage.continuation = continuation;
+        }
+        this.stages.Add(stage);
+    }
+
+    private static int TopLevelDelimiter(string text, string separator, int start) {
+        int delimiter = text.IndexOf(separator, start);
+        for (int i = start; i < delimiter; i = i + 1) {
+            if (text[i] != '(') { continue; }
+            int close = TaskTextParser.ClosingParenthesis(text, i);
+            if (close < 0) { return -1; }
+            i = close;
+            if (i >= delimiter) { delimiter = text.IndexOf(separator, i + 1); }
+        }
+        return delimiter;
+    }
+
+    private static int ClosingParenthesis(string text, int open) {
+        int depth = 1;
+        for (int i = open + 1; i < text.Length; i = i + 1) {
+            if (text[i] == '(') { depth = depth + 1; }
+            if (text[i] == ')') {
+                depth = depth - 1;
+                if (depth == 0) { return i; }
+            }
+        }
+        return -1;
+    }
+
+    private static TaskTextRepeat Repeat(string clause, TaskTextStage stage) {
+        const string from = " times from ";
+        int countEnd = clause.IndexOf(from);
+        if (countEnd <= 7) { return null; }
+        int count = 0;
+        for (int i = 7; i < countEnd; i = i + 1) {
+            int digit = (clause[i] & 255) - '0';
+            if (digit < 0 || digit > 9) { return null; }
+            if (count <= TaskTextRepeat.MaximumCount) { count = count * 10 + digit; }
+        }
+        int seedStart = countEnd + from.Length;
+        if (seedStart >= clause.Length || clause[seedStart] != '(') { return null; }
+        int seedEnd = TaskTextParser.ClosingParenthesis(clause, seedStart);
+        if (seedEnd < 0) { return null; }
+        string tail = clause.Substring(seedEnd + 1).Trim();
+        if (!tail.StartsWith(",")) { return null; }
+        tail = tail.Substring(1).Trim();
+        if (!tail.StartsWith("do (") || TaskTextParser.ClosingParenthesis(tail, 3) != tail.Length - 1) { return null; }
+        string seed = clause.Substring(seedStart + 1, seedEnd - seedStart - 1).Trim();
+        string body = tail.Substring(4, tail.Length - 5).Trim();
+        if (seed == "" || body == "") { return null; }
+        if (count > TaskTextRepeat.MaximumCount) {
+            stage.errorStatus = 3;
+            stage.error = "Task repeat exceeds sixteen iterations";
+            return null;
+        }
+        return new TaskTextRepeat(count, seed, body);
+    }
+
+    private static TaskTextConditional Conditional(string clause, int depth, TaskTextStage stage) {
+        if (depth > TaskTextConditional.MaximumDepth) {
+            stage.errorStatus = 3;
+            stage.error = "Task conditional exceeds three levels";
+            return null;
+        }
+        int first = -1;
+        int second = -1;
+        int parentheses = 0;
+        for (int i = 3; i < clause.Length; i = i + 1) {
+            int code = clause[i] & 255;
+            if (code == '(') { parentheses = parentheses + 1; }
+            if (code == ')') {
+                if (parentheses == 0) { return null; }
+                parentheses = parentheses - 1;
+            }
+            if (code != ',' || parentheses != 0) { continue; }
+            if (first < 0) { first = i; }
+            else if (second < 0) { second = i; }
+            else { return null; }
+        }
+        if (parentheses != 0 || second < 0) { return null; }
+        string predicate = clause.Substring(3, first - 3).Trim();
+        string whenTrue = clause.Substring(first + 1, second - first - 1).Trim();
+        string whenFalse = clause.Substring(second + 1).Trim();
+        if (!whenTrue.StartsWith("then ") || !whenFalse.StartsWith("otherwise ")) { return null; }
+        string[] tests = new string[]{ "positive", "negative", "zero" };
+        for (int i = 0; i < tests.Length; i = i + 1) {
+            string suffix = " is " + tests[i];
+            if (predicate.Length <= suffix.Length || !predicate.EndsWith(suffix)) { continue; }
+            TaskTextArm yes = TaskTextParser.Arm(whenTrue.Substring(5), depth, stage);
+            if (yes == null) { return null; }
+            TaskTextArm no = TaskTextParser.Arm(whenFalse.Substring(10), depth, stage);
+            if (no == null) { return null; }
+            return new TaskTextConditional(tests[i], predicate.Substring(0, predicate.Length - suffix.Length), yes, no);
+        }
+        return null;
+    }
+
+    private static TaskTextArm Arm(string text, int depth, TaskTextStage stage) {
+        if (!text.StartsWith("(")) { return new TaskTextArm(text); }
+        if (TaskTextParser.ClosingParenthesis(text, 0) != text.Length - 1) { return null; }
+        string clause = text.Substring(1, text.Length - 2).Trim();
+        int split = TaskTextParser.TopLevelDelimiter(clause, ";", 0);
+        if (split < 0) { return TaskTextParser.NestedConditional(clause, depth, stage); }
+        return TaskTextParser.Block(clause, split, depth, stage);
+    }
+
+    private static TaskTextArm Block(string text, int split, int depth, TaskTextStage stage) {
+        List<TaskTextArm> steps = new List<TaskTextArm>();
+        int start = 0;
+        while (true) {
+            if (steps.Count == TaskTextArm.MaximumBlockStages) {
+                stage.errorStatus = 3;
+                stage.error = "Task conditional arm exceeds eight stages";
+                return null;
+            }
+            int end = split < 0 ? text.Length : split;
+            string clause = text.Substring(start, end - start).Trim();
+            if (start != 0) {
+                if (!clause.StartsWith("then ")) { return null; }
+                clause = clause.Substring(5);
+            }
+            string name = "";
+            int delimiter = TaskTextParser.TopLevelDelimiter(clause, " as ", 0);
+            if (split >= 0) {
+                if (delimiter < 0) { return null; }
+                name = clause.Substring(delimiter + 4);
+                if (!TaskTextParser.ValidName(name)) { return null; }
+                clause = clause.Substring(0, delimiter);
+            } else if (delimiter >= 0) { return null; }
+            if (clause == "") { return null; }
+            TaskTextArm step;
+            if (clause.StartsWith("(")) {
+                if (TaskTextParser.ClosingParenthesis(clause, 0) != clause.Length - 1) { return null; }
+                step = TaskTextParser.NestedConditional(clause.Substring(1, clause.Length - 2).Trim(), depth, stage);
+            } else {
+                step = new TaskTextArm(clause);
+            }
+            if (step == null) { return null; }
+            step.name = name;
+            steps.Add(step);
+            if (split < 0) { return new TaskTextArm(steps); }
+            start = split + 1;
+            split = TaskTextParser.TopLevelDelimiter(text, ";", start);
+        }
+    }
+
+    private static TaskTextArm NestedConditional(string clause, int depth, TaskTextStage stage) {
+        if (!clause.StartsWith("if ")) { return null; }
+        TaskTextConditional conditional = TaskTextParser.Conditional(clause, depth + 1, stage);
+        return conditional == null ? null : new TaskTextArm(conditional);
+    }
+
+    private void Flush() {
+        if (this.pending == null) { return; }
+        this.pending.selection = ListRequirementParser.ParseClauses(this.selection.ToArray(), true);
+        this.stages.Add(this.pending);
+        this.selection = new List<string>();
+        this.pending = null;
+    }
+
+    private void Invalid(string detail) {
+        this.Flush();
+        TaskTextStage refused = new TaskTextStage();
+        refused.sourceStart = this.clauseStart;
+        refused.sourceEnd = this.clauseEnd;
+        refused.error = detail;
+        this.stages.Add(refused);
+    }
+
+    private static bool ValidName(string name) {
+        if (name.Length == 0 || name.Length > 32) { return false; }
+        for (int i = 0; i < name.Length; i = i + 1) {
+            int code = name[i] & 255;
+            if (code < 'a' || code > 'z') { return false; }
+        }
+        return true;
+    }
+}

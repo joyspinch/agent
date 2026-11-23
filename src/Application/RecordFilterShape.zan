@@ -1,0 +1,44 @@
+using Growth.Core;
+
+namespace Growth.Application;
+
+internal class RecordFilterShape {
+    public static RecordFilter Canonical(RecordFilter filter, out int[] order, bool context = false) {
+        int[] buffer = new int[filter.code.Length];
+        int length = 0;
+        for (int i = 0; i < filter.code.Length; i = i + 1) {
+            int token = filter.code[i];
+            int op = token - RecordMethod.OperatorBase;
+            if (context && length >= 2 && ((op == RecordMethod.And && buffer[length - 1] == RecordMethod.TrueLiteral) ||
+            (op == RecordMethod.Or && buffer[length - 1] == RecordMethod.FalseLiteral))) {
+                length = length - 1;
+                continue;
+            }
+            // Reorder only atomic operands. Evaluation of arithmetic and short-circuit branches stays in place.
+            if (op >= 0 && op < RecordMethod.And && length >= 2 &&
+            buffer[length - 2] < RecordMethod.OperatorBase && buffer[length - 1] < RecordMethod.OperatorBase) {
+                int left = buffer[length - 2];
+                int right = buffer[length - 1];
+                if (op == 0 && (left == RecordMethod.TrueLiteral || right == RecordMethod.TrueLiteral)) {
+                    int field = left == RecordMethod.TrueLiteral ? right : left;
+                    if (field >= RecordMethod.FirstSlot && filter.types[field - RecordMethod.FirstSlot] == RecordMethod.Boolean) {
+                        buffer[length - 2] = field;
+                        length = length - 1;
+                        continue;
+                    }
+                }
+                // Convert > and >= to < and <=, swapping their operands.
+                if (op >= 4) {
+                    buffer[length - 2] = right;
+                    buffer[length - 1] = left;
+                    token = token - 2;
+                }
+            }
+            buffer[length] = token;
+            length = length + 1;
+        }
+        int[] code = new int[length];
+        for (int i = 0; i < length; i = i + 1) { code[i] = buffer[i]; }
+        return RecordMethodExtraction.BindFilter(code, filter.types, out order);
+    }
+}

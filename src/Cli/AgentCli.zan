@@ -1,0 +1,378 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Json;
+using Growth.Core;
+using Growth.Models;
+using Growth.Tasks;
+using Growth.Evaluation;
+using Growth.Application;
+using Growth.Infrastructure;
+using Growth.Verification;
+
+namespace Growth.Cli;
+
+public class AgentCli {
+    public static async int Run() {
+        try {
+            int count = Environment.ArgCount();
+            // Zan argument indexes exclude the executable name.
+            Numeric.Require(count >= 3, "Usage: agent selftest CONFIG OUTPUT | experiment CONFIG DIRECTORY | active-sampling CONFIG OUTPUTDIR | knowledge-revision CONFIG DIRECTORY | program-learning CONFIG DIRECTORY | program-generate CHECKPOINT GRAPH OUTPUT | requirement-learning CONFIG DIRECTORY | requirement-induction CONFIG DIRECTORY | requirement-method-learning CONFIG DIRECTORY | requirement-method-publish CONFIG OUTPUT.rgi --verify-export PYTHON VERIFIER [--sign PRIVATE_KEY TRUSTED_KEYS] | requirement-method-extend CONFIG OUTPUT.rgi --verify-export PYTHON VERIFIER --sign PRIVATE_KEY TRUSTED_KEYS | task-course-select CONFIG REQUEST OUTPUT | task-learn CONFIG BATCH DIRECTORY --verify-export PYTHON VERIFIER --sign PRIVATE_KEY TRUSTED_KEYS | task-learn-queue MANIFEST DIRECTORY --verify-export PYTHON VERIFIER --sign PRIVATE_KEY TRUSTED_KEYS | task-learn-watch POLICY DIRECTORY --verify-export PYTHON VERIFIER --sign PRIVATE_KEY TRUSTED_KEYS | task-learn-submit DIRECTORY BATCH | task-learn-handoff POLICY SOURCE BUNDLE --sign PRIVATE_KEY TRUSTED_KEYS | task-solve MODULES_OR_ACTIVE REQUEST OUTPUT [--library DIRECTORY] | record-solve REQUEST OUTPUT [--library DIRECTORY] | record-course-fetch CONFIG BRIEF DIRECTORY | record-course-publish PROPOSAL WITNESSES LIBRARY OUTPUT | task-snapshot-publish ROOT VERSION MODULES | task-snapshot-activate ROOT VERSION | task-snapshot-retire ROOT VERSION ROLLBACK [--apply-quiescent] | requirement-generate CHECKPOINT_OR_INDEX REQUEST OUTPUT [--published-sha256 SHA256 | --published-signature TRUSTED_KEYS SIGNATURE] | requirement-index-build CHECKPOINT OUTPUT.rgi | requirement-scale CONFIG DIRECTORY | requirement-index-benchmark INDEX OUTPUT | list-learning CONFIG DIRECTORY | list-solve CHECKPOINT REQUEST OUTPUT [METHOD] | list-method-publish scan|adaptive OUTPUT | list-method-induce SPEC OUTPUT [--actual-length|--reuse-adjacent] | list-prefix-benchmark REQUEST METHOD ROUNDS OUTPUT | list-benchmark CHECKPOINT CONFIG OUTPUT | evaluate CONFIG CHECKPOINT OUTPUT | predict CONFIG CHECKPOINT OUTPUT COMMAND");
+            string command = Environment.ArgAt(0);
+            if (command == "record-course-fetch") {
+                Numeric.Require(count == 4, "record-course-fetch requires CONFIG BRIEF DIRECTORY");
+                await RecordCourseRun.Fetch(Environment.ArgAt(1), Environment.ArgAt(2), Environment.ArgAt(3));
+                Console.WriteLine("Record course proposal written");
+                return 0;
+            }
+            if (command == "record-course-publish") {
+                Numeric.Require(count == 5, "record-course-publish requires PROPOSAL WITNESSES LIBRARY OUTPUT");
+                RecordCourseRun.Publish(Environment.ArgAt(1), Environment.ArgAt(2), Environment.ArgAt(3), Environment.ArgAt(4));
+                Console.WriteLine("Record course published");
+                return 0;
+            }
+            if (command == "record-measure-worker") {
+                Numeric.Require(count == 3, "record-measure-worker requires REQUEST OUTPUT");
+                RecordProcessMeasurement.Run(Environment.ArgAt(1), Environment.ArgAt(2));
+                return 0;
+            }
+            if (command == "record-solve") {
+                Numeric.Require(count == 3 || (count == 5 && Environment.ArgAt(3) == "--library" && Environment.ArgAt(4) != ""),
+                "record-solve requires REQUEST OUTPUT [--library DIRECTORY]");
+                RecordTaskRun.Solve(Environment.ArgAt(1), Environment.ArgAt(2), count == 5 ? Environment.ArgAt(4) : "");
+                Console.WriteLine("Record solution written");
+                return 0;
+            }
+            if (command == "task-course-select") {
+                Numeric.Require(count == 4, "task-course-select requires CONFIG REQUEST OUTPUT");
+                TaskCourseSelectionRun.Select(Environment.ArgAt(1), Environment.ArgAt(2), Environment.ArgAt(3));
+                Console.WriteLine("Task course decision written");
+                return 0;
+            }
+            if (command == "task-learn") {
+                Numeric.Require(count == 10 && Environment.ArgAt(4) == "--verify-export" && Environment.ArgAt(7) == "--sign",
+                "task-learn requires CONFIG BATCH DIRECTORY --verify-export PYTHON VERIFIER --sign PRIVATE_KEY TRUSTED_KEYS");
+                await TaskLearningRun.Learn(Environment.ArgAt(1), Environment.ArgAt(2), Environment.ArgAt(3),
+                Environment.ArgAt(5), Environment.ArgAt(6), Environment.ArgAt(8), Environment.ArgAt(9));
+                Console.WriteLine("Task learning decision written");
+                return 0;
+            }
+            if (command == "task-learn-queue") {
+                Numeric.Require(count == 9 && Environment.ArgAt(3) == "--verify-export" && Environment.ArgAt(6) == "--sign",
+                "task-learn-queue requires MANIFEST DIRECTORY --verify-export PYTHON VERIFIER --sign PRIVATE_KEY TRUSTED_KEYS");
+                await TaskLearningQueue.Run(Environment.ArgAt(1), Environment.ArgAt(2), Environment.ArgAt(4),
+                Environment.ArgAt(5), Environment.ArgAt(7), Environment.ArgAt(8));
+                Console.WriteLine("Task learning queue result written");
+                return 0;
+            }
+            if (command == "task-learn-submit") {
+                Numeric.Require(count == 3, "task-learn-submit requires DIRECTORY BATCH");
+                Console.WriteLine(TaskLearningInbox.Submit(Environment.ArgAt(1), Environment.ArgAt(2)).ToJson());
+                return 0;
+            }
+            if (command == "task-learn-watch") {
+                Numeric.Require(count == 9 && Environment.ArgAt(3) == "--verify-export" && Environment.ArgAt(6) == "--sign",
+                "task-learn-watch requires POLICY DIRECTORY --verify-export PYTHON VERIFIER --sign PRIVATE_KEY TRUSTED_KEYS");
+                await TaskLearningInbox.Watch(Environment.ArgAt(1), Environment.ArgAt(2), Environment.ArgAt(4),
+                Environment.ArgAt(5), Environment.ArgAt(7), Environment.ArgAt(8));
+                Console.WriteLine("Task learning inbox worker stopped");
+                return 0;
+            }
+            if (command == "task-learn-handoff") {
+                Numeric.Require(count == 7 && Environment.ArgAt(4) == "--sign",
+                "task-learn-handoff requires POLICY SOURCE BUNDLE --sign PRIVATE_KEY TRUSTED_KEYS");
+                await TaskLearningInbox.Handoff(Environment.ArgAt(1), Environment.ArgAt(2), Environment.ArgAt(3),
+                Environment.ArgAt(5), Environment.ArgAt(6));
+                Console.WriteLine("Task learning handoff verified and exported");
+                return 0;
+            }
+            if (command == "task-solve") {
+                Numeric.Require(count == 4 || (count == 6 && Environment.ArgAt(4) == "--library" && Environment.ArgAt(5) != ""),
+                "task-solve requires MODULES_OR_ACTIVE REQUEST OUTPUT [--library DIRECTORY]");
+                TaskRoutingRun.Solve(Environment.ArgAt(1), Environment.ArgAt(2), Environment.ArgAt(3), count == 6 ? Environment.ArgAt(5) : "");
+                Console.WriteLine("Task solution written");
+                return 0;
+            }
+            if (command == "task-snapshot-publish") {
+                Numeric.Require(count == 4, "task-snapshot-publish requires ROOT VERSION MODULES");
+                TaskSnapshotStore.Publish(Environment.ArgAt(1), Environment.ArgAt(2), Environment.ArgAt(3));
+                Console.WriteLine("Task snapshot published: " + Environment.ArgAt(2));
+                return 0;
+            }
+            if (command == "task-snapshot-activate") {
+                Numeric.Require(count == 3, "task-snapshot-activate requires ROOT VERSION");
+                TaskSnapshotStore.Activate(Environment.ArgAt(1), Environment.ArgAt(2));
+                Console.WriteLine("Task snapshot active: " + Environment.ArgAt(2));
+                return 0;
+            }
+            if (command == "task-snapshot-retire") {
+                Numeric.Require(count == 4 || (count == 5 && Environment.ArgAt(4) == "--apply-quiescent"),
+                "task-snapshot-retire requires ROOT VERSION ROLLBACK [--apply-quiescent]");
+                JsonValue plan = TaskSnapshotStore.Retire(Environment.ArgAt(1), Environment.ArgAt(2), Environment.ArgAt(3), count == 5);
+                Console.WriteLine(plan.ToJson());
+                return 0;
+            }
+            if (command == "requirement-method-publish" || command == "requirement-method-extend") {
+                bool extend = command == "requirement-method-extend";
+                bool sign = count == 9 && Environment.ArgAt(6) == "--sign";
+                Numeric.Require((sign || (!extend && count == 6)) && Environment.ArgAt(3) == "--verify-export",
+                command + " requires CONFIG OUTPUT.rgi --verify-export PYTHON VERIFIER "
+                + (extend ? "--sign PRIVATE_KEY TRUSTED_KEYS" : "[--sign PRIVATE_KEY TRUSTED_KEYS]"));
+                string privateKey = sign ? Environment.ArgAt(7) : null;
+                string trustedKeys = sign ? Environment.ArgAt(8) : null;
+                RequirementPublicationReceipt receipt = extend
+                ? RequirementMethodPublication.Extend(Environment.ArgAt(1), Environment.ArgAt(2),
+                Environment.ArgAt(4), Environment.ArgAt(5), privateKey, trustedKeys)
+                : RequirementMethodPublication.Publish(Environment.ArgAt(1), Environment.ArgAt(2),
+                Environment.ArgAt(4), Environment.ArgAt(5), privateKey, trustedKeys);
+                Console.WriteLine("Requirement methods verified and published");
+                Console.WriteLine("SHA-256: " + receipt.digest);
+                if (receipt.signature != null) { Console.WriteLine("Signature: " + receipt.signature); }
+                if (receipt.acceptanceSignature != null) { Console.WriteLine("Acceptance Signature: " + receipt.acceptanceSignature); }
+                return 0;
+            }
+            if (command == "list-learning") {
+                Numeric.Require(count == 3, "list-learning requires CONFIG DIRECTORY");
+                ListLearningRun.Learn(Environment.ArgAt(1), Environment.ArgAt(2));
+                Console.WriteLine("List policy learning artifacts written");
+                return 0;
+            }
+            if (command == "list-method-publish") {
+                Numeric.Require(count == 3, "list-method-publish requires scan|adaptive OUTPUT");
+                string name = Environment.ArgAt(1);
+                Numeric.Require(name == "scan" || name == "adaptive", "Unknown list prefix method: " + name);
+                int version = name == "scan" ? ListPrefixMethod.Scan : ListPrefixMethod.Adaptive;
+                ListPrefixMethodFile.Publish(Environment.ArgAt(2), new ListPrefixMethod(version));
+                Console.WriteLine("List prefix method verified and published");
+                return 0;
+            }
+            if (command == "list-method-induce") {
+                string option = count == 4 ? Environment.ArgAt(3) : "";
+                Numeric.Require(count == 3 || option == "--actual-length" || option == "--reuse-adjacent",
+                "list-method-induce requires SPEC OUTPUT [--actual-length|--reuse-adjacent]");
+                int version = ListPrefixMethod.Induced;
+                if (option == "--actual-length") { version = ListPrefixMethod.ActualLength; }
+                if (option == "--reuse-adjacent") { version = ListPrefixMethod.ReuseAdjacent; }
+                ListRequirement requirement = ListLearningFile.LoadPrefixRequirement(Environment.ArgAt(1));
+                ListPrefixMethod method = ListPrefixMethod.Induce(requirement, version);
+                ListPrefixMethodFile.Publish(Environment.ArgAt(2), method);
+                Console.WriteLine("List prefix method induced, verified and published");
+                return 0;
+            }
+            if (command == "list-prefix-benchmark") {
+                Numeric.Require(count == 5, "list-prefix-benchmark requires REQUEST METHOD ROUNDS OUTPUT");
+                ListPrefixBenchmark.Run(Environment.ArgAt(1), Environment.ArgAt(2), Environment.ArgAt(3), Environment.ArgAt(4));
+                Console.WriteLine("List prefix benchmark output written");
+                return 0;
+            }
+            if (command == "list-solve" || command == "list-benchmark") {
+                Numeric.Require(count == 4 || (command == "list-solve" && count == 5),
+                command == "list-solve" ? "list-solve requires CHECKPOINT REQUEST OUTPUT [METHOD]" : "list-benchmark requires CHECKPOINT INPUT OUTPUT");
+                ListKnowledge knowledge = ListLearningFile.LoadKnowledge(Environment.ArgAt(1));
+                string input = Environment.ArgAt(2);
+                string output = Environment.ArgAt(3);
+                if (command == "list-solve") {
+                    ListRequest request = ListLearningFile.LoadRequest(input);
+                    ListPrefixMethod method = count == 5 ? ListPrefixMethodFile.Load(Environment.ArgAt(4)) : null;
+                    ListSolutionResult solution = request.requirement == null
+                    ? ListSolver.Solve(knowledge, request.text, request.values, method)
+                    : ListSolver.Solve(knowledge, request.requirement, request.values, method);
+                    ProgramLearningFile.WriteNew(output, ListLearningFile.Solution(solution).ToJson());
+                } else {
+                    int schema;
+                    ListLearningRun.Benchmark(knowledge, ListLearningFile.LoadCases(input, out schema), output);
+                }
+                Console.WriteLine(command + " output written");
+                return 0;
+            }
+            if (command == "requirement-method-learning") {
+                Numeric.Require(count == 3, "requirement-method-learning requires CONFIG DIRECTORY");
+                string directory = Environment.ArgAt(2);
+                Numeric.Require(Directory.Exists(directory), "Runner must prepare the method learning output directory");
+                string baselinePath = Path.Combine(directory, "base-student.json");
+                string studentPath = Path.Combine(directory, "student.json");
+                string reportPath = Path.Combine(directory, "results.json");
+                RequirementFile.AssertNewFile(baselinePath);
+                RequirementFile.AssertNewFile(studentPath);
+                RequirementFile.AssertNewFile(reportPath);
+                RequirementMethodPlan plan = RequirementFile.LoadMethodPlan(Environment.ArgAt(1));
+                CompositionalStudent baseline = RequirementFile.LoadBaseStudent(plan.baselineCheckpoint);
+                RequirementMethodExperimentResult result = RequirementMethodExperiment.Run(baseline, plan.lessons);
+                RequirementFile.SaveStudent(baselinePath, baseline);
+                RequirementFile.SaveMethodStudent(studentPath, result.learner);
+                RequirementFile.SaveMethodReport(reportPath, plan.lessons, result);
+                Console.WriteLine("Requirement method learning artifacts written");
+                return 0;
+            }
+            if (command == "requirement-induction") {
+                Numeric.Require(count == 3, "requirement-induction requires CONFIG DIRECTORY");
+                RequirementPlan plan = RequirementFile.LoadPlan(Environment.ArgAt(1));
+                string directory = Environment.ArgAt(2);
+                Numeric.Require(Directory.Exists(directory), "Runner must prepare the requirement induction output directory");
+                RequirementFile.AssertNewFile(Path.Combine(directory, "results.json"));
+                RequirementFile.AssertNewFile(Path.Combine(directory, "student.json"));
+                RequirementExampleLesson[] lessons = await RequirementCoach.FetchExamples(plan, directory);
+                RequirementInductionExperimentResult result = RequirementInductionExperiment.Run(lessons);
+                RequirementFile.SaveStudent(Path.Combine(directory, "student.json"), result.learner);
+                RequirementFile.SaveInductionReport(Path.Combine(directory, "results.json"), lessons, result);
+                Console.WriteLine("Requirement induction artifacts written");
+                return 0;
+            }
+            if (command == "requirement-learning") {
+                Numeric.Require(count == 3, "requirement-learning requires CONFIG DIRECTORY");
+                RequirementPlan plan = RequirementFile.LoadPlan(Environment.ArgAt(1));
+                string directory = Environment.ArgAt(2);
+                Numeric.Require(Directory.Exists(directory), "Runner must prepare the requirement learning output directory");
+                RequirementFile.AssertNewFile(Path.Combine(directory, "results.json"));
+                RequirementFile.AssertNewFile(Path.Combine(directory, "student.json"));
+                RequirementLesson[] lessons = await RequirementCoach.Fetch(plan, directory);
+                RequirementExperimentResult result = RequirementExperiment.Run(lessons);
+                RequirementFile.SaveStudent(Path.Combine(directory, "student.json"), result.learner);
+                RequirementFile.SaveReport(Path.Combine(directory, "results.json"), result);
+                Console.WriteLine("Requirement learning artifacts written");
+                return 0;
+            }
+            if (command == "requirement-index-build") {
+                Numeric.Require(count == 3, "requirement-index-build requires CHECKPOINT OUTPUT.rgi");
+                string output = Environment.ArgAt(2);
+                Numeric.Require(Path.GetExtension(output).ToLower() == ".rgi", "Requirement index output must have the .rgi extension");
+                RequirementIndexFile.Build(Environment.ArgAt(1), output);
+                Console.WriteLine("Requirement index written");
+                return 0;
+            }
+            if (command == "requirement-scale") {
+                Numeric.Require(count == 3, "requirement-scale requires CONFIG DIRECTORY");
+                RequirementScaleRun.Run(Environment.ArgAt(1), Environment.ArgAt(2));
+                Console.WriteLine("Requirement scale artifacts written");
+                return 0;
+            }
+            if (command == "requirement-index-benchmark") {
+                Numeric.Require(count == 3, "requirement-index-benchmark requires INDEX OUTPUT");
+                RequirementScaleRun.Benchmark(Environment.ArgAt(1), Environment.ArgAt(2));
+                Console.WriteLine("Requirement index benchmark written");
+                return 0;
+            }
+            if (command == "requirement-generate") {
+                bool pin = count == 6 && Environment.ArgAt(4) == "--published-sha256";
+                bool signed = count == 7 && Environment.ArgAt(4) == "--published-signature";
+                Numeric.Require(count == 4 || pin || signed,
+                "requirement-generate requires CHECKPOINT_OR_INDEX REQUEST OUTPUT [--published-sha256 SHA256 | --published-signature TRUSTED_KEYS SIGNATURE]");
+                string checkpoint = Environment.ArgAt(1);
+                string text = RequirementFile.LoadRequest(Environment.ArgAt(2));
+                string output = Environment.ArgAt(3);
+                string digest = pin ? Environment.ArgAt(5) : null;
+                RequirementPublicationSignature signature = null;
+                if (signed) { signature = new RequirementPublicationSignature(Environment.ArgAt(5), Environment.ArgAt(6)); }
+                RequirementFile.SaveGenerated(output, RequirementFile.Predict(checkpoint, text, digest, signature));
+                Console.WriteLine("Requirement prediction written");
+                return 0;
+            }
+            if (command == "program-learning") {
+                Numeric.Require(count == 3, "program-learning requires CONFIG DIRECTORY");
+                ProgramLearningPlan plan = ProgramLearningFile.LoadPlan(Environment.ArgAt(1));
+                string directory = Environment.ArgAt(2);
+                Numeric.Require(Directory.Exists(directory), "Runner must prepare the program learning output directory");
+                ProgramLearningFile.AssertNewFile(Path.Combine(directory, "results.json"));
+                ProgramLesson[] lessons = await ProgramCoach.Fetch(plan, directory);
+                ProgramLearningResult result = ProgramLearningExperiment.Run(lessons, plan.seeds, plan.epochs, plan.learningRate);
+                for (int i = 0; i < result.runs.Count; i = i + 1) {
+                    ProgramLearningRunResult run = result.runs[i];
+                    Numeric.Require(run.id != null && run.id.Length > 0 && Path.GetFileName(run.id) == run.id && run.id != "." && run.id != ".." && run.id.IndexOf(":") < 0 && run.id.IndexOf("/") < 0 && run.id.IndexOf("\\") < 0, "Invalid program learning run id");
+                    ProgramLearningFile.SaveStudent(Path.Combine(directory, run.id + ".json"), run.student);
+                }
+                ProgramLearningFile.SaveReport(Path.Combine(directory, "results.json"), result);
+                Console.WriteLine("Program learning artifacts written");
+                return 0;
+            }
+            if (command == "program-generate") {
+                Numeric.Require(count == 4, "program-generate requires CHECKPOINT GRAPH OUTPUT");
+                ProgramStudent student = ProgramLearningFile.LoadStudent(Environment.ArgAt(1));
+                ProgramGraph graph = ProgramLearningFile.LoadGraph(Environment.ArgAt(2));
+                StructuredProgram program = student.Build(graph);
+                ProgramLearningFile.SaveGenerated(Environment.ArgAt(3), program);
+                Console.WriteLine("Structured program written");
+                return 0;
+            }
+            ExperimentConfig config = ConfigFile.Load(Environment.ArgAt(1));
+            JsonArtifactStore artifacts = new JsonArtifactStore();
+            if (command == "selftest") {
+                Numeric.Require(count == 3, "selftest requires CONFIG OUTPUT");
+                JsonValue result = SelfTests.Run(config, Environment.ArgAt(2));
+                Console.WriteLine(result.ToJson());
+            } else if (command == "experiment") {
+                Numeric.Require(count == 3, "experiment requires CONFIG DIRECTORY");
+                Experiment experiment = new Experiment(config, artifacts);
+                experiment.Run(Environment.ArgAt(2));
+                Console.WriteLine("Experiment artifacts written");
+            } else if (command == "active-sampling") {
+                Numeric.Require(count == 3, "active-sampling requires CONFIG OUTPUTDIR");
+                Numeric.Require(config.activeSampling != null, "active-sampling requires activeSampling configuration");
+                config.Validate();
+                ActiveSamplingExperiment experiment = new ActiveSamplingExperiment(config, artifacts);
+                experiment.Run(Environment.ArgAt(2));
+                Console.WriteLine("Active sampling artifacts written");
+            } else if (command == "knowledge-revision") {
+                Numeric.Require(count == 3, "knowledge-revision requires CONFIG DIRECTORY");
+                Numeric.Require(config.knowledgeRevision != null, "knowledge-revision requires knowledgeRevision configuration");
+                config.Validate();
+                KnowledgeRevisionExperiment experiment = new KnowledgeRevisionExperiment(config, artifacts);
+                experiment.Run(Environment.ArgAt(2));
+                Console.WriteLine("Knowledge revision artifacts written");
+            } else if (command == "evaluate") {
+                Numeric.Require(count == 4, "evaluate requires CONFIG CHECKPOINT OUTPUT");
+                ITransitionPredictor model = CheckpointFile.LoadPredictor(Environment.ArgAt(2), config);
+                RuleWorld world = new RuleWorld(config.task);
+                world.CheckDisjointGrids();
+                if (model is SelectiveTransitionPredictor) {
+                    SelectiveTransitionPredictor selective = (SelectiveTransitionPredictor)model;
+                    SelectiveEvaluation selectiveEvaluator = new SelectiveEvaluation(world, config.evaluation);
+                    SelectiveModelMeasurement selectiveMeasurement = new SelectiveModelMeasurement();
+                    selectiveMeasurement.mode = "selective-restored";
+                    selectiveMeasurement.evaluation = selectiveEvaluator.Run(selective, true);
+                    string metrics = SelectiveJson.Measurement(selectiveMeasurement).ToJson();
+                    artifacts.SaveSelectivePredictions(Environment.ArgAt(3), selectiveMeasurement.evaluation.records);
+                    Console.WriteLine(metrics);
+                } else {
+                    Evaluation evaluator = new Evaluation(world, config.evaluation);
+                    ModelMeasurement measurement = new ModelMeasurement();
+                    measurement.mode = model is BasisTransition ? "basis-restored" : "replay";
+                    measurement.evaluation = evaluator.Run(model, true);
+                    artifacts.SavePredictions(Environment.ArgAt(3), measurement.evaluation);
+                    Console.WriteLine(ReportJson.Measurement(measurement).ToJson());
+                }
+            } else if (command == "predict") {
+                Numeric.Require(count == 5, "predict requires CONFIG CHECKPOINT OUTPUT COMMAND");
+                ITransitionPredictor model = CheckpointFile.LoadPredictor(Environment.ArgAt(2), config);
+                CommandSequence sequence = CommandSequence.Parse(Environment.ArgAt(4));
+                if (model is SelectiveTransitionPredictor) {
+                    SelectiveTransitionPredictor selective = (SelectiveTransitionPredictor)model;
+                    SelectivePredictionTrace trace = SelectiveEvaluation.Predict(selective, sequence.input, sequence.operations);
+                    List<SelectivePredictionTrace> records = new List<SelectivePredictionTrace>();
+                    records.Add(trace);
+                    string output = SelectiveJson.Predictions(records, false).ToJson();
+                    File.WriteAllText(Environment.ArgAt(3), output);
+                    Console.WriteLine(output);
+                } else {
+                    double state = sequence.input;
+                    JsonValue states = JsonValue.NewArray();
+                    for (int i = 0; i < sequence.operations.Length; i = i + 1) {
+                        state = model.Predict(state, sequence.operations[i]);
+                        states.AppendDouble(state);
+                    }
+                    JsonValue output = JsonValue.NewObject();
+                    output.PutDouble("input", sequence.input);
+                    output.Put("predicted", states);
+                    File.WriteAllText(Environment.ArgAt(3), output.ToJson());
+                    Console.WriteLine(output.ToJson());
+                }
+            } else {
+                throw new ArgumentException("Unknown command: " + command);
+            }
+        } catch (Exception error) {
+            // CLI boundary: convert invalid inputs and failed invariants to an explicit failure.
+            Console.WriteLine("ERROR: " + error.Message);
+            return 1;
+        }
+        return 0;
+    }
+}

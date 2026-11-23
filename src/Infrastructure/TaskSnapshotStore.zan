@@ -1,0 +1,230 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Json;
+using System.Text;
+using Growth.Core;
+using Growth.Evaluation;
+
+namespace Growth.Infrastructure;
+
+public partial class TaskSnapshotStore {
+    private const string ActiveName = "active.json";
+    private const string ReleasePrefix = "release-";
+    private const string ManifestName = "release.json";
+    private const string ListName = "list.json";
+    private const string MethodName = "method.json";
+    private const string IndexName = "expression.rgi";
+    private const string PendingManifest = ".release.pending";
+    private const string PendingActive = ".active.pending";
+
+    public static void Publish(string rootPath, string version, string modulesPath) {
+        string root = TaskSnapshotStore.Root(rootPath);
+        string release = TaskSnapshotStore.ReleasePath(root, version);
+        long guard = TaskSnapshotStore.Lock(root);
+        try {
+            TaskSnapshotStore.RequireNoRetirement(root);
+            string manifestPath = Path.Combine(release, TaskSnapshotStore.ManifestName);
+            Numeric.Require(!File.Exists(manifestPath) && !Directory.Exists(manifestPath) && !File.IsReparsePoint(manifestPath),
+            "Refusing to replace committed task snapshot: " + version);
+            JsonValue config = TaskSnapshotFiles.Parse(TaskSnapshotFiles.Read(modulesPath, TaskSnapshotFiles.DocumentBytes));
+            TaskModules source = TaskModules.FromDocument(config);
+            Numeric.Require(source.expressionDigest != null || source.expressionSignature != null,
+            "Task snapshot import requires expressionSha256 or expressionSignature");
+            Numeric.Require(Path.GetExtension(source.expressionPath).ToLower() == ".rgi", "Task snapshot requires a published .rgi index");
+            byte[] list = TaskSnapshotFiles.Read(source.listPath, TaskSnapshotFiles.ListBytes);
+            byte[] index = RequirementIndexReader.ReadPublicationBytes(source.expressionPath);
+            byte[] method = null;
+            if (source.methodPath != "") { method = TaskSnapshotFiles.Read(source.methodPath, TaskSnapshotFiles.ListBytes); }
+            JsonValue manifest = TaskSnapshotStore.Manifest(version, source, list, method, index);
+            string parent = RequirementIndexFile.ParentDigest(index);
+            if (parent != null && source.expressionSignature != null) {
+                source.expressionSignature.Verify(TaskModules.ReadDigest(manifest, "expressionSha256"), true);
+            }
+            TaskSnapshotStore.PrepareRelease(release);
+            if (parent != null) {
+                string sourceDirectory = Path.GetDirectoryName(Path.GetFullPath(source.expressionPath));
+                RequirementIndexChain.Install(sourceDirectory, parent, null, root, release);
+            }
+            TaskSnapshotFiles.Write(Path.Combine(release, TaskSnapshotStore.ListName), list);
+            if (method != null) { TaskSnapshotFiles.Write(Path.Combine(release, TaskSnapshotStore.MethodName), method); }
+            TaskSnapshotFiles.Write(Path.Combine(release, TaskSnapshotStore.IndexName), index);
+            TaskModules staged = TaskSnapshotStore.ParseManifest(release, version, manifest);
+            TaskSnapshotStore.CheckComponents(staged, true);
+            string pending = Path.Combine(release, TaskSnapshotStore.PendingManifest);
+            TaskSnapshotFiles.Write(pending, Encoding.GetBytes(manifest.ToJson()));
+            TaskSnapshotFiles.SyncDirectory(release);
+            TaskSnapshotFiles.SyncDirectory(root);
+            if (!File.CreateHardLink(manifestPath, pending)) { throw new IOException("Could not commit task snapshot release"); }
+            TaskSnapshotFiles.SyncDirectory(release);
+            File.Delete(pending);
+            TaskSnapshotFiles.SyncDirectory(release);
+        } finally {
+            File.Unlock(guard);
+        }
+    }
+
+    public static void Activate(string rootPath, string version) {
+        string root = TaskSnapshotStore.Root(rootPath);
+        string release = TaskSnapshotStore.ReleasePath(root, version);
+        long guard = TaskSnapshotStore.Lock(root);
+        try {
+            TaskSnapshotStore.RequireNoRetirement(root);
+            string manifestDigest = "";
+            TaskModules candidate = TaskSnapshotStore.ReadRelease(release, version, null, out manifestDigest);
+            TaskSnapshotStore.CheckComponents(candidate, false);
+            string active = Path.Combine(root, TaskSnapshotStore.ActiveName);
+            if (File.Exists(active)) { TaskSnapshotFiles.RequireRegular(active); }
+            Numeric.Require(!Directory.Exists(active) && !File.IsReparsePoint(active), "Invalid active task snapshot path");
+            string pending = Path.Combine(root, TaskSnapshotStore.PendingActive);
+            TaskSnapshotStore.DeleteStagedFile(pending);
+            JsonValue pointer = JsonValue.NewObject();
+            pointer.PutInt("schemaVersion", 2);
+            pointer.PutStr("version", version);
+            pointer.PutStr("manifestSha256", manifestDigest);
+            TaskSnapshotFiles.Write(pending, Encoding.GetBytes(pointer.ToJson()));
+            TaskSnapshotFiles.ReplaceActive(pending, active);
+            TaskSnapshotFiles.SyncDirectory(root);
+        } finally {
+            File.Unlock(guard);
+        }
+    }
+
+    internal static TaskModules LoadModules(string path) {
+        bool active = Path.GetFileName(path).ToLower() == TaskSnapshotStore.ActiveName;
+        JsonValue document = TaskSnapshotFiles.Parse(TaskSnapshotFiles.Read(path, TaskSnapshotFiles.DocumentBytes, active));
+        if (JsonFields.Integer(document, "schemaVersion", 1, 2) == 1) { return TaskModules.FromDocument(document); }
+        string root = TaskSnapshotStore.Root(Path.GetDirectoryName(Path.GetFullPath(path)));
+        string version = "";
+        return TaskSnapshotStore.ResolvePointer(root, document, out version);
+    }
+
+    private static TaskModules ResolvePointer(string root, JsonValue document, out string version) {
+        RequirementFile.Fields(document, "|schemaVersion|version|manifestSha256|", 3);
+        JsonFields.Integer(document, "schemaVersion", 2, 2);
+        string name = RequirementFile.Text(document, "version");
+        string expected = TaskModules.ReadDigest(document, "manifestSha256");
+        string actual = "";
+        version = name;
+        return TaskSnapshotStore.ReadRelease(TaskSnapshotStore.ReleasePath(root, name), name, expected, out actual);
+    }
+
+    private static string Root(string path) {
+        string root = Path.GetFullPath(path);
+        Numeric.Require(Directory.Exists(root) && !File.IsReparsePoint(root), "Expected an existing task snapshot directory");
+        return root;
+    }
+
+    private static string ReleasePath(string root, string version) {
+        Numeric.Require(version.Length >= 1 && version.Length <= 64, "Task snapshot version must contain 1..64 characters");
+        for (int i = 0; i < version.Length; i = i + 1) {
+            int code = version[i] & 255;
+            bool letterOrDigit = (code >= 'a' && code <= 'z') || (code >= '0' && code <= '9');
+            Numeric.Require(letterOrDigit || (code == '-' && i > 0 && i < version.Length - 1), "Invalid task snapshot version");
+        }
+        string path = Path.Combine(root, TaskSnapshotStore.ReleasePrefix + version);
+        Numeric.Require(!File.IsReparsePoint(path), "Linked task snapshot release directory");
+        return path;
+    }
+
+    private static long Lock(string root) {
+        string path = Path.Combine(root, ".snapshot.lock");
+        Numeric.Require(!File.IsReparsePoint(path) && !Directory.Exists(path), "Invalid task snapshot lock path");
+        long guard = File.TryLock(path);
+        Numeric.Require(guard != 0, "Task snapshot store is busy or could not be locked");
+        return guard;
+    }
+
+    private static void PrepareRelease(string release) {
+        if (!Directory.Exists(release)) {
+            Directory.CreateDirectory(release);
+            return;
+        }
+        Numeric.Require(Directory.GetDirectories(release).Count == 0, "Unexpected directory in uncommitted task snapshot");
+        List<string> files = Directory.GetFiles(release);
+        for (int i = 0; i < files.Count; i = i + 1) {
+            string name = Path.GetFileName(files[i]);
+            Numeric.Require(name == TaskSnapshotStore.ListName || name == TaskSnapshotStore.MethodName ||
+            name == TaskSnapshotStore.IndexName || name == TaskSnapshotStore.PendingManifest ||
+            name == RequirementIndexChain.PendingAncestor, "Unexpected file in uncommitted task snapshot");
+            TaskSnapshotFiles.RequireRegular(files[i]);
+        }
+        for (int i = 0; i < files.Count; i = i + 1) { File.Delete(files[i]); }
+    }
+
+    private static void DeleteStagedFile(string path) {
+        Numeric.Require(!Directory.Exists(path) && !File.IsReparsePoint(path), "Invalid task snapshot staging path");
+        if (File.Exists(path)) { File.Delete(path); }
+    }
+
+    private static JsonValue Manifest(string version, TaskModules source, byte[] list, byte[] method, byte[] index) {
+        string digest = TaskSnapshotFiles.Digest(index);
+        if (source.expressionDigest != null) {
+            Numeric.Require(source.expressionDigest == digest, "Published requirement index SHA-256 mismatch");
+        }
+        JsonValue manifest = JsonValue.NewObject();
+        manifest.PutInt("schemaVersion", 1);
+        manifest.PutStr("version", version);
+        manifest.PutStr("listSha256", TaskSnapshotFiles.Digest(list));
+        if (method != null) { manifest.PutStr("methodSha256", TaskSnapshotFiles.Digest(method)); }
+        manifest.PutStr("expressionSha256", digest);
+        if (source.signatureDocument != null) {
+            JsonValue proof = JsonValue.NewObject();
+            proof.PutStr("trustedKeys", Path.GetFullPath(RequirementFile.Text(source.signatureDocument, "trustedKeys")));
+            proof.PutStr("signature", RequirementFile.Text(source.signatureDocument, "signature"));
+            manifest.Put("expressionSignature", proof);
+        }
+        return manifest;
+    }
+
+    private static TaskModules ReadRelease(string release, string version, string expected, out string digest) {
+        string path = Path.Combine(release, TaskSnapshotStore.ManifestName);
+        TaskSnapshotFiles.RequireRegular(path);
+        byte[] bytes = TaskSnapshotFiles.Read(path, TaskSnapshotFiles.DocumentBytes);
+        digest = TaskSnapshotFiles.Digest(bytes);
+        Numeric.Require(expected == null || expected == digest, "Task snapshot manifest SHA-256 mismatch");
+        return TaskSnapshotStore.ParseManifest(release, version, TaskSnapshotFiles.Parse(bytes));
+    }
+
+    private static TaskModules ParseManifest(string release, string version, JsonValue manifest) {
+        bool hasMethod = manifest.Get("methodSha256") != null;
+        JsonValue proof = manifest.Get("expressionSignature");
+        int fields = 4 + (hasMethod ? 1 : 0) + (proof != null ? 1 : 0);
+        RequirementFile.Fields(manifest, "|schemaVersion|version|listSha256|methodSha256|expressionSha256|expressionSignature|", fields);
+        JsonFields.Integer(manifest, "schemaVersion", 1, 1);
+        Numeric.Require(RequirementFile.Text(manifest, "version") == version, "Task snapshot version mismatch");
+        TaskModules result = new TaskModules();
+        result.listPath = Path.Combine(release, TaskSnapshotStore.ListName);
+        result.listDigest = TaskModules.ReadDigest(manifest, "listSha256");
+        result.methodPath = "";
+        if (hasMethod) {
+            result.methodPath = Path.Combine(release, TaskSnapshotStore.MethodName);
+            result.methodDigest = TaskModules.ReadDigest(manifest, "methodSha256");
+        }
+        result.expressionPath = Path.Combine(release, TaskSnapshotStore.IndexName);
+        result.expressionParentDirectory = Path.GetDirectoryName(release);
+        result.expressionDigest = TaskModules.ReadDigest(manifest, "expressionSha256");
+        if (proof != null) {
+            Numeric.Require(Path.IsPathRooted(RequirementFile.Text(proof, "trustedKeys")), "Expected an absolute snapshot publisher trust path");
+            result.expressionSignature = TaskModules.ReadSignature(proof);
+        }
+        return result;
+    }
+
+    private static void CheckComponents(TaskModules modules, bool runSuites, List<string> ancestors = null) {
+        modules.LoadList();
+        if (modules.methodPath != "") {
+            ListPrefixMethod method = modules.LoadMethod();
+            if (runSuites) { ListPrefixMethodEvaluation.RequirePassed(method); }
+        }
+        TaskSnapshotFiles.RequireRegular(modules.expressionPath);
+        RequirementIndexReader reader = RequirementIndexReader.OpenPublished(modules.expressionPath, modules.expressionDigest,
+        modules.expressionSignature, modules.expressionParentDirectory);
+        try {
+            if (runSuites) { RequirementMethodEvaluation.RequireSuite(new RequirementIndexPredictor(reader)); }
+            if (ancestors != null) { reader.AppendAncestorDigests(ancestors); }
+        } finally {
+            reader.Close();
+        }
+    }
+}

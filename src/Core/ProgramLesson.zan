@@ -1,0 +1,17 @@
+namespace Growth.Core;
+
+public class ProgramLesson {
+    public int action;
+    public string text;
+    public ProgramValue input;
+    public ProgramValue other;
+    public ProgramValue expected;
+
+    public ProgramLesson(int action, string text, ProgramValue input, ProgramValue other, ProgramValue expected) {
+        this.action = action;
+        this.text = text;
+        this.input = input;
+        this.other = other;
+        this.expected = expected;
+    }
+}

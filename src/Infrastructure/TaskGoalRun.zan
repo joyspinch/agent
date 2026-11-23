@@ -1,0 +1,164 @@
+using System.Json;
+using Growth.Application;
+using Growth.Core;
+using Growth.Models;
+
+namespace Growth.Infrastructure;
+
+internal class TaskGoalRun {
+    public static JsonValue Solve(string modulesPath, JsonValue request, string requestPath, string output,
+    string libraryPath, out string module) {
+        JsonValue language = request.Get("goalLanguage");
+        bool report = language != null && language.IsString() && language.AsString("") == "intent-v2";
+        try {
+            return TaskGoalRun.Build(modulesPath, request, requestPath, output, libraryPath, report, out module);
+        } catch (TaskGoalIssue issue) {
+            module = "goal";
+            return TaskGoalContract.Failure(issue);
+        }
+    }
+
+    private static JsonValue Build(string modulesPath, JsonValue request, string requestPath, string output,
+    string libraryPath, bool report, out string module) {
+        TaskGoalIssue.Require(request.Get("input") != null, report, "missing", "input", "Missing field: input", new TaskGoalSource("/input"));
+        TaskGoalIssue.Require(request.Get("text") != null, report, "missing", "goal", "Missing field: text", new TaskGoalSource("/text"));
+        JsonValue input = JsonFields.Field(request, "input");
+        string text = RequirementFile.Text(request, "text");
+        JsonValue acceptance = request.Get("acceptance");
+        TaskGoalIntent intent = null;
+        string fields = "|schemaVersion|text|input|";
+        int count = 3;
+        if (acceptance != null) {
+            fields = fields + "acceptance|";
+            count = count + 1;
+        }
+        bool hasValues = input.Get("values") != null;
+        bool isRecord = !hasValues;
+        int resultType = TaskGoalIntent.Unspecified;
+        if (request.Get("goalLanguage") != null) {
+            Numeric.Require(report || RequirementFile.Text(request, "goalLanguage") == "intent-v1", "Unknown task goal language");
+            fields = fields + "goalLanguage|";
+            count = count + 1;
+            intent = TaskGoalIntent.Parse(text, report);
+            isRecord = intent.records;
+            bool hasSchema = input.Get("schema") != null;
+            bool hasRecordInput = hasSchema || input.Get("rows") != null;
+            TaskGoalSource recordInput = new TaskGoalSource(hasSchema ? "/input/schema" : "/input/rows");
+            TaskGoalSource listInput = new TaskGoalSource("/input/values");
+            TaskGoalIssue.Require(!report || hasValues || hasRecordInput, report, "missing", "input",
+            "Missing goal input fields", isRecord ? new TaskGoalSource("/input/schema") : listInput);
+            TaskGoalIssue.Require(!report || !hasValues || !hasRecordInput, report, "conflict", "input",
+            "List and record input cannot be supplied together", listInput, recordInput);
+            TaskGoalIssue.Require(isRecord != hasValues, report, "conflict", "domain", "Goal domain conflicts with the declared input",
+            intent.domainSource, hasValues ? listInput : recordInput);
+            text = intent.text;
+            resultType = intent.resultType;
+        }
+        bool publishesFilter = isRecord && request.Get("publishFilter") != null;
+        if (publishesFilter) {
+            fields = fields + "publishFilter|";
+            count = count + 1;
+        }
+        JsonValue lesson = isRecord ? request.Get(RecordFilterLesson.Field) : null;
+        if (lesson != null) {
+            Numeric.Require(!publishesFilter, "Supply either a record phrase lesson or a filter publication");
+            fields = fields + RecordFilterLesson.Field + "|";
+            count = count + 1;
+        }
+        if (report && isRecord) {
+            TaskGoalIssue.Require(input.Get("schema") != null, true, "missing", "input", "Missing record input schema", new TaskGoalSource("/input/schema"));
+            TaskGoalIssue.Require(input.Get("rows") != null, true, "missing", "input", "Missing record input rows", new TaskGoalSource("/input/rows"));
+            TaskGoalIssue.Require(request.Get("policy") != null, true, "missing", "policy", "Missing record policy", new TaskGoalSource("/policy"));
+        }
+        RequirementFile.Fields(request, isRecord ? fields + "policy|" : fields, count + (isRecord ? 1 : 0));
+        if (intent != null && intent.ExampleCount() > 0) {
+            TaskGoalIssue.Require(acceptance == null, report, "conflict", "acceptance",
+            "Supply acceptance either in text or in the acceptance field", new TaskGoalSource("/acceptance"), intent.ExampleSource(0));
+            acceptance = TaskGoalRun.TextAcceptance(intent);
+        }
+        TaskGoalIssue.Require(acceptance != null && (!report || !acceptance.IsArray() || acceptance.Count() > 0),
+        report, "missing", "acceptance", "Missing field: acceptance or text examples", new TaskGoalSource("/acceptance"));
+        TaskGoalIntent contract = report ? intent : null;
+        if (!isRecord) {
+            RequirementFile.Fields(input, "|values|", 1);
+            Numeric.Require(libraryPath == "", "Task method library requires record input");
+            int[] values = ListLearningFile.InputValues(input);
+            module = "text-graph";
+            JsonValue result = TaskTextRun.SolveGoal(modulesPath, text, values, acceptance, resultType, contract);
+            if (report) { result.Put("contract", TaskGoalContract.Describe(intent, acceptance, result)); }
+            return result;
+        }
+
+        RequirementFile.Fields(input, "|schema|rows|", 2);
+        JsonValue structured = JsonFields.Field(request, "policy");
+        JsonValue policy = intent == null ? structured : TaskGoalRun.RecordPolicy(structured, intent, report);
+        JsonValue records = JsonValue.NewObject();
+        records.PutInt("schemaVersion", 2);
+        records.PutStr("text", text);
+        records.Put("schema", JsonFields.Field(input, "schema"));
+        records.Put("rows", JsonFields.Field(input, "rows"));
+        records.Put("acceptance", acceptance);
+        records.Put("policy", policy);
+        module = "record";
+        string filterName = "";
+        if (publishesFilter) {
+            filterName = RequirementFile.Text(request, "publishFilter");
+            Numeric.Require(RecordProgram.IsField(filterName), "Invalid verified record filter name");
+        }
+        JsonValue recordResult = RecordTaskRun.Build(records, requestPath, output, libraryPath, filterName, lesson, false, contract);
+        if (report) { recordResult.Put("contract", TaskGoalContract.Describe(intent, acceptance, recordResult, structured, policy)); }
+        return recordResult;
+    }
+
+    private static JsonValue TextAcceptance(TaskGoalIntent intent) {
+        JsonValue cases = JsonValue.NewArray();
+        for (int i = 0; i < intent.ExampleCount(); i = i + 1) {
+            TaskGoalExample example = intent.Example(i);
+            JsonValue test = JsonValue.NewObject();
+            if (intent.records) {
+                test.Put("rows", JsonValue.Parse(example.rows));
+                test.Put("groups", JsonValue.Parse(example.groups));
+            } else {
+                JsonValue expected = JsonValue.NewObject();
+                expected.PutInt("type", example.items == null ? 0 : 1);
+                if (example.items == null) { expected.PutInt("scalar", example.scalar); }
+                else { expected.Put("items", RequirementFile.Integers(example.items)); }
+                test.Put("values", RequirementFile.Integers(example.values));
+                test.Put("value", expected);
+            }
+            cases.Append(test);
+        }
+        return cases;
+    }
+
+    private static JsonValue RecordPolicy(JsonValue policy, TaskGoalIntent intent, bool report) {
+        JsonValue hashLimit = policy.Get("maxHashEntries");
+        JsonValue scanLimit = policy.Get("maxScanComparisons");
+        JsonValue enforcement = policy.Get("enforceRuntimeLimits");
+        JsonValue workingSet = policy.Get("maxObservedWorkingSetBytes");
+        int count = 2 + (hashLimit == null ? 0 : 1) + (scanLimit == null ? 0 : 1) + (enforcement == null ? 0 : 1) + (workingSet == null ? 0 : 1);
+        RequirementFile.Fields(policy, "|runtimeId|workloads|maxHashEntries|maxScanComparisons|enforceRuntimeLimits|maxObservedWorkingSetBytes|", count);
+        JsonValue result = JsonValue.NewObject();
+        result.Put("runtimeId", JsonFields.Field(policy, "runtimeId"));
+        result.Put("workloads", JsonFields.Field(policy, "workloads"));
+        result.PutInt("maxHashEntries", TaskGoalRun.Limit(hashLimit, intent.maxHashEntries, RecordMethod.MaxRows, "maxHashEntries", report, intent.hashSource));
+        result.PutInt("maxScanComparisons", TaskGoalRun.Limit(scanLimit, intent.maxScanComparisons,
+        RecordWorkloadSelection.MaximumComparisons, "maxScanComparisons", report, intent.scanSource));
+        if (enforcement != null) { result.Put("enforceRuntimeLimits", enforcement); }
+        if (workingSet != null) { result.Put("maxObservedWorkingSetBytes", workingSet); }
+        return result;
+    }
+
+    private static int Limit(JsonValue structured, int stated, int maximum, string name, bool report, TaskGoalSource origin) {
+        TaskGoalSource source = new TaskGoalSource("/policy/" + name);
+        if (structured == null) {
+            TaskGoalIssue.Require(stated >= 0 && stated <= maximum, report, stated < 0 ? "missing" : "invalid", name,
+            "Missing or out-of-range goal resource limit: " + name, origin == null ? source : origin);
+            return stated;
+        }
+        int supplied = JsonFields.ExactInteger(structured, 0, maximum);
+        TaskGoalIssue.Require(stated < 0 || supplied == stated, report, "conflict", name,
+        "Goal resource limit conflicts with policy: " + name, source, origin);
+        return supplied;
+    }
+}

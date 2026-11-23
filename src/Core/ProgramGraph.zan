@@ -1,0 +1,46 @@
+namespace Growth.Core;
+
+public class ProgramGraph {
+    public const int MaximumNodeCount = 64;
+
+    public ProgramNode[] nodes;
+
+    public ProgramGraph(ProgramNode[] nodes) {
+        Numeric.Require(nodes != null, "Program nodes must not be null");
+        Numeric.Require(nodes.Length >= 1 && nodes.Length <= ProgramGraph.MaximumNodeCount, "Program must contain 1..64 nodes");
+        this.nodes = new ProgramNode[nodes.Length];
+        for (int i = 0; i < nodes.Length; i = i + 1) {
+            ProgramNode node = nodes[i];
+            Numeric.Require(node != null, "Program node must not be null");
+            this.nodes[i] = new ProgramNode(node.kind, node.type, node.left, node.right, node.constant, node.text);
+        }
+        this.Validate();
+    }
+
+    public void Validate() {
+        Numeric.Require(this.nodes != null, "Program nodes must not be null");
+        Numeric.Require(this.nodes.Length >= 1 && this.nodes.Length <= ProgramGraph.MaximumNodeCount, "Program must contain 1..64 nodes");
+        for (int i = 0; i < this.nodes.Length; i = i + 1) {
+            ProgramNode node = this.nodes[i];
+            Numeric.Require(node != null, "Program node must not be null");
+            Numeric.Require(node.kind >= 0 && node.kind <= 4, "Invalid program node kind");
+            Numeric.Require(node.type == 0 || node.type == 1, "Invalid program node type");
+            Numeric.Require(node.constant >= -ProgramValue.IntegerLimit && node.constant <= ProgramValue.IntegerLimit, "Program constant out of range");
+            Numeric.Require(node.text != null, "Program node text must not be null");
+            if (node.kind < 4) {
+                Numeric.Require(node.left == -1 && node.right == -1, "Program leaf must not have children");
+                if (node.kind == 2) {
+                    Numeric.Require(node.type == 1, "Values leaf must have list type");
+                } else {
+                    Numeric.Require(node.type == 0, "Integer leaf must have integer type");
+                }
+            } else {
+                Numeric.Require(node.left >= 0 && node.left < i, "Program left child must reference a preceding node");
+                Numeric.Require(node.right == -1 || (node.right >= 0 && node.right < i), "Program right child must be absent or reference a preceding node");
+                int rightType = -1;
+                if (node.right != -1) { rightType = this.nodes[node.right].type; }
+                ProgramOperations.BankFor(this.nodes[node.left].type, rightType, node.type);
+            }
+        }
+    }
+}

@@ -1,0 +1,191 @@
+using System;
+using System.Collections.Generic;
+
+namespace Growth.Core;
+
+public class RecordGroupingWork {
+    public int hashEntries;
+    public int scanComparisons;
+
+    public void Include(RecordGroupingWork work) {
+        if (work.hashEntries > this.hashEntries) { this.hashEntries = work.hashEntries; }
+        if (work.scanComparisons > this.scanComparisons) { this.scanComparisons = work.scanComparisons; }
+    }
+}
+
+public class RecordProgram {
+    private RecordMethod method;
+    private string[] fields;
+    private int[] types;
+    private int[] binding;
+
+    public RecordProgram(RecordMethod method, string[] fields, int[] types, int[] binding) {
+        Numeric.Require(fields.Length > 0 && fields.Length <= RecordMethod.MaxFields && types.Length == fields.Length,
+        "Invalid record schema size");
+        this.fields = new string[fields.Length];
+        this.types = new int[types.Length];
+        for (int i = 0; i < fields.Length; i = i + 1) {
+            Numeric.Require(RecordProgram.IsField(fields[i]), "Invalid record field name");
+            Numeric.Require(types[i] == RecordMethod.Integer || types[i] == RecordMethod.Boolean, "Invalid record field type");
+            for (int j = 0; j < i; j = j + 1) { Numeric.Require(fields[i] != fields[j], "Duplicate record field"); }
+            this.fields[i] = fields[i];
+            this.types[i] = types[i];
+        }
+        Numeric.Require(binding.Length == method.SlotCount(), "Incorrect number of record slot bindings");
+        this.binding = new int[binding.Length];
+        bool[] used = new bool[fields.Length];
+        for (int i = 0; i < binding.Length; i = i + 1) {
+            int field = binding[i];
+            Numeric.Require(field >= 0 && field < fields.Length && types[field] == method.SlotType(i), "Invalid record slot binding type");
+            Numeric.Require(!used[field], "Record slots must bind distinct fields");
+            used[field] = true;
+            this.binding[i] = field;
+        }
+        this.method = method;
+    }
+
+    public static bool IsField(string field) {
+        if (field.Length == 0 || field.Length > 32) { return false; }
+        for (int i = 0; i < field.Length; i = i + 1) {
+            int ch = field[i] & 255;
+            if (ch >= 'a' && ch <= 'z') { continue; }
+            if (i > 0 && ((ch >= '0' && ch <= '9') || ch == '_')) { continue; }
+            return false;
+        }
+        return field != "true" && field != "false" && field != "not" && field != "and" && field != "or";
+    }
+
+    public static int FieldIndex(string[] fields, string name) {
+        for (int i = 0; i < fields.Length; i = i + 1) {
+            if (fields[i] == name) { return i; }
+        }
+        return -1;
+    }
+
+    public const int Hash = 0;
+    public const int Scan = 1;
+    public const int Hybrid = 2;
+
+    private static void RequireStrategy(int strategy, int hashPrefix) {
+        Numeric.Require(strategy == RecordProgram.Hybrid ? hashPrefix > 0 && hashPrefix < RecordMethod.MaxRows
+        : (strategy == RecordProgram.Hash || strategy == RecordProgram.Scan) && hashPrefix == 0,
+        "Invalid record grouping strategy or hash prefix");
+    }
+
+    public long[][] Execute(int[][] rows, int strategy = RecordProgram.Hash, RecordGroupingWork work = null, int hashPrefix = 0) {
+        Numeric.Require(rows.Length <= RecordMethod.MaxRows, "Too many record rows");
+        RecordProgram.RequireStrategy(strategy, hashPrefix);
+        if (work != null) {
+            work.hashEntries = 0;
+            work.scanComparisons = 0;
+        }
+        int hashLimit = strategy == RecordProgram.Hash ? RecordMethod.MaxRows : hashPrefix;
+        List<long[]> result = new List<long[]>();
+        Dictionary<long, int> indexes = hashLimit > 0 ? new Dictionary<long, int>() : null;
+        long[] stack = new long[RecordMethod.MaxPredicate];
+        bool count = this.method.Count();
+        bool sum = this.method.HasSum();
+        int sumColumn = count ? 2 : 1;
+        for (int i = 0; i < rows.Length; i = i + 1) {
+            int[] row = rows[i];
+            Numeric.Require(row.Length == this.fields.Length, "Incorrect record width");
+            for (int field = 0; field < row.Length; field = field + 1) {
+                int value = row[field];
+                Numeric.Require(this.types[field] == RecordMethod.Boolean ? value == 0 || value == 1
+                : value >= -RecordMethod.MaxValue && value <= RecordMethod.MaxValue, "Record value outside its field domain");
+            }
+            if (!this.method.Matches(row, this.binding, stack)) { continue; }
+            long key = this.method.MatchingGroupKey(row, this.binding, stack);
+            int index = -1;
+            if (indexes != null && !indexes.TryGetValue(key, out index)) { index = -1; }
+            if (index < 0) {
+                // Group indices below hashLimit are covered by the hash lookup.
+                for (int group = hashLimit; group < result.Count; group = group + 1) {
+                    long[] entry = result[group];
+                    if (work != null) { work.scanComparisons = work.scanComparisons + 1; }
+                    if (entry[0] == key) { index = group; break; }
+                }
+            }
+            if (index < 0) {
+                index = result.Count;
+                if (indexes != null && index < hashLimit) { indexes.Add(key, index); }
+                long[] entry = new long[1 + (count ? 1 : 0) + (sum ? 1 : 0)];
+                entry[0] = key;
+                result.Add(entry);
+            }
+            long[] aggregate = result[index];
+            if (count) { aggregate[1] = aggregate[1] + 1L; }
+            if (sum) { aggregate[sumColumn] = aggregate[sumColumn] + this.method.MatchingSumValue(row, this.binding, stack); }
+        }
+        if (work != null && indexes != null) { work.hashEntries = indexes.Count; }
+        return result.ToArray();
+    }
+
+    public string Python(int strategy = RecordProgram.Hash, int hashPrefix = 0,
+    int maxHashEntries = -1, int maxScanComparisons = -1) {
+        RecordProgram.RequireStrategy(strategy, hashPrefix);
+        bool hash = strategy == RecordProgram.Hash;
+        bool hybrid = strategy == RecordProgram.Hybrid;
+        bool guardScan = !hash && maxScanComparisons >= 0;
+        string source = "def solve(rows):\n"
+        + "    if type(rows) is not list or len(rows) > " + Convert.ToString(RecordMethod.MaxRows) + ":\n"
+        + "        raise ValueError(\"Invalid record rows\")\n"
+        + "    result = []\n" + (hash || hybrid ? "    groups = {}\n" : "")
+        + (guardScan ? "    comparisons = 0\n" : "") + "    for row in rows:\n"
+        + "        if type(row) is not dict or len(row) != " + Convert.ToString(this.fields.Length) + ":\n"
+        + "            raise ValueError(\"Invalid record shape\")\n";
+        for (int i = 0; i < this.fields.Length; i = i + 1) {
+            string key = "\"" + this.fields[i] + "\"";
+            string value = "row[" + key + "]";
+            bool integer = this.types[i] == RecordMethod.Integer;
+            source = source + "        if " + key + " not in row or type(" + value + ") is not " + (integer ? "int" : "bool");
+            if (integer) {
+                string bound = Convert.ToString(RecordMethod.MaxValue);
+                source = source + " or " + value + " < -" + bound + " or " + value + " > " + bound;
+            }
+            source = source + ":\n            raise ValueError(\"Invalid record field\")\n";
+        }
+        bool sum = this.method.HasSum();
+        bool count = this.method.Count();
+        source = source + "        if not " + this.method.PythonPredicate(this.fields, this.binding) + ":\n            continue\n"
+        + "        key = " + this.method.PythonGroup(this.fields, this.binding) + "\n";
+        if (hybrid) {
+            Numeric.Require(maxHashEntries < 0 || hashPrefix <= maxHashEntries, "Hybrid hash prefix exceeds the runtime budget");
+            source = source + "        if key in groups:\n            index = groups[key]\n"
+            + "        else:\n            index = len(groups)\n"
+            + RecordProgram.PythonScan("            ", maxScanComparisons)
+            + "        if index == len(result):\n"
+            + "            if index < " + Convert.ToString(hashPrefix) + ":\n                groups[key] = index\n";
+        } else if (hash) {
+            source = source + "        if key not in groups:\n";
+            if (maxHashEntries >= 0) {
+                source = source + "            if len(groups) >= " + Convert.ToString(maxHashEntries)
+                + ":\n                raise ValueError(\"Record hash-entry budget exceeded\")\n";
+            }
+            source = source + "            groups[key] = len(result)\n";
+        } else {
+            source = source + "        index = 0\n" + RecordProgram.PythonScan("        ", maxScanComparisons)
+            + "        if index == len(result):\n";
+        }
+        source = source + "            result.append([key" + (count ? ", 0" : "") + (sum ? ", 0" : "") + "])\n"
+        + (hash ? "        aggregate = result[groups[key]]\n" : "        aggregate = result[index]\n");
+        if (count) { source = source + "        aggregate[1] += 1\n"; }
+        if (sum) {
+            source = source + "        aggregate[" + (count ? "2" : "1") + "] += " + this.method.PythonSum(this.fields, this.binding) + "\n";
+        }
+        return source + "    return result\n";
+    }
+
+    private static string PythonScan(string indent, int maximum) {
+        string inner = indent + "    ";
+        if (maximum < 0) {
+            return indent + "while index < len(result) and result[index][0] != key:\n" + inner + "index += 1\n";
+        }
+        return indent + "while index < len(result):\n"
+        + inner + "if comparisons >= " + Convert.ToString(maximum) + ":\n"
+        + inner + "    raise ValueError(\"Record scan-comparison budget exceeded\")\n"
+        + inner + "comparisons += 1\n"
+        + inner + "if result[index][0] == key:\n" + inner + "    break\n"
+        + inner + "index += 1\n";
+    }
+}

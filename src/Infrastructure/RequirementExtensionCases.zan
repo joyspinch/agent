@@ -1,0 +1,147 @@
+using System.Collections.Generic;
+using System.Json;
+using Growth.Core;
+using Growth.Tasks;
+
+namespace Growth.Infrastructure;
+
+internal class RequirementExtensionCase {
+    public string text;
+    public int status;
+    public RequirementExpression expression;
+}
+
+internal class RequirementExtensionCases {
+    internal const int MaximumCases = 128;
+    private RequirementExtensionCase[] cases;
+    private int priorCount;
+    private int behaviorCount;
+    public string parentDigest;
+    public string priorPath;
+    public string priorDigest;
+    public string path;
+    public string digest;
+
+    public RequirementExtensionCases(string parentDigest, string priorPath, string priorDigest, string path, string digest) {
+        this.parentDigest = parentDigest;
+        this.priorPath = priorPath;
+        this.priorDigest = priorDigest;
+        this.path = path;
+        this.digest = digest;
+        JsonValue prior = RequirementExtensionCases.Read(priorPath, priorDigest);
+        JsonValue current = RequirementExtensionCases.Read(path, digest);
+        this.priorCount = prior.Count();
+        Numeric.Require(current.Count() > this.priorCount, "Requirement extension must append acceptance cases");
+        this.cases = new RequirementExtensionCase[current.Count()];
+        HashSet<string> texts = new HashSet<string>();
+        for (int i = 0; i < this.cases.Length; i = i + 1) {
+            JsonValue row = current.At(i);
+            if (i < this.priorCount) {
+                Numeric.Require(row != null && prior.At(i) != null && row.ToJson() == prior.At(i).ToJson(),
+                "Requirement extension changed a prior acceptance case");
+            }
+            RequirementFile.Fields(row, "|text|status|body|", 3);
+            RequirementExtensionCase test = new RequirementExtensionCase();
+            test.text = RequirementTokens.Normalize(RequirementFile.Text(row, "text"));
+            Numeric.Require(!texts.Contains(test.text), "Duplicate requirement extension acceptance text");
+            texts.Add(test.text);
+            test.status = JsonFields.Integer(row, "status", 0, 2);
+            JsonValue body = JsonFields.Field(row, "body");
+            Numeric.Require(body.IsArray() && body.Count() <= 64 && (body.Count() > 0) == (test.status == 0),
+            "Invalid requirement extension acceptance body");
+            if (test.status == 0) {
+                test.expression = RequirementExtensionCases.Expression(body);
+                this.behaviorCount = this.behaviorCount + RequirementTasks.InputCount();
+            }
+            this.cases[i] = test;
+        }
+    }
+
+    public int PriorCount() { return this.priorCount; }
+    public int TaskCount() { return this.cases.Length; }
+    public int BehaviorCount() { return this.behaviorCount; }
+
+    public void RequireCases(RequirementPredictor predictor, bool priorOnly) {
+        int limit = priorOnly ? this.priorCount : this.cases.Length;
+        for (int i = 0; i < limit; i = i + 1) {
+            RequirementExtensionCase test = this.cases[i];
+            RequirementPrediction prediction = predictor.Predict(test.text);
+            Numeric.Require(RequirementExtensionCases.Matches(test, prediction),
+            "Requirement extension acceptance structure failed: " + test.text);
+            if (test.status != 0) { continue; }
+            StructuredProgram expected = test.expression.BuildProgram();
+            StructuredProgram actual = prediction.BuildProgram();
+            for (int input = 0; input < RequirementTasks.InputCount(); input = input + 1) {
+                int x = RequirementTasks.X(input);
+                int y = RequirementTasks.Y(input);
+                int[] values = RequirementTasks.Values(input);
+                Numeric.Require(actual.Execute(x, y, values).SameValue(expected.Execute(x, y, values)),
+                "Requirement extension acceptance behavior failed: " + test.text);
+            }
+        }
+    }
+
+    public void RequireSeparateWitness(string text, RequirementExpression expression) {
+        for (int i = this.priorCount; i < this.cases.Length; i = i + 1) {
+            RequirementExtensionCase test = this.cases[i];
+            Numeric.Require(test.text != text && (test.expression == null || test.expression.key != expression.key),
+            "Fragment witness overlaps a new acceptance case: " + text);
+        }
+    }
+
+    public bool UsesNewRule(RequirementPredictor predictorWithoutRule, string demonstrationKey = null) {
+        for (int i = this.priorCount; i < this.cases.Length; i = i + 1) {
+            RequirementExtensionCase test = this.cases[i];
+            if (test.status != 0 || test.expression.key == demonstrationKey) { continue; }
+            RequirementPrediction prediction = predictorWithoutRule.Predict(test.text);
+            if (prediction.status != 3 && !RequirementExtensionCases.Matches(test, prediction)) { return true; }
+        }
+        return false;
+    }
+
+    private static bool Matches(RequirementExtensionCase test, RequirementPrediction prediction) {
+        return prediction.status == test.status && (test.status != 0 || prediction.expression.key == test.expression.key);
+    }
+
+    internal static JsonValue Read(string path, string digest) {
+        RequirementIndexFormat.ValidateDigest(digest);
+        JsonValue ledger = TaskSnapshotFiles.ReadVerifiedJson(path, digest, TaskSnapshotFiles.DocumentBytes);
+        RequirementFile.Fields(ledger, "|schemaVersion|cases|", 2);
+        JsonFields.Integer(ledger, "schemaVersion", 1, 1);
+        JsonValue rows = JsonFields.Field(ledger, "cases");
+        Numeric.Require(rows.IsArray() && rows.Count() <= RequirementExtensionCases.MaximumCases,
+        "Requirement extension acceptance supports at most 128 cases");
+        return rows;
+    }
+
+    private static RequirementExpression Expression(JsonValue body) {
+        List<RequirementExpression> stack = new List<RequirementExpression>();
+        for (int i = 0; i < body.Count(); i = i + 1) {
+            JsonValue item = body.At(i);
+            Numeric.Require(item != null && item.IsNumber(), "Expected an integer in the requirement acceptance body");
+            double number = item.AsDouble(0.0);
+            Numeric.Require(Numeric.IsFinite(number) && number >= -3 && number < ProgramOperations.ActionCount(),
+            "Invalid requirement acceptance action");
+            int action = (int)number;
+            Numeric.Require((double)action == number, "Expected an integer requirement acceptance action");
+            if (action < 0) {
+                stack.Add(RequirementExpression.Leaf(action));
+                continue;
+            }
+            RequirementExpression right = null;
+            if (ProgramOperations.Bank(action) == 1) { right = RequirementExtensionCases.Pop(stack); }
+            RequirementExpression left = RequirementExtensionCases.Pop(stack);
+            stack.Add(RequirementExpression.Apply(action, left, right));
+        }
+        Numeric.Require(stack.Count == 1, "Requirement acceptance body must produce one expression");
+        return stack[0];
+    }
+
+    private static RequirementExpression Pop(List<RequirementExpression> stack) {
+        Numeric.Require(stack.Count > 0, "Missing operand in requirement acceptance body");
+        int index = stack.Count - 1;
+        RequirementExpression expression = stack[index];
+        stack.RemoveAt(index);
+        return expression;
+    }
+}

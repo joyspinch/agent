@@ -1,0 +1,134 @@
+using System;
+using Growth.Core;
+
+namespace Growth.Training;
+
+public class BasisFit {
+    private int count;
+    private double sumX;
+    private double sumFeature;
+    private double sumXX;
+    private double sumXFeature;
+    private double sumFeatureFeature;
+    private double sumY;
+    private double sumXY;
+    private double sumFeatureY;
+
+    public int Count() { return this.count; }
+
+    public BasisFit Copy() {
+        BasisFit result = new BasisFit();
+        result.count = this.count;
+        result.sumX = this.sumX;
+        result.sumFeature = this.sumFeature;
+        result.sumXX = this.sumXX;
+        result.sumXFeature = this.sumXFeature;
+        result.sumFeatureFeature = this.sumFeatureFeature;
+        result.sumY = this.sumY;
+        result.sumXY = this.sumXY;
+        result.sumFeatureY = this.sumFeatureY;
+        return result;
+    }
+
+    public void Insert(double input, double feature, double target, int multiplicity) {
+        Numeric.Require(Numeric.IsFinite(input) && Numeric.IsFinite(feature) && Numeric.IsFinite(target),
+        "Basis fit sample must be finite");
+        Numeric.Require(multiplicity > 0 && this.count <= 2147483647 - multiplicity,
+        "Invalid basis fit observation count");
+        double weight = (double)multiplicity;
+        double nextX = this.sumX + weight * input;
+        double nextFeature = this.sumFeature + weight * feature;
+        double nextXX = this.sumXX + weight * input * input;
+        double nextXFeature = this.sumXFeature + weight * input * feature;
+        double nextFeatureFeature = this.sumFeatureFeature + weight * feature * feature;
+        double nextY = this.sumY + weight * target;
+        double nextXY = this.sumXY + weight * input * target;
+        double nextFeatureY = this.sumFeatureY + weight * feature * target;
+        Numeric.Require(Numeric.IsFinite(nextX) && Numeric.IsFinite(nextFeature)
+        && Numeric.IsFinite(nextXX) && Numeric.IsFinite(nextXFeature)
+        && Numeric.IsFinite(nextFeatureFeature) && Numeric.IsFinite(nextY)
+        && Numeric.IsFinite(nextXY) && Numeric.IsFinite(nextFeatureY), "Non-finite basis sufficient statistics");
+        this.count = this.count + multiplicity;
+        this.sumX = nextX;
+        this.sumFeature = nextFeature;
+        this.sumXX = nextXX;
+        this.sumXFeature = nextXFeature;
+        this.sumFeatureFeature = nextFeatureFeature;
+        this.sumY = nextY;
+        this.sumXY = nextXY;
+        this.sumFeatureY = nextFeatureY;
+    }
+
+    public double[] Solve() {
+        Numeric.Require(this.count >= 3, "Insufficient basis fit observations");
+        // Row-major [X'X | X'Y] for [1, x, feature]; the RHS also holds back substitution.
+        double[] matrix = new double[12];
+        matrix[0] = (double)this.count;
+        matrix[1] = this.sumX;
+        matrix[2] = this.sumFeature;
+        matrix[3] = this.sumY;
+        matrix[4] = this.sumX;
+        matrix[5] = this.sumXX;
+        matrix[6] = this.sumXFeature;
+        matrix[7] = this.sumXY;
+        matrix[8] = this.sumFeature;
+        matrix[9] = this.sumXFeature;
+        matrix[10] = this.sumFeatureFeature;
+        matrix[11] = this.sumFeatureY;
+        for (int i = 0; i < matrix.Length; i = i + 1) {
+            Numeric.Require(Numeric.IsFinite(matrix[i]), "Non-finite basis normal equation");
+        }
+        for (int pivot = 0; pivot < 3; pivot = pivot + 1) {
+            int pivotRow = pivot;
+            double magnitude = Math.Abs(matrix[pivot * 4 + pivot]);
+            for (int row = pivot + 1; row < 3; row = row + 1) {
+                double candidate = Math.Abs(matrix[row * 4 + pivot]);
+                if (candidate > magnitude) {
+                    magnitude = candidate;
+                    pivotRow = row;
+                }
+            }
+            Numeric.Require(magnitude > 1e-12, "Singular basis normal equation");
+            if (pivotRow != pivot) {
+                for (int column = 0; column < 4; column = column + 1) {
+                    double value = matrix[pivot * 4 + column];
+                    matrix[pivot * 4 + column] = matrix[pivotRow * 4 + column];
+                    matrix[pivotRow * 4 + column] = value;
+                }
+            }
+            for (int row = pivot + 1; row < 3; row = row + 1) {
+                double factor = matrix[row * 4 + pivot] / matrix[pivot * 4 + pivot];
+                Numeric.Require(Numeric.IsFinite(factor), "Non-finite basis elimination factor");
+                matrix[row * 4 + pivot] = 0.0;
+                for (int column = pivot + 1; column < 4; column = column + 1) {
+                    double value = matrix[row * 4 + column] - factor * matrix[pivot * 4 + column];
+                    Numeric.Require(Numeric.IsFinite(value), "Non-finite basis elimination");
+                    matrix[row * 4 + column] = value;
+                }
+            }
+        }
+        for (int row = 2; row >= 0; row = row - 1) {
+            double value = matrix[row * 4 + 3];
+            for (int column = row + 1; column < 3; column = column + 1) {
+                value = value - matrix[row * 4 + column] * matrix[column * 4 + 3];
+                Numeric.Require(Numeric.IsFinite(value), "Non-finite basis back substitution");
+            }
+            value = value / matrix[row * 4 + row];
+            Numeric.Require(Numeric.IsFinite(value) && Math.Abs(value) <= 1000.0,
+            "Basis coefficient out of bounds");
+            matrix[row * 4 + 3] = value;
+        }
+        double[] result = new double[3];
+        for (int i = 0; i < result.Length; i = i + 1) {
+            result[i] = matrix[i * 4 + 3];
+        }
+        return result;
+    }
+
+    public int NumericPayloadBytes() { return 4 + 8 * 8; }
+
+    public static int SolveScratchBytes() {
+        // The 12-double matrix and the separate three-double result can coexist.
+        return (12 + 3) * 8;
+    }
+}

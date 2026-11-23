@@ -1,0 +1,179 @@
+using System;
+using System.IO;
+using System.Json;
+using System.Threading;
+using Growth.Core;
+using Growth.Application;
+using Growth.Training;
+
+namespace Growth.Infrastructure;
+
+public class ListLearningRun {
+    private const int Warmup = 16;
+    private const int Rounds = 128;
+
+    public static void Learn(string config, string directory) {
+        Numeric.Require(Directory.Exists(directory), "Runner must prepare the list learning output directory");
+        string baselinePath = Path.Combine(directory, "base-student.json");
+        string learnedPath = Path.Combine(directory, "student.json");
+        string reportPath = Path.Combine(directory, "results.json");
+        ProgramLearningFile.AssertNewFile(baselinePath);
+        ProgramLearningFile.AssertNewFile(learnedPath);
+        ProgramLearningFile.AssertNewFile(reportPath);
+        int schema;
+        ListRequest[] cases = ListLearningFile.LoadCases(config, out schema);
+        bool active = schema == 2;
+        string fixedPath = Path.Combine(directory, "fixed-student.json");
+        if (active) { ProgramLearningFile.AssertNewFile(fixedPath); }
+        ListKnowledge baseline = ListKnowledge.Initial();
+        // The published fixed policy from the first frozen experiment is the incumbent.
+        ListKnowledge stable = active ? new ListKnowledge(1, new int[] {0, 1, 1}) : baseline;
+        long foregroundThread = Thread.CurrentId();
+        ListPolicyWorker worker = ListPolicyWorker.Start(stable, active);
+        ListSolutionResult during;
+        ListPolicyTraining training = null;
+        ListActiveTraining activeTraining = null;
+        try {
+            during = ListSolver.Solve(stable, cases[0].text, cases[0].values);
+        } finally {
+            if (active) { activeTraining = worker.FinishActive(); }
+            else { training = worker.Finish(); }
+        }
+        long workerThread = worker.WorkerThread();
+        Numeric.Require(workerThread != foregroundThread, "List validation did not run on a separate thread");
+        bool passed = active ? activeTraining.passed : training.passed;
+        ListKnowledge published = stable;
+        if (passed) {
+            published = active ? activeTraining.candidate : training.candidate;
+            Numeric.Require(published != null && published.Version() == stable.Version() + 1, "Invalid list candidate version");
+        }
+        JsonValue report = JsonValue.NewObject();
+        report.PutStr("experiment", active ? "bounded-list-active-v2" : "bounded-list-learning-v1");
+        report.Put("training", active ? ListLearningRun.ActiveTraining(activeTraining, foregroundThread, workerThread)
+        : ListLearningRun.Training(training, foregroundThread, workerThread));
+        JsonValue duringJson = JsonValue.NewObject();
+        duringJson.PutStr("id", cases[0].id);
+        duringJson.Put("result", ListLearningFile.Solution(during));
+        report.Put("during", duringJson);
+        JsonValue rows = JsonValue.NewArray();
+        for (int i = 0; i < cases.Length; i = i + 1) {
+            ListRequest request = cases[i];
+            JsonValue row = JsonValue.NewObject();
+            row.PutStr("id", request.id);
+            row.PutStr("text", request.text);
+            row.Put("values", ListLearningFile.Integers(request.values));
+            row.Put("baseline", ListLearningFile.Solution(ListSolver.Solve(baseline, request.text, request.values)));
+            if (active) { row.Put("fixed", ListLearningFile.Solution(ListSolver.Solve(stable, request.text, request.values))); }
+            row.Put("learned", ListLearningFile.Solution(ListSolver.Solve(published, request.text, request.values)));
+            rows.Append(row);
+        }
+        report.Put("cases", rows);
+        ListLearningFile.SaveKnowledge(baselinePath, baseline);
+        if (active) { ListLearningFile.SaveKnowledge(fixedPath, stable); }
+        ListLearningFile.SaveKnowledge(learnedPath, published);
+        ProgramLearningFile.WriteNew(reportPath, report.ToJson());
+        Numeric.Require(passed, "List policy validation failed; incumbent retained");
+    }
+
+    private static JsonValue InputRows(int[][] inputs) {
+        JsonValue rows = JsonValue.NewArray();
+        for (int i = 0; i < inputs.Length; i = i + 1) { rows.Append(ListLearningFile.Integers(inputs[i])); }
+        return rows;
+    }
+
+    private static JsonValue Training(ListPolicyTraining training, long foregroundThread, long workerThread) {
+        JsonValue result = JsonValue.NewObject();
+        result.PutBool("passed", training.passed);
+        result.PutInt("probes", training.probes);
+        result.PutInt("validationCases", training.validationCases);
+        result.Put("scanWork", ListLearningFile.Integers(training.scanWork));
+        result.Put("bitmapWork", ListLearningFile.Integers(training.bitmapWork));
+        result.Put("buildInputs", ListLearningRun.InputRows(training.buildInputs));
+        result.Put("confirmationInputs", ListLearningRun.InputRows(training.confirmationInputs));
+        result.Put("confirmationScanWork", ListLearningFile.Integers(training.confirmationScanWork));
+        result.Put("confirmationBitmapWork", ListLearningFile.Integers(training.confirmationBitmapWork));
+        result.PutInt("foregroundThread", foregroundThread);
+        result.PutInt("workerThread", workerThread);
+        return result;
+    }
+
+    private static JsonValue Measurement(ListProbeMeasurement probe) {
+        JsonValue row = JsonValue.NewObject();
+        row.Put("values", ListLearningFile.Integers(probe.values));
+        row.Put("work", ListLearningFile.Integers(probe.work));
+        row.PutBool("correct", probe.correct);
+        return row;
+    }
+
+    private static JsonValue ActiveTraining(ListActiveTraining training, long foregroundThread, long workerThread) {
+        JsonValue result = JsonValue.NewObject();
+        result.PutBool("passed", training.passed);
+        result.PutInt("foregroundThread", foregroundThread);
+        result.PutInt("workerThread", workerThread);
+        JsonValue buckets = JsonValue.NewArray();
+        for (int i = 0; i < training.buckets.Length; i = i + 1) {
+            ListActiveBucket bucket = training.buckets[i];
+            JsonValue row = JsonValue.NewObject();
+            row.Put("seed", ListLearningRun.Measurement(bucket.seed));
+            row.Put("fixedProbe", ListLearningRun.Measurement(bucket.fixedProbe));
+            row.Put("selectedProbe", ListLearningRun.Measurement(bucket.selectedProbe));
+            JsonValue confirmation = JsonValue.NewArray();
+            for (int j = 0; j < bucket.confirmation.Length; j = j + 1) {
+                confirmation.Append(ListLearningRun.Measurement(bucket.confirmation[j]));
+            }
+            row.Put("confirmation", confirmation);
+            row.Put("scores", ListLearningFile.Integers(bucket.scores));
+            row.PutInt("selectedIndex", bucket.selectedIndex);
+            row.PutInt("fixedChoice", bucket.fixedChoice);
+            row.PutInt("activeChoice", bucket.activeChoice);
+            buckets.Append(row);
+        }
+        result.Put("buckets", buckets);
+        return result;
+    }
+
+    public static void Benchmark(ListKnowledge knowledge, ListRequest[] cases, string path) {
+        ProgramLearningFile.AssertNewFile(path);
+        JsonValue result = JsonValue.NewObject();
+        result.PutStr("scope", "in-process requirement parsing, planning, list execution and source generation");
+        result.PutInt("version", knowledge.Version());
+        result.PutInt("warmupPerCase", ListLearningRun.Warmup);
+        result.PutInt("roundsPerCase", ListLearningRun.Rounds);
+        JsonValue rows = JsonValue.NewArray();
+        int requests = 0;
+        double totalMs = 0.0;
+        for (int i = 0; i < cases.Length; i = i + 1) {
+            ListRequest request = cases[i];
+            ListSolutionResult solved = ListSolver.Solve(knowledge, request.text, request.values);
+            if (solved.status != 0) { continue; }
+            for (int j = 0; j < ListLearningRun.Warmup; j = j + 1) {
+                ListSolver.Solve(knowledge, request.text, request.values);
+            }
+            int checksum = 0;
+            Stopwatch clock = Stopwatch.StartNew();
+            for (int j = 0; j < ListLearningRun.Rounds; j = j + 1) {
+                ListSolutionResult output = ListSolver.Solve(knowledge, request.text, request.values);
+                checksum = checksum + output.execution.count + output.source.Length;
+            }
+            clock.Stop();
+            double elapsed = clock.ElapsedMilliseconds();
+            JsonValue row = JsonValue.NewObject();
+            row.PutStr("id", request.id);
+            row.PutInt("algorithm", solved.plan.Algorithm());
+            row.PutInt("workPerRequest", solved.execution.work);
+            row.PutInt("checksum", checksum);
+            row.PutDouble("elapsedMs", elapsed);
+            row.PutDouble("meanLatencyMs", elapsed / ListLearningRun.Rounds);
+            rows.Append(row);
+            requests = requests + ListLearningRun.Rounds;
+            totalMs = totalMs + elapsed;
+        }
+        Numeric.Require(requests > 0 && totalMs > 0.0, "List benchmark requires successful timed requests");
+        result.Put("cases", rows);
+        result.PutInt("requests", requests);
+        result.PutDouble("elapsedMs", totalMs);
+        result.PutDouble("meanLatencyMs", totalMs / requests);
+        result.PutDouble("requestsPerSecond", 1000.0 * requests / totalMs);
+        ProgramLearningFile.WriteNew(path, result.ToJson());
+    }
+}

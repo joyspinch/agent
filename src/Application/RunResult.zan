@@ -1,0 +1,25 @@
+using System.Collections.Generic;
+using Growth.Training;
+
+namespace Growth.Application;
+
+public class RunResult {
+    public string id;
+    public int seed;
+    public string order;
+    public int[] stageOrder;
+    public int oracleQueries;
+    public List<StageResult> stages;
+    public List<ModelMeasurement> finalModels;
+    public FeatureSelectionReport featureSelection;
+    public FeatureExpansionReport expansion;
+    public List<SelectiveModelMeasurement> finalSelectiveModels;
+    public ReplayStatistics replay;
+    public List<ModelResource> perNeuralModel;
+    public int replayCapacity;
+    public int batchSize;
+    public double trainingMillisecondsAllLearners;
+    public long benchmarkMicroseconds;
+    public int benchmarkTransitions;
+    public double benchmarkChecksum;
+}

@@ -1,0 +1,121 @@
+using Growth.Core;
+
+namespace Growth.Evaluation;
+
+public class ListPrefixMethodEvaluation {
+    public static void RequirePassed(ListPrefixMethod method) {
+        Numeric.Require(method != null, "Only an explicit list prefix method can be published");
+        if (method.CounterBits() > 0) {
+            ListPrefixMethodEvaluation.CheckInduced(method);
+            if (method.Version() >= ListPrefixMethod.ActualLength) {
+                ListPrefixMethodEvaluation.CheckActualLength(method);
+            }
+            if (method.Version() == ListPrefixMethod.ReuseAdjacent) {
+                ListPrefixMethodEvaluation.CheckAdjacentScan(method);
+            }
+            return;
+        }
+        int[] interleaved = new int[] {8, -4, -4, 8, 0, 8, -4, 8, 0, -4, 0};
+        int[] repeated = new int[256];
+        for (int i = 0; i < repeated.Length; i = i + 1) { repeated[i] = ListPlan.MinimumValue; }
+        int[] distinct = new int[66];
+        for (int i = 0; i < distinct.Length; i = i + 1) { distinct[i] = i; }
+        int budget = ListFrequencyPlan.TableBytes;
+        int selected = method.Version() == ListPrefixMethod.Adaptive ? budget : 0;
+        ListPrefixMethodEvaluation.Check(method, interleaved, 2, 3, 66, 0, 0, 0, 0);
+        ListPrefixMethodEvaluation.Check(method, interleaved, 2, 3, 66, budget, 0, 0, selected);
+        ListPrefixMethodEvaluation.Check(method, interleaved, 2, 3, 66, budget, 3, 1, selected);
+        ListPrefixMethodEvaluation.Check(method, repeated, 253, 254, 256, budget, 0, 0, selected);
+        ListPrefixMethodEvaluation.Check(method, repeated, 254, 255, 256, budget, 0, 0, 0);
+        ListPrefixMethodEvaluation.Check(method, distinct, 2, 3, 66, budget, 0, 0, selected);
+    }
+
+    private static void CheckInduced(ListPrefixMethod method) {
+        int bits = method.CounterBits();
+        int limit = ListRequirement.MaximumItems;
+        int budget = ListFrequencyPlan.TableBytes * bits / 8;
+        int maximumCount = (1 << bits) - 1;
+        int[] values = new int[limit];
+        // Visit adjacent counters at every possible starting shift, with the last table slot repeated.
+        for (int i = 0; i < values.Length; i = i + 1) {
+            values[i] = i % 2 == 0 ? ListPlan.MinimumValue + (i / 2) % 8 : ListPlan.MaximumValue;
+        }
+        int minimum = maximumCount >= 3 ? 2 : 1;
+        int maximum = maximumCount >= 3 ? 3 : limit;
+        if (bits == 2) { maximum = 2; }
+        ListPrefixMethodEvaluation.Check(method, values, minimum, maximum, limit, budget, 0, 0, budget);
+        ListPrefixMethodEvaluation.Check(method, values, minimum, maximum, limit, budget, 3, 1, budget);
+        ListPrefixMethodEvaluation.Check(method, values, minimum, maximum, limit, budget - 1, 0, 0, 0);
+
+        // Hit the upper end of this width, then try an interval requiring a wider counter.
+        int lastRank = maximumCount >= limit ? limit : maximumCount;
+        int[] repeated = new int[limit];
+        // Slot 5 starts at bit 7 for an 11-bit layout and stores high counts in a third byte.
+        for (int i = 0; i < repeated.Length; i = i + 1) { repeated[i] = ListPlan.MinimumValue + 5; }
+        int upper = lastRank < limit ? lastRank - 1 : limit;
+        if (upper >= 1) {
+            ListPrefixMethodEvaluation.Check(method, repeated, upper, upper, limit, budget, 0, 0, budget);
+        }
+        if (maximumCount < limit) {
+            ListPrefixMethodEvaluation.Check(method, repeated, lastRank, lastRank, limit, budget, 0, 0, 0);
+        }
+    }
+
+    private static void CheckActualLength(ListPrefixMethod method) {
+        int limit = ListRequirement.MaximumItems;
+        int budget = ListFrequencyPlan.TableBytes * method.CounterBits() / 8;
+        int[] shortInput = new int[] {8, -4, -4, 8, 0, 8};
+        ListPrefixMethodEvaluation.Check(method, shortInput, 1, limit, limit, budget, 0, 0, 0);
+        ListPrefixMethodEvaluation.Check(method, new int[0], 1, limit, limit, budget, 0, 1, 0);
+
+        int[] longerInput = new int[96];
+        for (int i = 0; i < longerInput.Length; i = i + 1) { longerInput[i] = i % 7 - 3; }
+        ListPrefixMethodEvaluation.Check(method, longerInput, 1, limit, limit, budget, 0, 0, budget);
+        int unreachableRank = longerInput.Length + 1;
+        if (unreachableRank < (1 << method.CounterBits())) {
+            ListPrefixMethodEvaluation.Check(method, longerInput, unreachableRank, limit, limit, budget, 0, 1, 0);
+        }
+    }
+
+    private static void CheckAdjacentScan(ListPrefixMethod method) {
+        int limit = ListRequirement.MaximumItems;
+        int[] blocks = new int[] {8, 8, 8, 8, -4, -4, 8, 8};
+        ListPrefixMethodEvaluation.Check(method, blocks, 2, 3, limit, 0, 0, 0, 0, 14);
+        ListPrefixMethodEvaluation.Check(method, blocks, 9, 10, limit, 0, 0, 1, 0, 0);
+        ListPrefixMethodEvaluation.Check(method, blocks, 1, limit, limit, 0, 0, 0, 0, 0);
+        int[] filtered = new int[] {-4, -4, 8, -4, -4};
+        ListPrefixMethodEvaluation.Check(method, filtered, 2, 3, limit, 0, 3, 1, 0, 5);
+    }
+
+    private static void Check(ListPrefixMethod method, int[] values, int minimum, int maximum,
+    int maxItems, int budget, int filter, int output, int expectedBytes, int expectedWork = -1) {
+        ListFrequency frequency = new ListFrequency(minimum, maximum, ListCountScope.Prefix);
+        ListRequirement requirement = new ListRequirement(filter, output, maxItems, budget, 0,
+        ListRequirement.FirstOccurrence, frequency);
+        ListPlan plan = new ListPlan(requirement, method, values.Length);
+        ListExecution actual = ListProgram.Run(plan, values);
+        int expectedBits = expectedBytes == 0 ? 0 : expectedBytes * 8 / ListFrequencyPlan.TableBytes;
+        Numeric.Require(plan.Frequency().CounterBits() == expectedBits && actual.workspaceBytes == expectedBytes,
+        "Prefix method failed counter or workspace validation");
+        int expected = 0;
+        int visited = 0;
+        for (int i = 0; i < values.Length; i = i + 1) {
+            int value = values[i];
+            if (filter == 3 && value >= 0) { continue; }
+            visited = visited + 1;
+            int rank = 0;
+            for (int j = 0; j <= i; j = j + 1) {
+                if (values[j] == value) { rank = rank + 1; }
+            }
+            if (rank < minimum || rank > maximum) { continue; }
+            Numeric.Require(output == 1 || (expected < actual.items.Length && actual.items[expected] == value),
+            "Prefix method failed output order validation");
+            expected = expected + 1;
+        }
+        Numeric.Require(actual.count == expected && actual.items.Length == (output == 1 ? 0 : expected),
+        "Prefix method failed output count validation");
+        Numeric.Require(expectedBytes == 0 || actual.work == expectedBytes + visited,
+        "Prefix method failed table work validation");
+        Numeric.Require(expectedWork < 0 || actual.work == expectedWork, "Prefix method failed scan work validation");
+    }
+}

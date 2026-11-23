@@ -1,0 +1,60 @@
+using Growth.Core;
+using Growth.Models;
+
+namespace Growth.Application;
+
+public class ListSolutionResult {
+    public int status;
+    public string detail;
+    public int version;
+    public ListPlan plan;
+    public ListExecution execution;
+    public string source;
+    public ListPrefixMethod method;
+}
+
+public class ListSolver {
+    public static ListSolutionResult Solve(ListKnowledge knowledge, string text, int[] values,
+    ListPrefixMethod method = null) {
+        Numeric.Require(knowledge != null, "Missing list knowledge");
+        return ListSolver.SolveParsed(knowledge, ListRequirementParser.Parse(text), values, method);
+    }
+
+    public static ListSolutionResult SolveParsed(ListKnowledge knowledge, ListRequirementParse parsed, int[] values,
+    ListPrefixMethod method = null) {
+        Numeric.Require(knowledge != null && parsed != null, "Missing list knowledge or parse result");
+        if (parsed.status == 0) { return ListSolver.Solve(knowledge, parsed.requirement, values, method); }
+        ListSolutionResult result = new ListSolutionResult();
+        result.status = parsed.status;
+        result.detail = parsed.detail;
+        result.version = knowledge.Version();
+        result.source = "";
+        return result;
+    }
+
+    public static ListSolutionResult Solve(ListKnowledge knowledge, ListRequirement requirement, int[] values,
+    ListPrefixMethod method = null) {
+        int actualItems = values == null ? -1 : values.Length;
+        ListPlan plan = ListSolver.Plan(knowledge, requirement, actualItems, method);
+        ListSolutionResult result = new ListSolutionResult();
+        result.status = 0;
+        result.detail = "";
+        result.version = knowledge.Version();
+        result.method = method;
+        result.plan = plan;
+        result.execution = ListProgram.Run(plan, values);
+        result.source = ListProgramSource.Emit(plan);
+        return result;
+    }
+
+    public static ListPlan Plan(ListKnowledge knowledge, ListRequirement requirement, int actualItems,
+    ListPrefixMethod method = null) {
+        Numeric.Require(knowledge != null && requirement != null, "Missing list knowledge or requirement");
+        if (requirement.Frequency() != null) { return new ListPlan(requirement, method, actualItems); }
+        Numeric.Require(method == null, "List method requires prefix count scope");
+        if (requirement.Occurrence() == ListRequirement.AllOccurrences) { return new ListPlan(requirement, 0); }
+        int bucket = ListKnowledge.Bucket(requirement.MaxItems());
+        int algorithm = requirement.WorkspaceBytes() >= ListPlan.BitmapBytes ? knowledge.Choice(bucket) : 0;
+        return new ListPlan(requirement, algorithm);
+    }
+}

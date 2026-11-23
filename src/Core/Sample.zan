@@ -1,0 +1,15 @@
+namespace Growth.Core;
+
+public class Sample {
+    public int operation;
+    public int gridIndex;
+    public double input;
+    public double target;
+
+    public Sample(int operation, int gridIndex, double input, double target) {
+        this.operation = operation;
+        this.gridIndex = gridIndex;
+        this.input = input;
+        this.target = target;
+    }
+}

@@ -1,0 +1,5 @@
+namespace Growth.Core;
+
+public interface ITransitionPredictor {
+    double Predict(double input, int operation);
+}

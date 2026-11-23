@@ -1,0 +1,46 @@
+using System;
+
+using Growth.Core;
+
+namespace Growth.Models;
+
+public class AffineBaseline : ITransitionPredictor {
+    private int[] counts;
+    private double[] sumX;
+    private double[] sumY;
+    private double[] sumXX;
+    private double[] sumXY;
+
+    public AffineBaseline() {
+        this.counts = new int[TransitionSpace.OperationCount];
+        this.sumX = new double[TransitionSpace.OperationCount];
+        this.sumY = new double[TransitionSpace.OperationCount];
+        this.sumXX = new double[TransitionSpace.OperationCount];
+        this.sumXY = new double[TransitionSpace.OperationCount];
+    }
+
+    public void Observe(double input, int operation, double target) {
+        TransitionSpace.CheckInput(input, operation);
+        Numeric.Require(Numeric.IsFinite(target), "Non-finite training target");
+        this.counts[operation] = this.counts[operation] + 1;
+        this.sumX[operation] = this.sumX[operation] + input;
+        this.sumY[operation] = this.sumY[operation] + target;
+        this.sumXX[operation] = this.sumXX[operation] + input * input;
+        this.sumXY[operation] = this.sumXY[operation] + input * target;
+    }
+
+    public double Predict(double input, int operation) {
+        TransitionSpace.CheckInput(input, operation);
+        int count = this.counts[operation];
+        if (count < 2) {
+            return input;
+        }
+        double divisor = (double)count * this.sumXX[operation] - this.sumX[operation] * this.sumX[operation];
+        if (Math.Abs(divisor) < 1e-12) {
+            return input;
+        }
+        double slope = ((double)count * this.sumXY[operation] - this.sumX[operation] * this.sumY[operation]) / divisor;
+        double offset = (this.sumY[operation] - slope * this.sumX[operation]) / (double)count;
+        return slope * input + offset;
+    }
+}

@@ -1,0 +1,19 @@
+namespace Growth.Core;
+
+public class ProgramNode {
+    public int kind;
+    public int type;
+    public int left;
+    public int right;
+    public int constant;
+    public string text;
+
+    public ProgramNode(int kind, int type, int left, int right, int constant, string text) {
+        this.kind = kind;
+        this.type = type;
+        this.left = left;
+        this.right = right;
+        this.constant = constant;
+        this.text = text;
+    }
+}

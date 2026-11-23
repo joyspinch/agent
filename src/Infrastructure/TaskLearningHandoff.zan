@@ -1,0 +1,164 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Json;
+using System.Text;
+using Growth.Core;
+
+namespace Growth.Infrastructure;
+
+internal class TaskLearningHandoff {
+    internal const int MaximumBatches = 2048;
+    private string directory;
+    private JsonValue payload;
+    public JsonValue batches;
+
+    public TaskLearningHandoff(JsonValue reference, string trustedKeys) {
+        TaskLearningConfig.ValidateLedgerReference(reference, false);
+        string path = Path.GetFullPath(RequirementFile.Text(reference, "path"));
+        this.directory = Path.GetDirectoryName(path);
+        JsonValue document = TaskSnapshotFiles.Parse(TaskLearningJob.ReadPinned(reference, TaskLearningRun.InputBytes));
+        RequirementFile.Fields(document, "|schemaVersion|payload|signature|", 3);
+        JsonFields.Integer(document, "schemaVersion", 1, 1);
+        this.payload = JsonFields.Field(document, "payload");
+        new RequirementPublicationSignature(trustedKeys, RequirementFile.Text(document, "signature"))
+        .VerifyHandoff(TaskLearningHandoff.Digest(this.payload));
+        bool signedLedger = this.payload.Get("acceptanceSignature") != null;
+        RequirementFile.Fields(this.payload, "|schemaVersion|indexSha256|indexSignature|acceptanceSha256|acceptanceSignature|batches|", signedLedger ? 6 : 5);
+        JsonFields.Integer(this.payload, "schemaVersion", 1, 1);
+        this.batches = JsonFields.Field(this.payload, "batches");
+        TaskLearningHandoff.ValidateBatches(this.batches);
+    }
+
+    public void Apply(JsonValue policy, string trustedKeys) {
+        JsonValue modules = JsonFields.Field(policy, "modules");
+        RequirementFile.Fields(modules, "|schemaVersion|listCheckpoint|listMethod|", modules.Get("listMethod") == null ? 2 : 3);
+        JsonValue signature = JsonValue.NewObject();
+        signature.PutStr("trustedKeys", trustedKeys);
+        signature.PutStr("signature", RequirementFile.Text(this.payload, "indexSignature"));
+        modules.PutStr("expressionCheckpoint", Path.Combine(this.directory, "index.rgi"));
+        modules.Put("expressionSignature", signature);
+        JsonValue acceptance = JsonValue.NewObject();
+        acceptance.PutStr("path", Path.Combine(this.directory, "acceptance.json"));
+        acceptance.PutStr("sha256", TaskModules.ReadDigest(this.payload, "acceptanceSha256"));
+        if (this.payload.Get("acceptanceSignature") != null) {
+            acceptance.PutStr("signature", RequirementFile.Text(this.payload, "acceptanceSignature"));
+        }
+        policy.PutStr("parentSha256", TaskModules.ReadDigest(this.payload, "indexSha256"));
+        policy.Put("priorAcceptance", acceptance);
+    }
+
+    public static void Export(string directory, JsonValue head, JsonValue batches, string privateKey, string trustedKeys) {
+        Numeric.Require(Directory.Exists(directory) && !File.IsReparsePoint(directory), "Expected a regular learning handoff directory");
+        string parent = Path.GetFullPath(Path.Combine(directory, ".."));
+        Numeric.Require(parent != directory, "Learning handoff bundle needs a parent directory");
+        // A parent-scoped lock also covers alternate names for a bundle on Windows.
+        string lockPath = Path.Combine(parent, ".task-learning-handoff.lock");
+        Numeric.Require(!Directory.Exists(lockPath) && !File.IsReparsePoint(lockPath), "Invalid learning handoff lock path");
+        long guard = File.TryLock(lockPath);
+        Numeric.Require(guard != 0, "Learning handoff parent directory is already locked or unavailable");
+        try {
+            TaskLearningHandoff.WriteBundle(directory, head, batches, privateKey, trustedKeys);
+        } finally { File.Unlock(guard); }
+    }
+
+    private static void WriteBundle(string directory, JsonValue head, JsonValue batches, string privateKey, string trustedKeys) {
+        TaskLearningHandoff.ValidateBatches(batches);
+        string index = RequirementFile.Text(head, "index");
+        string digest = TaskModules.ReadDigest(head, "sha256");
+        string signature = RequirementFile.Text(head, "signature");
+        JsonValue acceptance = JsonFields.Field(head, "acceptance");
+        string ledgerDigest = TaskModules.ReadDigest(acceptance, "sha256");
+        List<string> ancestors = new List<string>();
+        RequirementPublicationSignature proof = new RequirementPublicationSignature(trustedKeys, signature);
+        RequirementIndexReader reader = RequirementIndexReader.OpenPublished(index, digest, proof);
+        try { reader.AppendAncestorDigests(ancestors); }
+        finally { reader.Close(); }
+
+        JsonValue payload = JsonValue.NewObject();
+        payload.PutInt("schemaVersion", 1);
+        payload.PutStr("indexSha256", digest);
+        payload.PutStr("indexSignature", signature);
+        payload.PutStr("acceptanceSha256", ledgerDigest);
+        if (acceptance.Get("signature") != null) {
+            payload.PutStr("acceptanceSignature", RequirementFile.Text(acceptance, "signature"));
+        }
+        payload.Put("batches", batches);
+        string payloadDigest = TaskLearningHandoff.Digest(payload);
+        string manifest = Path.Combine(directory, "handoff.json");
+        bool committed = File.Exists(manifest);
+        string bundleSignature;
+        if (committed) {
+            JsonValue document = TaskLearningJob.ReadDocument(manifest, TaskLearningRun.InputBytes);
+            RequirementFile.Fields(document, "|schemaVersion|payload|signature|", 3);
+            JsonFields.Integer(document, "schemaVersion", 1, 1);
+            Numeric.Require(JsonFields.Field(document, "payload").ToJson() == payload.ToJson(), "Learning handoff differs from the verified source");
+            bundleSignature = RequirementFile.Text(document, "signature");
+            new RequirementPublicationSignature(trustedKeys, bundleSignature).VerifyHandoff(payloadDigest);
+        } else {
+            bundleSignature = new RequirementPublicationSigner(privateKey, trustedKeys).SignHandoff(payloadDigest);
+        }
+
+        List<string> names = new List<string>();
+        names.Add("handoff.json");
+        names.Add("index.rgi");
+        names.Add("acceptance.json");
+        foreach (string parent in ancestors) { names.Add(RequirementIndexChain.ParentPath("", parent)); }
+        Numeric.Require(Directory.GetDirectories(directory).Count == 0, "Learning handoff directory has unexpected children");
+        foreach (string file in Directory.GetFiles(directory)) {
+            string name = Path.GetFileName(file);
+            bool allowed = names.Contains(name);
+            foreach (string expected in names) {
+                if (name == ".task-response-" + expected + ".pending") { allowed = true; break; }
+            }
+            Numeric.Require(allowed && !File.IsReparsePoint(file), "Learning handoff directory has unexpected files");
+        }
+        TaskLearningHandoff.Install(Path.Combine(directory, "index.rgi"), index, digest, true, committed);
+        TaskLearningHandoff.Install(Path.Combine(directory, "acceptance.json"), RequirementFile.Text(acceptance, "path"), ledgerDigest, false, committed);
+        foreach (string parent in ancestors) {
+            TaskLearningHandoff.Install(RequirementIndexChain.ParentPath(directory, parent),
+            RequirementIndexChain.ParentPath(Path.GetDirectoryName(index), parent), parent, true, committed);
+        }
+        if (!committed) {
+            JsonValue document = JsonValue.NewObject();
+            document.PutInt("schemaVersion", 1);
+            document.Put("payload", payload);
+            document.PutStr("signature", bundleSignature);
+            TaskSnapshotFiles.SyncDirectory(directory);
+            TaskSnapshotFiles.WriteNewDocument(manifest, document, true);
+        }
+        string pending = Path.Combine(directory, ".task-response-handoff.json.pending");
+        if (File.Exists(pending)) { File.Delete(pending); }
+        TaskSnapshotFiles.SyncDirectory(directory);
+    }
+
+    private static void Install(string path, string source, string digest, bool index, bool committed) {
+        bool exists = File.Exists(path);
+        Numeric.Require(exists || !committed, "Learning handoff is missing a committed file");
+        string readPath = exists ? path : source;
+        TaskSnapshotFiles.RequireRegular(readPath);
+        byte[] bytes = index ? RequirementIndexReader.ReadPublicationBytes(readPath) : TaskSnapshotFiles.Read(readPath, TaskSnapshotFiles.DocumentBytes);
+        Numeric.Require(TaskSnapshotFiles.Digest(bytes) == digest, "Learning handoff artifact SHA-256 mismatch: " + readPath);
+        if (!exists) { TaskSnapshotFiles.WriteNewBytes(path, bytes, true); }
+        string pending = Path.Combine(Path.GetDirectoryName(path), ".task-response-" + Path.GetFileName(path) + ".pending");
+        if (File.Exists(pending)) { File.Delete(pending); }
+    }
+
+    internal static void ValidateBatches(JsonValue batches) {
+        Numeric.Require(batches.IsArray() && batches.Count() > 0 && batches.Count() <= TaskLearningHandoff.MaximumBatches,
+        "Invalid learning handoff batch history size");
+        HashSet<string> seen = new HashSet<string>();
+        for (int i = 0; i < batches.Count(); i = i + 1) {
+            JsonValue item = batches.At(i);
+            Numeric.Require(item != null && item.IsString(), "Invalid learning handoff batch digest");
+            string digest = item.AsString("");
+            RequirementIndexFormat.ValidateDigest(digest);
+            Numeric.Require(!seen.Contains(digest), "Duplicate learning handoff batch digest");
+            seen.Add(digest);
+        }
+    }
+
+    private static string Digest(JsonValue payload) {
+        return TaskSnapshotFiles.Digest(Encoding.GetBytes(payload.ToJson()));
+    }
+}

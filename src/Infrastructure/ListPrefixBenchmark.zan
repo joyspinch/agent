@@ -1,0 +1,42 @@
+using System;
+using System.Json;
+using Growth.Core;
+
+namespace Growth.Infrastructure;
+
+public class ListPrefixBenchmark {
+    public static void Run(string input, string methodPath, string roundText, string output) {
+        int rounds = 0;
+        Numeric.Require(int.TryParse(roundText, out rounds) && rounds >= 1 && rounds <= 4096,
+        "List prefix benchmark requires 1 to 4096 rounds");
+        ProgramLearningFile.AssertNewFile(output);
+        ListRequest request = ListLearningFile.LoadRequest(input);
+        Numeric.Require(request.requirement != null, "List prefix benchmark requires a structured prefix request");
+        ListPrefixMethod method = ListPrefixMethodFile.Load(methodPath);
+        ListPlan plan = new ListPlan(request.requirement, method, request.values.Length);
+        ListExecution execution = ListProgram.Run(plan, request.values);
+        int warmup = rounds < 16 ? rounds : 16;
+        for (int i = 0; i < warmup; i = i + 1) { ListProgram.Run(plan, request.values); }
+
+        int checksum = 0;
+        Stopwatch clock = Stopwatch.StartNew();
+        for (int i = 0; i < rounds; i = i + 1) {
+            checksum = checksum + ListProgram.Run(plan, request.values).count;
+        }
+        clock.Stop();
+        Numeric.Require(checksum == execution.count * rounds, "List prefix benchmark count changed during timing");
+
+        ListFrequencyPlan frequency = plan.Frequency();
+        JsonValue report = JsonValue.NewObject();
+        report.PutInt("schemaVersion", 1);
+        report.PutInt("methodVersion", method.Version());
+        report.PutStr("counter", ListLearningFile.CounterName(frequency));
+        report.PutInt("counterBits", frequency.CounterBits());
+        report.PutInt("warmup", warmup);
+        report.PutInt("rounds", rounds);
+        report.PutDouble("elapsedMs", clock.ElapsedMilliseconds());
+        report.PutInt("countChecksum", checksum);
+        report.Put("execution", ListLearningFile.Execution(execution));
+        ProgramLearningFile.WriteNew(output, report.ToJson());
+    }
+}

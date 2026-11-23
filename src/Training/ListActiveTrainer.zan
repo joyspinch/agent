@@ -1,0 +1,132 @@
+using System.Collections.Generic;
+using Growth.Core;
+
+namespace Growth.Training;
+
+public class ListProbeMeasurement {
+    public int[] values;
+    public int[] work;
+    public bool correct;
+}
+
+public class ListActiveBucket {
+    public ListProbeMeasurement seed;
+    public ListProbeMeasurement fixedProbe;
+    public ListProbeMeasurement selectedProbe;
+    public ListProbeMeasurement[] confirmation;
+    public int[] scores;
+    public int selectedIndex;
+    public int fixedChoice;
+    public int activeChoice;
+}
+
+public class ListActiveTraining {
+    public ListActiveBucket[] buckets;
+    public ListKnowledge candidate;
+    public bool passed;
+}
+
+public class ListActiveTrainer {
+    public static ListActiveTraining Train(ListKnowledge stable) {
+        Numeric.Require(stable != null && stable.Version() == 1, "Active list training requires the fixed version 1 snapshot");
+        int[] seedSizes = new int[] {8, 64, 256};
+        int[] poolSizes = new int[] {16, 128, 512};
+        int[] repeatConfirmationSizes = new int[] {7, 63, 255};
+        int[] distinctConfirmationSizes = new int[] {15, 127, 511};
+        int[] activeChoices = new int[ListKnowledge.BucketCount];
+        ListActiveTraining result = new ListActiveTraining();
+        result.buckets = new ListActiveBucket[ListKnowledge.BucketCount];
+        bool correct = true;
+        bool improved = false;
+        for (int i = 0; i < result.buckets.Length; i = i + 1) {
+            ListActiveBucket bucket = ListActiveTrainer.EvaluateBucket(seedSizes[i], poolSizes[i], repeatConfirmationSizes[i], distinctConfirmationSizes[i]);
+            result.buckets[i] = bucket;
+            activeChoices[i] = bucket.activeChoice;
+            correct = correct && bucket.seed.correct && bucket.fixedProbe.correct && bucket.selectedProbe.correct
+            && bucket.confirmation[0].correct && bucket.confirmation[1].correct && bucket.fixedChoice == stable.Choice(i);
+            improved = improved || bucket.activeChoice != bucket.fixedChoice;
+        }
+        result.passed = correct && improved;
+        result.candidate = result.passed ? new ListKnowledge(stable.Version() + 1, activeChoices) : stable;
+        return result;
+    }
+
+    private static ListActiveBucket EvaluateBucket(int seedSize, int poolSize, int repeatSize, int distinctSize) {
+        ListActiveBucket bucket = new ListActiveBucket();
+        bucket.seed = ListActiveTrainer.Measure(ListActiveTrainer.PoolValues(0, seedSize));
+        int leading = ListActiveTrainer.Best(bucket.seed.work, null, -1);
+        int runnerUp = ListActiveTrainer.Best(bucket.seed.work, null, leading);
+        bucket.scores = new int[3];
+        for (int profile = 0; profile < bucket.scores.Length; profile = profile + 1) {
+            int difference = ListActiveTrainer.PredictWork(profile, poolSize, leading) - ListActiveTrainer.PredictWork(profile, poolSize, runnerUp);
+            bucket.scores[profile] = difference < 0 ? -difference : difference;
+            if (bucket.scores[profile] > bucket.scores[bucket.selectedIndex]) { bucket.selectedIndex = profile; }
+        }
+        bucket.fixedProbe = ListActiveTrainer.Measure(ListActiveTrainer.PoolValues(0, poolSize));
+        bucket.selectedProbe = bucket.selectedIndex == 0 ? bucket.fixedProbe
+        : ListActiveTrainer.Measure(ListActiveTrainer.PoolValues(bucket.selectedIndex, poolSize));
+        bucket.fixedChoice = ListActiveTrainer.Best(bucket.seed.work, bucket.fixedProbe.work, -1);
+        int preferred = ListActiveTrainer.Best(bucket.seed.work, bucket.selectedProbe.work, -1);
+
+        int[] repeated = new int[repeatSize];
+        int[] distinct = new int[distinctSize];
+        for (int i = 0; i < repeatSize; i = i + 1) { repeated[i] = ListPlan.MinimumValue; }
+        for (int i = 0; i < distinctSize; i = i + 1) { distinct[i] = (113 * i + 17 + distinctSize) % 1024 - 512; }
+        bucket.confirmation = new ListProbeMeasurement[] {ListActiveTrainer.Measure(repeated), ListActiveTrainer.Measure(distinct)};
+        int[] first = bucket.confirmation[0].work;
+        int[] second = bucket.confirmation[1].work;
+        bucket.activeChoice = first[preferred] + second[preferred] < first[bucket.fixedChoice] + second[bucket.fixedChoice]
+        ? preferred : bucket.fixedChoice;
+        return bucket;
+    }
+
+    private static int Best(int[] seed, int[] additional, int excluded) {
+        int winner = -1;
+        int minimum = 0;
+        for (int i = 0; i < seed.Length; i = i + 1) {
+            if (i == excluded) { continue; }
+            int total = seed[i] + (additional == null ? 0 : additional[i]);
+            if (winner < 0 || total < minimum) {
+                winner = i;
+                minimum = total;
+            }
+        }
+        return winner;
+    }
+
+    // Cost bounds are exact for these three synthetic profiles. No candidate runs here.
+    private static int PredictWork(int profile, int size, int algorithm) {
+        if (algorithm == 1) { return ListPlan.BitmapWords + size; }
+        if (profile == 1) { return size - 1; }
+        if (algorithm == 2) { return ListPlan.BitmapWords + size + 1; }
+        return profile == 0 ? size * (size - 1) / 2 : 2 * size - 3;
+    }
+
+    private static int[] PoolValues(int profile, int size) {
+        int[] values = new int[size];
+        for (int i = 0; i < size; i = i + 1) {
+            values[i] = profile == 0 ? (29 * i + size) % 2048 - 1024 : ListPlan.MaximumValue;
+        }
+        if (profile == 2) { values[size - 1] = ListPlan.MinimumValue; }
+        return values;
+    }
+
+    private static ListProbeMeasurement Measure(int[] values) {
+        ListProbeMeasurement result = new ListProbeMeasurement();
+        result.values = values;
+        result.work = new int[3];
+        result.correct = true;
+        List<int> expected = new List<int>();
+        for (int i = 0; i < values.Length; i = i + 1) {
+            if (!expected.Contains(values[i])) { expected.Add(values[i]); }
+        }
+        ListRequirement requirement = new ListRequirement(0, 0, values.Length, ListPlan.BitmapBytes, 1);
+        for (int algorithm = 0; algorithm < result.work.Length; algorithm = algorithm + 1) {
+            ListExecution execution = ListProgram.Run(new ListPlan(requirement, algorithm), values);
+            result.work[algorithm] = execution.work;
+            int workspace = algorithm == 1 || (algorithm == 2 && expected.Count > 1) ? ListPlan.BitmapBytes : 0;
+            result.correct = result.correct && ListPolicyTrainer.Matches(execution, expected, workspace);
+        }
+        return result;
+    }
+}

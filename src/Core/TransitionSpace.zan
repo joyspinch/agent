@@ -1,0 +1,11 @@
+namespace Growth.Core;
+
+public class TransitionSpace {
+    public const int OperationCount = 4;
+    public const int MaximumTrainingGridSize = 1024;
+
+    public static void CheckInput(double input, int operation) {
+        Numeric.Require(Numeric.IsFinite(input), "Prediction input must be finite");
+        Numeric.Require(operation >= 0 && operation < TransitionSpace.OperationCount, "Invalid operation");
+    }
+}

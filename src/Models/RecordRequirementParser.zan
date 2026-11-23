@@ -1,0 +1,328 @@
+using System.Collections.Generic;
+using Growth.Core;
+
+namespace Growth.Models;
+
+public class RecordRequirementParser {
+    private const int MaxTokens = 256;
+    private string[] words;
+    private string[] fields;
+    private int[] fieldTypes;
+    private bool goalLanguage;
+    private int position;
+    private int signedLiterals;
+    private List<int> slots = new List<int>();
+    private List<int> types = new List<int>();
+    private IRecordFilterSource filters;
+
+    private RecordRequirementParser(string[] words, string[] fields, int[] fieldTypes, bool goalLanguage, IRecordFilterSource filters) {
+        this.words = words;
+        this.fields = fields;
+        this.fieldTypes = fieldTypes;
+        this.goalLanguage = goalLanguage;
+        this.filters = filters;
+    }
+
+    public static RecordMethod Parse(string text, string[] fields, int[] types, out int[] binding, bool goalLanguage = false) {
+        return RecordRequirementParser.ParseWithFilters(text, fields, types, out binding, goalLanguage, null);
+    }
+
+    public static RecordMethod ParseWithFilters(string text, string[] fields, int[] types, out int[] binding,
+    bool goalLanguage, IRecordFilterSource filters, TaskGoalIntent contract = null) {
+        string[] tokens = RecordRequirementParser.Tokens(text, goalLanguage);
+        RecordRequirementParser parser = new RecordRequirementParser(tokens, fields, types, goalLanguage, filters);
+        RecordMethod method = parser.ParseMethod(contract);
+        Numeric.Require(tokens.Length - parser.signedLiterals <= RecordRequirementParser.MaxTokens, "Record requirement exceeds 256 tokens");
+        binding = parser.slots.ToArray();
+        return method;
+    }
+
+    private RecordMethod ParseMethod(TaskGoalIntent contract) {
+        List<int> filter = new List<int>();
+        List<int> group = new List<int>();
+        List<int> sum = new List<int>();
+        bool count = false;
+        TaskGoalSource grouping = null;
+        TaskGoalSource aggregation = null;
+        TaskGoalSource filtering = null;
+        int clause = 0;
+        while (this.position < this.words.Length) {
+            TaskGoalSource source = contract == null ? null : contract.ProgramSource(clause);
+            bool each = this.goalLanguage && this.Take("for");
+            if (each || this.Take("group")) {
+                TaskGoalIssue.Require(group.Count == 0, contract != null, "conflict", "grouping", "Record grouping already specified", source, grouping);
+                grouping = source;
+                this.Expect(each ? "each" : "by");
+                this.Expression(4, 0, group);
+                if (each) {
+                    this.Take(",");
+                    this.Expect("report");
+                    TaskGoalIssue.Require(aggregation == null, contract != null, "conflict", "aggregation", "Record aggregation already specified", source, aggregation);
+                    count = this.Aggregates(count, sum, true);
+                    aggregation = source;
+                }
+            } else if (this.Take("return")) {
+                TaskGoalIssue.Require(aggregation == null, contract != null, "conflict", "aggregation", "Record aggregation already specified", source, aggregation);
+                count = this.Aggregates(count, sum, false);
+                aggregation = source;
+            } else {
+                bool include = this.goalLanguage && this.Take("include");
+                Numeric.Require(include || this.Take("keep") || this.Take("select") ||
+                (this.goalLanguage && this.Take("only")), "Unknown record requirement clause");
+                if (include) { this.Expect("only"); }
+                this.Expect("records");
+                this.Expect("where");
+                TaskGoalIssue.Require(filter.Count == 0, contract != null, "conflict", "filter", "Record filter already specified", source, filtering);
+                filtering = source;
+                this.Expression(1, 0, filter, true);
+            }
+            if (this.position < this.words.Length) { this.Expect(";"); }
+            clause = clause + 1;
+        }
+        if (contract != null) {
+            TaskGoalSource source = new TaskGoalSource("/text");
+            TaskGoalIssue.Require(group.Count > 0, true, "missing", "grouping", "Record goal requires a group key", source);
+            TaskGoalIssue.Require(count || sum.Count > 0, true, "missing", "aggregation", "Expected count or sum", grouping);
+        }
+        int[] groupCode = this.Bind(group);
+        int[] sumCode = this.Bind(sum);
+        int[] predicateCode = this.Bind(filter);
+        return RecordMethod.FromPostfix(this.types.ToArray(), groupCode, sumCode, count, predicateCode);
+    }
+
+    private bool Aggregates(bool count, List<int> sum, bool report) {
+        Numeric.Require(!count && sum.Count == 0, "Record aggregation already specified");
+        do {
+            bool number = report && this.Take("number");
+            if (number || this.Take("count")) {
+                if (number) {
+                    this.Expect("of");
+                    this.Expect("records");
+                }
+                Numeric.Require(!count, "Duplicate record count");
+                count = true;
+            } else {
+                this.Expect(report ? "total" : "sum");
+                Numeric.Require(sum.Count == 0, "Duplicate record sum");
+                this.Expression(4, 0, sum);
+            }
+        } while (this.Take("and"));
+        if (this.Take("per")) { this.Expect("group"); }
+        return count;
+    }
+
+    private void Expression(int minimum, int depth, List<int> code, bool predicate = false) {
+        Numeric.Require(depth <= 16, "Record expression nesting exceeds 16");
+        if (this.Take("not")) {
+            this.Expression(3, depth + 1, code, predicate);
+            code.Add(RecordMethod.OperatorBase + RecordMethod.Not);
+        } else if (this.Take("(")) {
+            this.Expression(1, depth + 1, code, predicate);
+            this.Expect(")");
+        } else if (!predicate || (!this.FilterCall(code) && !this.Phrase(code))) {
+            code.Add(this.Operand());
+        }
+        bool compared = false;
+        while (this.position < this.words.Length) {
+            string word = this.words[this.position];
+            int op = RecordRequirementParser.InfixOperator(word);
+            if (op < 0) { break; }
+            int precedence = RecordRequirementParser.Precedence(op);
+            if (precedence < minimum) { break; }
+            this.position = this.position + 1;
+            if (precedence == 3) {
+                Numeric.Require(!compared, "Chained record comparisons require boolean operators");
+                compared = true;
+                if (word == "is") { op = this.IsComparison(); }
+            } else {
+                compared = false;
+            }
+            this.Expression(precedence + 1, depth, code, predicate);
+            code.Add(RecordMethod.OperatorBase + op);
+        }
+    }
+
+    private bool FilterCall(List<int> code) {
+        if (this.filters == null || this.position + 2 >= this.words.Length ||
+        this.words[this.position] != "matches" || this.words[this.position + 2] != "(") { return false; }
+        string name = this.words[this.position + 1];
+        if (!RecordProgram.IsField(name) && !RecordFilter.IsLearnedName(name)) {
+            if (this.FieldOperator()) { return false; }
+            Numeric.Require(false, "Invalid verified record filter name");
+        }
+        RecordFilter filter = this.filters.Resolve(name);
+        if (filter == null && this.FieldOperator()) { return false; }
+        Numeric.Require(filter != null, "Unknown verified record filter: " + name);
+        this.position = this.position + 3;
+        int[] arguments = new int[filter.types.Length];
+        for (int i = 0; i < arguments.Length; i = i + 1) {
+            if (i > 0) { this.Expect(","); }
+            arguments[i] = this.FilterArgument(filter.types[i]);
+        }
+        this.Expect(")");
+        RecordRequirementParser.Expand(code, filter, arguments);
+        return true;
+    }
+
+    private bool FieldOperator() {
+        return RecordRequirementParser.InfixOperator(this.words[this.position + 1]) >= 0 &&
+        RecordProgram.FieldIndex(this.fields, this.words[this.position]) >= 0;
+    }
+
+    private bool Phrase(List<int> code) {
+        if (this.filters == null || this.position + 1 >= this.words.Length || this.FieldOperator()) { return false; }
+        string[] pattern;
+        RecordFilter filter = this.filters.ResolvePhrase(this.words, this.position, out pattern);
+        if (filter == null) { return false; }
+        int[] arguments = new int[filter.types.Length];
+        int role = 0;
+        for (int i = 0; i < pattern.Length; i = i + 1) {
+            if (pattern[i] == "$") {
+                arguments[role] = this.FilterArgument(filter.types[role]);
+                role = role + 1;
+            } else { this.Expect(pattern[i]); }
+        }
+        RecordRequirementParser.Expand(code, filter, arguments);
+        return true;
+    }
+
+    private int FilterArgument(int type) {
+        int field = RecordProgram.FieldIndex(this.fields, this.Next());
+        Numeric.Require(field >= 0, "Expected record field as filter argument");
+        Numeric.Require(this.fieldTypes[field] == type, "Invalid record filter argument type");
+        return RecordMethod.FirstSlot + field;
+    }
+
+    private static void Expand(List<int> code, RecordFilter filter, int[] arguments) {
+        Numeric.Require(code.Count + filter.code.Length <= RecordMethod.MaxPredicate, "Expanded record expression exceeds 96 instructions");
+        for (int i = 0; i < filter.code.Length; i = i + 1) {
+            int token = filter.code[i];
+            if (token >= RecordMethod.FirstSlot && token < RecordMethod.OperatorBase) {
+                token = arguments[token - RecordMethod.FirstSlot];
+            }
+            code.Add(token);
+        }
+    }
+
+    private static int InfixOperator(string word) {
+        if (word == "=" || word == "==" || word == "equals" || word == "is") { return 0; }
+        if (word == "!=") { return 1; }
+        if (word == "<") { return 2; }
+        if (word == "<=") { return 3; }
+        if (word == ">") { return 4; }
+        if (word == ">=") { return 5; }
+        if (word == "and") { return RecordMethod.And; }
+        if (word == "or") { return RecordMethod.Or; }
+        if (word == "+") { return RecordMethod.Add; }
+        if (word == "-") { return RecordMethod.Subtract; }
+        if (word == "*") { return RecordMethod.Multiply; }
+        if (word == "/") { return RecordMethod.Divide; }
+        if (word == "%") { return RecordMethod.Modulo; }
+        return -1;
+    }
+
+    private static int Precedence(int op) {
+        if (op == RecordMethod.Or) { return 1; }
+        if (op == RecordMethod.And) { return 2; }
+        if (op < RecordMethod.And) { return 3; }
+        return op >= RecordMethod.Multiply ? 5 : 4;
+    }
+
+    private int IsComparison() {
+        if (this.Take("not")) { return 1; }
+        if (this.Take("below")) { return 2; }
+        if (this.Take("above")) { return 4; }
+        if (this.Take("at")) {
+            if (this.Take("most")) { return 3; }
+            this.Expect("least");
+            return 5;
+        }
+        return 0;
+    }
+
+    private int Operand() {
+        bool negative = this.Take("-");
+        string word = this.Next();
+        if (!negative) {
+            if (word == "true") { return RecordMethod.TrueLiteral; }
+            if (word == "false") { return RecordMethod.FalseLiteral; }
+            int field = RecordProgram.FieldIndex(this.fields, word);
+            if (field >= 0) { return RecordMethod.FirstSlot + field; }
+        }
+        int value = 0;
+        for (int i = 0; i < word.Length; i = i + 1) {
+            int ch = word[i] & 255;
+            Numeric.Require(ch >= '0' && ch <= '9', "Unknown record field or literal: " + word);
+            value = value * 10 + ch - '0';
+            Numeric.Require(value <= RecordMethod.MaxValue, "Record literal outside its domain");
+        }
+        if (negative) { this.signedLiterals = this.signedLiterals + 1; }
+        return negative ? -value : value;
+    }
+
+    private int[] Bind(List<int> expression) {
+        int[] code = expression.ToArray();
+        for (int i = 0; i < code.Length; i = i + 1) {
+            int token = code[i];
+            if (token >= RecordMethod.FirstSlot && token < RecordMethod.OperatorBase) {
+                code[i] = RecordMethod.FirstSlot + this.Slot(token - RecordMethod.FirstSlot);
+            }
+        }
+        return code;
+    }
+
+    private int Slot(int field) {
+        for (int i = 0; i < this.slots.Count; i = i + 1) {
+            if (this.slots[i] == field) { return i; }
+        }
+        int slot = this.slots.Count;
+        this.slots.Add(field);
+        this.types.Add(this.fieldTypes[field]);
+        return slot;
+    }
+
+    private string Next() {
+        Numeric.Require(this.position < this.words.Length, "Incomplete record requirement");
+        string word = this.words[this.position];
+        this.position = this.position + 1;
+        return word;
+    }
+
+    private bool Take(string word) {
+        if (this.position >= this.words.Length || this.words[this.position] != word) { return false; }
+        this.position = this.position + 1;
+        return true;
+    }
+
+    private void Expect(string word) { Numeric.Require(this.Take(word), "Expected '" + word + "' in record requirement"); }
+
+    private static string[] Tokens(string text, bool goalLanguage) {
+        Numeric.Require(text.Length > 0 && text.Length <= 4096, "Record requirement must contain 1..4096 bytes");
+        List<string> words = new List<string>();
+        for (int i = 0; i < text.Length; ) {
+            int ch = text[i] & 255;
+            if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') { i = i + 1; continue; }
+            int start = i;
+            i = i + 1;
+            if (RecordRequirementParser.WordChar(ch)) {
+                while (i < text.Length && RecordRequirementParser.WordChar(text[i] & 255)) { i = i + 1; }
+                words.Add(text.Substring(start, i - start).ToLower());
+            } else if (ch == ';' || ch == '.') {
+                words.Add(";");
+            } else {
+                bool comparison = ch == '<' || ch == '>' || ch == '=' || ch == '!';
+                Numeric.Require(comparison || ch == '(' || ch == ')' || ch == '+' || ch == '-' || ch == '*' || ch == '/' || ch == '%' ||
+                (goalLanguage && ch == ','), "Invalid character in record requirement");
+                if (comparison && i < text.Length && text[i] == '=') { i = i + 1; }
+                words.Add(text.Substring(start, i - start));
+            }
+            // A signed integer can occupy two lexer entries but counts as one requirement token.
+            Numeric.Require(words.Count <= 2 * RecordRequirementParser.MaxTokens, "Record requirement exceeds 256 tokens");
+        }
+        return words.ToArray();
+    }
+
+    private static bool WordChar(int ch) {
+        return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_';
+    }
+}

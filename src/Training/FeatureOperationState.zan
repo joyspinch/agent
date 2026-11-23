@@ -1,0 +1,54 @@
+using Growth.Core;
+using Growth.Models;
+
+namespace Growth.Training;
+
+public class FeatureOperationState {
+    public int completed;
+    public int fitSamples;
+    public int selectionSamples;
+    public int[] gridCounts;
+    public double[] targets;
+    public BasisFit[] candidates;
+    public FeatureSelectionEvidence evidence;
+
+    public FeatureOperationState(int operation, int trainingGridSize) {
+        this.gridCounts = new int[trainingGridSize];
+        // One first label per grid point is necessary to reject conflicts even for out-of-library rules.
+        // Only holdout slots may be read by selection scoring or inserted during full-stream refitting.
+        this.targets = new double[trainingGridSize];
+        this.candidates = new BasisFit[FeatureBasis.Count()];
+        for (int kind = 0; kind < this.candidates.Length; kind = kind + 1) {
+            this.candidates[kind] = new BasisFit();
+        }
+        // Reserve all four evidence slots at construction so the persistent payload bound is fixed.
+        this.evidence = new FeatureSelectionEvidence(trainingGridSize);
+        this.evidence.operation = operation;
+    }
+
+    public int NumericPayloadBytes() {
+        return 3 * 4 + this.gridCounts.Length * 4 + this.targets.Length * 8
+        + FeatureBasis.Count() * this.candidates[0].NumericPayloadBytes() + this.evidence.NumericPayloadBytes();
+    }
+}
+
+public class FeatureModelUpdate {
+    private int[] bases;
+    private double[] coefficients;
+
+    public FeatureModelUpdate(BasisTransition model, int operation, int kind, double[] refitCoefficients) {
+        this.bases = model.BasisSnapshot();
+        this.coefficients = model.Snapshot();
+        this.bases[operation] = kind;
+        for (int i = 0; i < 3; i = i + 1) {
+            this.coefficients[operation * 3 + i] = refitCoefficients[kind * 3 + i];
+        }
+        // Exercise the same complete restore validation before any live predictor is changed.
+        BasisTransition validator = new BasisTransition(kind);
+        validator.Restore(this.bases, this.coefficients);
+    }
+
+    public void Publish(BasisTransition model) {
+        model.Restore(this.bases, this.coefficients);
+    }
+}

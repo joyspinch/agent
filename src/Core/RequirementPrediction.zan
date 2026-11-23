@@ -1,0 +1,22 @@
+namespace Growth.Core;
+
+public class RequirementPrediction {
+    public int status;
+    public RequirementExpression expression;
+    public int work;
+    public int ruleCount;
+
+    public RequirementPrediction(int status, RequirementExpression expression, int work, int ruleCount) {
+        Numeric.Require(status >= 0 && status <= 3, "Invalid requirement prediction status");
+        Numeric.Require((status == 0) == (expression != null), "Requirement prediction status and expression disagree");
+        this.status = status;
+        this.expression = expression;
+        this.work = work;
+        this.ruleCount = ruleCount;
+    }
+
+    public StructuredProgram BuildProgram() {
+        Numeric.Require(this.status == 0 && this.expression != null, "Refused requirement has no program");
+        return this.expression.BuildProgram();
+    }
+}

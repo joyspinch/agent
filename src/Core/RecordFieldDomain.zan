@@ -1,0 +1,87 @@
+namespace Growth.Core;
+
+// Per-slot bounds with room for a single hole at zero.
+internal class RecordFieldDomain {
+    private int[] minima;
+    private int[] maxima;
+    private bool[] excludesZero;
+    private bool reachable;
+
+    private RecordFieldDomain(int size, bool reachable) {
+        this.minima = new int[size];
+        this.maxima = new int[size];
+        this.excludesZero = new bool[size];
+        this.reachable = reachable;
+    }
+
+    public RecordFieldDomain(int[] types) : this(types.Length, true) {
+        for (int i = 0; i < types.Length; i = i + 1) {
+            bool integer = types[i] == RecordMethod.Integer;
+            this.minima[i] = integer ? -RecordMethod.MaxValue : 0;
+            this.maxima[i] = integer ? RecordMethod.MaxValue : 1;
+        }
+    }
+
+    public bool Reachable() { return this.reachable; }
+
+    public static RecordFieldDomain Unreachable() { return new RecordFieldDomain(0, false); }
+
+    public void Bounds(int slot, out long low, out long high, out bool nonzero) {
+        low = this.minima[slot];
+        high = this.maxima[slot];
+        nonzero = this.Nonzero(slot);
+    }
+
+    private bool Nonzero(int slot) {
+        return this.excludesZero[slot] || this.minima[slot] > 0 || this.maxima[slot] < 0;
+    }
+
+    public RecordFieldDomain Constrain(int slot, int op, int value) {
+        int low = this.minima[slot];
+        int high = this.maxima[slot];
+        bool nonzero = this.excludesZero[slot];
+        if (op == 1) {
+            if (low == value) { low = low + 1; }
+            if (high == value) { high = high - 1; }
+            nonzero = nonzero || value == 0;
+        } else {
+            if (op == 0 || op >= 4) {
+                int boundary = op == 4 ? value + 1 : value;
+                if (low < boundary) { low = boundary; }
+            }
+            if (op <= 3) {
+                int boundary = op == 2 ? value - 1 : value;
+                if (high > boundary) { high = boundary; }
+            }
+        }
+        if (nonzero) {
+            if (low == 0) { low = 1; }
+            if (high == 0) { high = -1; }
+        }
+        if (low > high) { return RecordFieldDomain.Unreachable(); }
+        if (low == this.minima[slot] && high == this.maxima[slot] && nonzero == this.excludesZero[slot]) { return this; }
+        RecordFieldDomain result = new RecordFieldDomain(this.minima.Length, true);
+        for (int i = 0; i < this.minima.Length; i = i + 1) {
+            result.minima[i] = this.minima[i];
+            result.maxima[i] = this.maxima[i];
+            result.excludesZero[i] = this.excludesZero[i];
+        }
+        result.minima[slot] = low;
+        result.maxima[slot] = high;
+        result.excludesZero[slot] = nonzero;
+        return result;
+    }
+
+    public static RecordFieldDomain Join(RecordFieldDomain first, RecordFieldDomain second) {
+        if (!first.reachable) { return second; }
+        if (!second.reachable) { return first; }
+        if (first == second) { return first; }
+        RecordFieldDomain result = new RecordFieldDomain(first.minima.Length, true);
+        for (int i = 0; i < result.minima.Length; i = i + 1) {
+            result.minima[i] = first.minima[i] < second.minima[i] ? first.minima[i] : second.minima[i];
+            result.maxima[i] = first.maxima[i] > second.maxima[i] ? first.maxima[i] : second.maxima[i];
+            result.excludesZero[i] = first.Nonzero(i) && second.Nonzero(i);
+        }
+        return result;
+    }
+}

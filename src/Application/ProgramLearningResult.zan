@@ -1,0 +1,21 @@
+using System.Collections.Generic;
+using Growth.Evaluation;
+using Growth.Models;
+
+namespace Growth.Application;
+
+public class ProgramLearningResult {
+    public int primitiveDescriptionOverlap;
+    public ProgramEvaluationResult baseline;
+    public List<ProgramLearningRunResult> runs;
+}
+
+public class ProgramLearningRunResult {
+    public string id;
+    public int seed;
+    public int updates;
+    public double initialLoss;
+    public double finalLoss;
+    public ProgramEvaluationResult evaluation;
+    public ProgramStudent student;
+}

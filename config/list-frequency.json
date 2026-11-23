@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "cases": [
+    {"id":"once", "text":"Keep values that occur exactly once", "minimum":1, "maximum":1, "maxItems":16, "budget":0, "counter":"scan"},
+    {"id":"once-words", "text":"Keep items that appear exactly 1 time", "minimum":1, "maximum":1, "maxItems":16, "budget":0, "counter":"scan"},
+    {"id":"twice", "text":"Keep values that occur exactly twice", "minimum":2, "maximum":2, "maxItems":64, "budget":2047, "counter":"scan", "target":"Zan"},
+    {"id":"at-least-two", "text":"Keep values that occur at least 2 times", "minimum":2, "maximum":2048, "maxItems":64, "budget":2048, "counter":"byte-table", "occurrence":"last"},
+    {"id":"at-most-two", "text":"Keep items that appear at most 2 times", "minimum":1, "maximum":2, "maxItems":64, "budget":2304, "counter":"byte-table", "filter":"positive", "output":"count", "target":"Zan"},
+    {"id":"table-once", "text":"Keep values that occur exactly once", "minimum":1, "maximum":1, "maxItems":64, "budget":2048, "counter":"byte-table", "target":"Zan"},
+    {"id":"small-input", "text":"Keep values that occur exactly twice", "minimum":2, "maximum":2, "maxItems":16, "budget":4096, "counter":"scan"},
+    {"id":"wide-count", "text":"Keep values that occur exactly 256 times", "minimum":256, "maximum":256, "maxItems":512, "budget":4096, "counter":"scan", "target":"Zan"},
+    {"id":"saturation-boundary", "text":"Keep values that occur exactly 254 times", "minimum":254, "maximum":254, "maxItems":1024, "budget":2048, "counter":"byte-table"},
+    {"id":"repeated-equivalent", "text":"Keep values that occur exactly twice. Keep items that appear exactly 2 times", "minimum":2, "maximum":2, "maxItems":128, "budget":2304, "counter":"byte-table", "target":"Python"},
+    {"id":"conflict", "text":"Keep values that occur exactly twice. Keep values that occur at most 2 times", "status":2},
+    {"id":"malformed", "text":"Keep values that occur exactly at least 2 times", "status":1},
+    {"id":"unknown", "text":"Keep values that occur a prime number of times", "status":1},
+    {"id":"outside-threshold", "text":"Keep values that occur exactly 2049 times", "status":1},
+    {"id":"zero-threshold", "text":"Keep values that occur exactly 0 times", "status":1}
+  ],
+  "examples": [
+    [], [2, 2, 3], [3, 2, 3, 4, 2, 3], [-1024, 1023, -1024, 0, 1023, 1],
+    [0], [7, 7, 7, 7], [5, 1, 5, 2, 1, 5, 3, 2, 1, 2, 4], [-1, -2, 0, 1, 2]
+  ],
+  "largeExamples": [[254, 255, 256, 257], [256, 255], [253, 254]]
+}

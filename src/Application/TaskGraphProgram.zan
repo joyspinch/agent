@@ -1,0 +1,512 @@
+using System;
+using System.Collections.Generic;
+using Growth.Core;
+using Growth.Models;
+
+namespace Growth.Application;
+
+public class TaskGraphStage {
+    public const int OriginalValues = -1;
+    public const int Unbound = -2;
+    public const int FirstParameter = -3;
+    public const int LoopCarry = -16;
+    internal const int FirstLocal = -17;
+    internal const int MaximumLocalSlots = (TaskTextArm.MaximumBlockStages - 1) * TaskTextConditional.MaximumDepth;
+
+    internal ListRequirement selection;
+    internal StructuredProgram expression;
+    internal TaskGraphConditional conditional;
+    internal TaskGraphRepeat repeat;
+    internal TaskGraphBlock block;
+    internal TaskGraphCall call;
+    internal int reference = TaskGraphStage.Unbound;
+    private int referenceType;
+    internal int values = TaskGraphStage.Unbound;
+    internal int x = TaskGraphStage.Unbound;
+    internal int y = TaskGraphStage.Unbound;
+
+    public TaskGraphStage(ListRequirement selection, int input) {
+        Numeric.Require(selection != null && selection.Target() == 0, "Task graph list stage requires Python target");
+        Numeric.Require(input >= TaskGraphStage.OriginalValues, "Task graph list stage requires an input");
+        this.selection = selection;
+        this.values = input;
+    }
+
+    public TaskGraphStage(StructuredProgram expression, int values, int x, int y) {
+        Numeric.Require(expression != null && expression.MatchesInputs(x != TaskGraphStage.Unbound,
+        y != TaskGraphStage.Unbound, values != TaskGraphStage.Unbound), "Task graph must bind exactly the expression input ports");
+        this.expression = expression;
+        this.values = values;
+        this.x = x;
+        this.y = y;
+    }
+
+    public TaskGraphStage(TaskGraphConditional conditional) {
+        Numeric.Require(conditional != null, "Missing task graph conditional");
+        this.conditional = conditional;
+    }
+
+    public TaskGraphStage(TaskGraphRepeat repeat) {
+        Numeric.Require(repeat != null, "Missing task graph repeat");
+        this.repeat = repeat;
+    }
+
+    public TaskGraphStage(TaskGraphBlock block) {
+        Numeric.Require(block != null, "Missing task graph block");
+        this.block = block;
+    }
+
+    public TaskGraphStage(TaskGraphCall call) {
+        Numeric.Require(call != null, "Missing task graph call");
+        this.call = call;
+    }
+    public TaskGraphStage(int reference, int type) {
+        Numeric.Require(reference != TaskGraphStage.Unbound && (type == 0 || type == 1), "Invalid task graph value reference");
+        this.reference = reference;
+        this.referenceType = type;
+    }
+
+    public ListRequirement Selection() { return this.selection; }
+    public TaskGraphConditional Conditional() { return this.conditional; }
+    public TaskGraphRepeat Repeat() { return this.repeat; }
+    public TaskGraphBlock Block() { return this.block; }
+    public int ValuesReference() { return this.values; }
+    public int XReference() { return this.x; }
+    public int YReference() { return this.y; }
+
+    public static int LocalReference(int slot) { return TaskGraphStage.FirstLocal - slot; }
+    internal static int LocalSlot(int reference) { return TaskGraphStage.FirstLocal - reference; }
+
+    public int ResultType() {
+        if (this.selection != null) { return this.selection.Output() == 0 ? 1 : 0; }
+        if (this.conditional != null) { return this.conditional.ResultType(); }
+        if (this.repeat != null) { return this.repeat.Seed().ResultType(); }
+        if (this.block != null) { return this.block.Step(this.block.Count() - 1).ResultType(); }
+        if (this.call != null) { return this.call.function.resultType; }
+        if (this.reference != TaskGraphStage.Unbound) { return this.referenceType; }
+        return this.expression.ResultType();
+    }
+
+    internal int Work() {
+        if (this.call != null) { return 1 + this.call.function.work; }
+        if (this.conditional != null) {
+            return 1 + this.conditional.Condition().Work() + Math.Max(this.conditional.WhenTrue().Work(), this.conditional.WhenFalse().Work());
+        }
+        if (this.repeat != null) { return 1 + this.repeat.Seed().Work() + this.repeat.Count() * this.repeat.Body().Work(); }
+        if (this.block != null) {
+            int work = 1;
+            for (int i = 0; i < this.block.Count(); i = i + 1) { work = work + this.block.Step(i).Work(); }
+            return work;
+        }
+        return 1;
+    }
+
+    public void ValidateBindings(TaskGraphStage[] stages, int stage, int[] parameters = null) {
+        this.ValidateScope(stages, stage, 0, 0, -1, parameters);
+    }
+
+    private void ValidateScope(TaskGraphStage[] stages, int stage, int localTypes, int localCount, int carryType, int[] parameters) {
+        Numeric.Require(parameters == null || this.selection == null, "Task functions require typed expressions or control flow");
+        if (this.conditional != null) {
+            this.conditional.Condition().ValidateScope(stages, stage, localTypes, localCount, carryType, parameters);
+            this.conditional.WhenTrue().ValidateScope(stages, stage, localTypes, localCount, carryType, parameters);
+            this.conditional.WhenFalse().ValidateScope(stages, stage, localTypes, localCount, carryType, parameters);
+            return;
+        }
+        if (this.repeat != null) {
+            Numeric.Require(carryType < 0, "Task graph repeat cannot contain another repeat in the same carry scope");
+            this.repeat.Seed().ValidateScope(stages, stage, localTypes, localCount, -1, parameters);
+            this.repeat.Body().ValidateScope(stages, stage, localTypes, localCount, this.ResultType(), parameters);
+            return;
+        }
+        if (this.block != null) {
+            Numeric.Require(localCount + this.block.Count() - 1 <= TaskGraphStage.MaximumLocalSlots, "Task graph local slots exceeded");
+            for (int i = 0; i < this.block.Count(); i = i + 1) {
+                TaskGraphStage step = this.block.Step(i);
+                step.ValidateScope(stages, stage, localTypes, localCount, carryType, parameters);
+                localTypes = localTypes | (step.ResultType() << localCount);
+                localCount = localCount + 1;
+            }
+            return;
+        }
+        if (this.call != null) {
+            for (int i = 0; i < this.call.ArgumentCount(); i = i + 1) {
+                TaskGraphStage.RequireType(stages, stage, this.call.Argument(i), this.call.function.ParameterType(i), localTypes, localCount, carryType, parameters);
+            }
+            return;
+        }
+        if (this.reference != TaskGraphStage.Unbound) {
+            TaskGraphStage.RequireType(stages, stage, this.reference, this.referenceType, localTypes, localCount, carryType, parameters);
+            return;
+        }
+        TaskGraphStage.RequireType(stages, stage, this.values, 1, localTypes, localCount, carryType, parameters);
+        TaskGraphStage.RequireType(stages, stage, this.x, 0, localTypes, localCount, carryType, parameters);
+        TaskGraphStage.RequireType(stages, stage, this.y, 0, localTypes, localCount, carryType, parameters);
+    }
+
+    private static void RequireType(TaskGraphStage[] stages, int stage, int reference, int expected,
+    int localTypes, int localCount, int carryType, int[] parameters) {
+        if (reference == TaskGraphStage.Unbound) { return; }
+        if (reference == TaskGraphStage.OriginalValues) {
+            Numeric.Require(parameters == null && expected == 1, "Original task graph input is a list");
+            return;
+        }
+        if (reference <= TaskGraphStage.FirstParameter && reference > TaskGraphStage.LoopCarry) {
+            int slot = TaskGraphStage.FirstParameter - reference;
+            Numeric.Require(parameters != null && slot < parameters.Length && parameters[slot] == expected,
+            "Task graph argument must name a parameter of the required type");
+            return;
+        }
+        if (reference == TaskGraphStage.LoopCarry) {
+            Numeric.Require(carryType == expected, "Task graph carry must have the required type in the repeat body");
+            return;
+        }
+        if (reference <= TaskGraphStage.FirstLocal) {
+            int slot = TaskGraphStage.LocalSlot(reference);
+            Numeric.Require(slot < localCount && ((localTypes >> slot) & 1) == expected,
+            "Task graph local reference must name an earlier result of the required type in scope");
+            return;
+        }
+        Numeric.Require(reference >= 0 && reference < stage && stages[reference].ResultType() == expected,
+        "Task graph reference must name an earlier result of the required type");
+    }
+}
+
+public class TaskGraphConditional {
+    private string test;
+    private TaskGraphStage condition;
+    private TaskGraphStage whenTrue;
+    private TaskGraphStage whenFalse;
+    private int resultType;
+
+    public TaskGraphConditional(string test, TaskGraphStage condition, TaskGraphStage whenTrue, TaskGraphStage whenFalse) {
+        Numeric.Require(test == "positive" || test == "negative" || test == "zero", "Unknown task graph sign test");
+        Numeric.Require(condition != null && (condition.expression != null || condition.call != null
+        || condition.reference != TaskGraphStage.Unbound) && condition.ResultType() == 0, "Task graph condition must be an integer");
+        Numeric.Require(whenTrue != null && whenTrue.selection == null && whenFalse != null && whenFalse.selection == null,
+        "Missing task graph conditional arm");
+        int type = whenTrue.ResultType();
+        Numeric.Require(type == whenFalse.ResultType(), "Task graph conditional arms must have the same result type");
+        this.test = test;
+        this.condition = condition;
+        this.whenTrue = whenTrue;
+        this.whenFalse = whenFalse;
+        this.resultType = type;
+    }
+
+    public string Test() { return this.test; }
+    internal int ResultType() { return this.resultType; }
+    public TaskGraphStage Condition() { return this.condition; }
+    public TaskGraphStage WhenTrue() { return this.whenTrue; }
+    public TaskGraphStage WhenFalse() { return this.whenFalse; }
+
+    internal bool Matches(int value) {
+        if (this.test == "positive") { return value > 0; }
+        if (this.test == "negative") { return value < 0; }
+        return value == 0;
+    }
+
+    internal string SourceComparison() {
+        if (this.test == "positive") { return " > 0"; }
+        if (this.test == "negative") { return " < 0"; }
+        return " == 0";
+    }
+}
+
+public class TaskGraphRepeat {
+    private int count;
+    private TaskGraphStage seed;
+    private TaskGraphStage body;
+
+    public TaskGraphRepeat(int count, TaskGraphStage seed, TaskGraphStage body) {
+        Numeric.Require(count >= 0 && count <= TaskTextRepeat.MaximumCount, "Task graph repeat requires 0..16 iterations");
+        Numeric.Require(seed != null && body != null && seed.ResultType() == body.ResultType(),
+        "Task graph repeat requires a seed and body of the same type");
+        this.count = count;
+        this.seed = seed;
+        this.body = body;
+    }
+
+    public int Count() { return this.count; }
+    public TaskGraphStage Seed() { return this.seed; }
+    public TaskGraphStage Body() { return this.body; }
+}
+
+public class TaskGraphBlock {
+    private TaskGraphStage[] steps;
+
+    public TaskGraphBlock(TaskGraphStage[] steps) {
+        Numeric.Require(steps != null && steps.Length >= 2 && steps.Length <= TaskTextArm.MaximumBlockStages,
+        "Task graph block requires 2..8 stages");
+        this.steps = new TaskGraphStage[steps.Length];
+        for (int i = 0; i < steps.Length; i = i + 1) {
+            Numeric.Require(steps[i] != null && steps[i].selection == null, "Missing or unsupported task graph block stage");
+            this.steps[i] = steps[i];
+        }
+    }
+
+    public int Count() { return this.steps.Length; }
+    public TaskGraphStage Step(int index) { return this.steps[index]; }
+}
+
+public class TaskGraphValue {
+    public int scalar;
+    public int[] items;
+
+    public TaskGraphValue(int scalar, int[] items) {
+        this.scalar = scalar;
+        this.items = items;
+    }
+}
+
+public class TaskGraphResult {
+    public TaskGraphValue value;
+    public string source;
+
+    public TaskGraphResult(TaskGraphValue value, string source) {
+        this.value = value;
+        this.source = source;
+    }
+}
+
+public partial class TaskGraphProgram {
+    public const int MaximumStages = 8;
+    public const int IntervalInput = 2;
+    public const int IntervalEndpointLimit = ProgramValue.IntegerLimit / 2;
+
+    private int[] values;
+    private int[] empty = new int[0];
+    private TaskGraphValue[] results;
+    private TaskGraphValue[] parameters;
+    private TaskGraphValue[] locals = new TaskGraphValue[TaskGraphStage.MaximumLocalSlots];
+
+    private TaskGraphProgram(int[] values, int count) {
+        this.values = values;
+        this.results = new TaskGraphValue[count];
+    }
+
+    public static TaskGraphResult Run(TaskGraphStage[] stages, int[] values, ListKnowledge knowledge, ListPrefixMethod method) {
+        Numeric.Require(stages != null && stages.Length > 0 && stages.Length <= TaskGraphProgram.MaximumStages,
+        "Task graph requires 1..8 stages");
+        for (int i = 0; i < stages.Length; i = i + 1) {
+            Numeric.Require(stages[i] != null, "Missing task graph stage");
+            stages[i].ValidateBindings(stages, i);
+        }
+        ListProgram.ValidateInput(values, ListRequirement.MaximumItems);
+        TaskGraphProgram run = new TaskGraphProgram(values, stages.Length);
+        List<string> definitions = new List<string>();
+        string body = "def solve(values):\n" + ListProgramSource.PythonInputCheck(ListRequirement.MaximumItems);
+        for (int i = 0; i < stages.Length; i = i + 1) {
+            TaskGraphStage stage = stages[i];
+            string target = "s" + Convert.ToString(i);
+            if (stage.selection != null) {
+                int[] input = run.ListInput(stage.values, null);
+                ListFrequency frequency = stage.selection.Frequency();
+                ListPrefixMethod selected = frequency != null && frequency.Scope() == ListCountScope.Prefix ? method : null;
+                ListPlan plan = ListSolver.Plan(knowledge, stage.selection, input.Length, selected);
+                ListExecution execution = ListProgram.Run(plan, input);
+                run.results[i] = new TaskGraphValue(execution.count, plan.Output() == 0 ? execution.items : null);
+                definitions.Add(ListProgramSource.PythonStage(plan, i));
+                body = body + "    " + target + " = _stage" + Convert.ToString(i) + "(" + TaskGraphProgram.SourceArgument(stage.values, "[]") + ")\n";
+            } else {
+                run.results[i] = run.Evaluate(stage, 0);
+                body = body + TaskGraphProgram.PythonAssignment(stage, definitions, "    ", target, 0, i);
+            }
+        }
+        int last = stages.Length - 1;
+        definitions.Add(body + "    return s" + Convert.ToString(last) + "\n");
+        return new TaskGraphResult(run.results[last], string.Join("\n\n", definitions));
+    }
+
+    public static TaskGraphValue Invoke(TaskGraphFunction function, TaskGraphValue[] arguments) {
+        Numeric.Require(function != null && arguments != null && arguments.Length == function.ParameterCount(),
+        "Incorrect number of task input arguments");
+        for (int i = 0; i < arguments.Length; i = i + 1) {
+            TaskGraphValue argument = arguments[i];
+            Numeric.Require(argument != null && (argument.items == null ? 0 : 1) == function.ParameterType(i), "Invalid task input type");
+            if (argument.items == null) {
+                Numeric.Require(argument.scalar >= -ProgramValue.IntegerLimit && argument.scalar <= ProgramValue.IntegerLimit,
+                "Task function integer out of range");
+            } else {
+                ListProgram.ValidateInput(argument.items, ListRequirement.MaximumItems);
+            }
+        }
+        return TaskGraphProgram.InvokeBound(function, arguments);
+    }
+
+    private static TaskGraphValue InvokeBound(TaskGraphFunction function, TaskGraphValue[] arguments) {
+        TaskGraphProgram frame = new TaskGraphProgram(null, function.StageCount());
+        frame.parameters = arguments;
+        for (int i = 0; i < function.StageCount(); i = i + 1) {
+            frame.results[i] = frame.Evaluate(function.Stage(i), 0);
+        }
+        return frame.Evaluate(function.Output(), 0);
+    }
+
+    private TaskGraphValue Evaluate(TaskGraphStage stage, int localCount, TaskGraphValue carry = null) {
+        if (stage.reference != TaskGraphStage.Unbound) { return this.Reference(stage.reference, carry); }
+        TaskGraphCall call = stage.call;
+        if (call != null) {
+            TaskGraphValue[] arguments = new TaskGraphValue[call.ArgumentCount()];
+            for (int i = 0; i < arguments.Length; i = i + 1) { arguments[i] = this.Reference(call.Argument(i), carry); }
+            return TaskGraphProgram.InvokeBound(call.function, arguments);
+        }
+        TaskGraphConditional conditional = stage.conditional;
+        if (conditional != null) {
+            int tested = this.Evaluate(conditional.Condition(), localCount, carry).scalar;
+            return this.Evaluate(conditional.Matches(tested) ? conditional.WhenTrue() : conditional.WhenFalse(), localCount, carry);
+        }
+        TaskGraphRepeat repeat = stage.repeat;
+        if (repeat != null) {
+            TaskGraphValue next = this.Evaluate(repeat.Seed(), localCount);
+            for (int i = 0; i < repeat.Count(); i = i + 1) { next = this.Evaluate(repeat.Body(), localCount, next); }
+            return next;
+        }
+        TaskGraphBlock block = stage.block;
+        if (block == null) { return this.EvaluateExpression(stage, carry); }
+        int last = block.Count() - 1;
+        for (int i = 0; i < last; i = i + 1) {
+            this.locals[localCount + i] = this.Evaluate(block.Step(i), localCount + i, carry);
+        }
+        TaskGraphValue value = this.Evaluate(block.Step(last), localCount + last, carry);
+        for (int i = 0; i < last; i = i + 1) { this.locals[localCount + i] = null; }
+        return value;
+    }
+
+    private TaskGraphValue Reference(int reference, TaskGraphValue carry) {
+        if (reference == TaskGraphStage.LoopCarry) { return carry; }
+        if (reference <= TaskGraphStage.FirstLocal) { return this.locals[TaskGraphStage.LocalSlot(reference)]; }
+        if (reference <= TaskGraphStage.FirstParameter) { return this.parameters[TaskGraphStage.FirstParameter - reference]; }
+        return this.results[reference];
+    }
+
+    private int[] ListInput(int reference, TaskGraphValue carry) {
+        if (reference == TaskGraphStage.OriginalValues) { return this.values; }
+        return reference == TaskGraphStage.Unbound ? this.empty : this.Reference(reference, carry).items;
+    }
+
+    private TaskGraphValue EvaluateExpression(TaskGraphStage stage, TaskGraphValue carry) {
+        int x = stage.x == TaskGraphStage.Unbound ? 0 : this.Reference(stage.x, carry).scalar;
+        int y = stage.y == TaskGraphStage.Unbound ? 0 : this.Reference(stage.y, carry).scalar;
+        ProgramValue value = stage.expression.Execute(x, y, this.ListInput(stage.values, carry));
+        return new TaskGraphValue(value.scalar, value.type == 1 ? value.items : null);
+    }
+
+    public static string PythonFunctions(TaskGraphFunction[] functions, TaskGraphFunction entry, int[] inputTypes) {
+        List<string> helpers = new List<string>();
+        List<string> bodies = new List<string>();
+        for (int i = 0; i < functions.Length; i = i + 1) {
+            TaskGraphFunction function = functions[i];
+            bool exported = function == entry;
+            List<string> parameters = new List<string>();
+            string checks = "";
+            if (exported) {
+                int slot = 0;
+                for (int p = 0; p < inputTypes.Length; p = p + 1) {
+                    if (inputTypes[p] == TaskGraphProgram.IntervalInput) {
+                        string name = "interval" + Convert.ToString(p);
+                        parameters.Add(name);
+                        checks = checks + TaskGraphProgram.PythonIntervalCheck(name, slot);
+                        slot = slot + 2;
+                    } else {
+                        string name = TaskGraphProgram.ParameterName(slot);
+                        parameters.Add(name);
+                        checks = checks + TaskGraphProgram.PythonParameterCheck(name, inputTypes[p]);
+                        slot = slot + 1;
+                    }
+                }
+            } else {
+                for (int p = 0; p < function.ParameterCount(); p = p + 1) { parameters.Add(TaskGraphProgram.ParameterName(p)); }
+            }
+            string body = "def " + (exported ? "solve" : TaskGraphProgram.FunctionName(function)) + "(" + string.Join(", ", parameters) + "):\n" + checks;
+            for (int s = 0; s < function.StageCount(); s = s + 1) {
+                body = body + TaskGraphProgram.PythonAssignment(function.Stage(s), helpers, "    ", "s" + Convert.ToString(s), 0, -1);
+            }
+            bodies.Add(body + "    return " + TaskGraphProgram.ExpressionCall(function.Output(), helpers, -1) + "\n");
+        }
+        return string.Join("\n\n", helpers) + "\n\n" + string.Join("\n\n", bodies);
+    }
+
+    private static string PythonIntervalCheck(string name, int slot) {
+        string start = TaskGraphProgram.ParameterName(slot);
+        string end = TaskGraphProgram.ParameterName(slot + 1);
+        string limit = Convert.ToString(TaskGraphProgram.IntervalEndpointLimit);
+        return "    if type(" + name + ") is not list or len(" + name + ") != 2:\n"
+        + "        raise ValueError(\"Expected a two-element task interval\")\n"
+        + "    " + start + " = " + name + "[0]\n"
+        + "    " + end + " = " + name + "[1]\n"
+        + "    if type(" + start + ") is not int or type(" + end + ") is not int or "
+        + start + " < -" + limit + " or " + end + " > " + limit + " or " + start + " > " + end + ":\n"
+        + "        raise ValueError(\"Invalid task interval bounds\")\n";
+    }
+
+    private static string PythonParameterCheck(string name, int type) {
+        if (type == 0) {
+            string limit = Convert.ToString(ProgramValue.IntegerLimit);
+            return "    if type(" + name + ") is not int or " + name + " < -" + limit + " or " + name + " > " + limit + ":\n"
+            + "        raise ValueError(\"Task function integer out of range\")\n";
+        }
+        return ListProgramSource.PythonInputCheck(ListRequirement.MaximumItems, name);
+    }
+
+    private static string PythonAssignment(TaskGraphStage stage, List<string> definitions, string indent, string target, int localCount, int index) {
+        TaskGraphConditional conditional = stage.conditional;
+        if (conditional != null) {
+            // Conditions are expressions, calls or references, so they share the leaf emitter.
+            string condition = TaskGraphProgram.ExpressionCall(conditional.Condition(), definitions, -1);
+            string yes = TaskGraphProgram.PythonAssignment(conditional.WhenTrue(), definitions, indent + "    ", target, localCount, -1);
+            string no = TaskGraphProgram.PythonAssignment(conditional.WhenFalse(), definitions, indent + "    ", target, localCount, -1);
+            return indent + "if " + condition + conditional.SourceComparison() + ":\n" + yes + indent + "else:\n" + no;
+        }
+        TaskGraphRepeat repeat = stage.repeat;
+        if (repeat != null) {
+            string seed = TaskGraphProgram.PythonAssignment(repeat.Seed(), definitions, indent, "carry", localCount, -1);
+            string body = TaskGraphProgram.PythonAssignment(repeat.Body(), definitions, indent + "    ", "carry", localCount, -1);
+            return seed + indent + "for iteration in range(" + Convert.ToString(repeat.Count()) + "):\n"
+            + body + indent + target + " = carry\n";
+        }
+        TaskGraphBlock block = stage.block;
+        if (block == null) { return indent + target + " = " + TaskGraphProgram.ExpressionCall(stage, definitions, index) + "\n"; }
+        string source = "";
+        int last = block.Count() - 1;
+        for (int i = 0; i < last; i = i + 1) {
+            source = source + TaskGraphProgram.PythonAssignment(block.Step(i), definitions, indent,
+            TaskGraphProgram.LocalName(localCount + i), localCount + i, -1);
+        }
+        return source + TaskGraphProgram.PythonAssignment(block.Step(last), definitions, indent, target, localCount + last, -1);
+    }
+
+    private static string ExpressionCall(TaskGraphStage stage, List<string> definitions, int index) {
+        if (stage.reference != TaskGraphStage.Unbound) { return TaskGraphProgram.SourceArgument(stage.reference, ""); }
+        TaskGraphCall call = stage.call;
+        if (call != null) {
+            return TaskGraphProgram.FunctionName(call.function) + "(" + TaskGraphProgram.CallArguments(call) + ")";
+        }
+        // Nested helper IDs start above all top-level IDs.
+        if (index < 0) { index = TaskGraphProgram.MaximumStages + definitions.Count; }
+        definitions.Add(stage.expression.PythonStage(index));
+        return "_stage" + Convert.ToString(index) + "(" + TaskGraphProgram.SourceArgument(stage.x, "0") + ", "
+        + TaskGraphProgram.SourceArgument(stage.y, "0") + ", " + TaskGraphProgram.SourceArgument(stage.values, "[]") + ")";
+    }
+
+    private static string CallArguments(TaskGraphCall call) {
+        List<string> arguments = new List<string>();
+        for (int i = 0; i < call.ArgumentCount(); i = i + 1) {
+            arguments.Add(TaskGraphProgram.SourceArgument(call.Argument(i), ""));
+        }
+        return string.Join(", ", arguments);
+    }
+
+    private static string LocalName(int slot) { return "local" + Convert.ToString(slot); }
+    private static string ParameterName(int slot) { return "p" + Convert.ToString(slot); }
+    private static string FunctionName(TaskGraphFunction function) { return "_function" + Convert.ToString(function.index); }
+
+    private static string SourceArgument(int reference, string fallback) {
+        if (reference == TaskGraphStage.OriginalValues) { return "values"; }
+        if (reference == TaskGraphStage.Unbound) { return fallback; }
+        if (reference == TaskGraphStage.LoopCarry) { return "carry"; }
+        if (reference <= TaskGraphStage.FirstLocal) { return TaskGraphProgram.LocalName(TaskGraphStage.LocalSlot(reference)); }
+        if (reference <= TaskGraphStage.FirstParameter) { return TaskGraphProgram.ParameterName(TaskGraphStage.FirstParameter - reference); }
+        return "s" + Convert.ToString(reference);
+    }
+}

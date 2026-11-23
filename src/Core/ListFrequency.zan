@@ -1,0 +1,109 @@
+namespace Growth.Core;
+
+public enum ListCountScope { Whole, Prefix }
+
+public sealed class ListPrefixMethod {
+    public const int Scan = 1;
+    public const int Adaptive = 2;
+    public const int Induced = 3;
+    public const int ActualLength = 4;
+    public const int ReuseAdjacent = 5;
+    public const int MaximumCounterBits = 12;
+
+    private int version;
+    private int counterBits;
+
+    public ListPrefixMethod(int version, int counterBits = 0) {
+        bool induced = version >= ListPrefixMethod.Induced && version <= ListPrefixMethod.ReuseAdjacent;
+        Numeric.Require((version == ListPrefixMethod.Scan || version == ListPrefixMethod.Adaptive) && counterBits == 0
+        || induced && counterBits >= 1 && counterBits <= ListPrefixMethod.MaximumCounterBits,
+        "Invalid list prefix method version or counter width");
+        this.version = version;
+        this.counterBits = counterBits;
+    }
+
+    public int Version() { return this.version; }
+    public int CounterBits() { return this.counterBits; }
+
+    public static ListPrefixMethod Induce(ListRequirement requirement, int version) {
+        Numeric.Require(requirement != null && requirement.Frequency() != null
+        && requirement.Frequency().Scope() == ListCountScope.Prefix, "List method requires prefix count scope");
+        int saturation = ListFrequencyPlan.SaturationFor(requirement);
+        int bits = 1;
+        while (saturation >= (1 << bits)) { bits = bits + 1; }
+        ListPrefixMethod candidate = new ListPrefixMethod(version, bits);
+        // The seed specification must admit a table at its declared maximum length.
+        Numeric.Require(new ListFrequencyPlan(requirement, candidate, requirement.MaxItems()).UsesTable(),
+        "No packed counter fits the prefix requirement and work bound");
+        return candidate;
+    }
+}
+
+public sealed class ListFrequency {
+    private int minimum;
+    private int maximum;
+    private ListCountScope scope;
+
+    public ListFrequency(int minimum, int maximum)
+    : this(minimum, maximum, ListCountScope.Whole) { }
+
+    public ListFrequency(int minimum, int maximum, ListCountScope scope) {
+        Numeric.Require(minimum >= 1 && minimum <= maximum && maximum <= ListRequirement.MaximumItems,
+        "Invalid list frequency interval");
+        Numeric.Require(scope == ListCountScope.Whole || scope == ListCountScope.Prefix, "Invalid list count scope");
+        this.minimum = minimum;
+        this.maximum = maximum;
+        this.scope = scope;
+    }
+
+    public int Minimum() { return this.minimum; }
+    public int Maximum() { return this.maximum; }
+    public ListCountScope Scope() { return this.scope; }
+    public bool Includes(int count) { return count >= this.minimum && count <= this.maximum; }
+}
+
+public sealed class ListFrequencyPlan {
+    public const int TableBytes = ListPlan.MaximumValue - ListPlan.MinimumValue + 1;
+
+    private ListFrequency interval;
+    private int saturation;
+    private int counterBits;
+    private int workspaceBytes;
+    private bool adjacentScan;
+
+    internal ListFrequencyPlan(ListRequirement requirement, ListPrefixMethod method, int actualItems) {
+        this.interval = requirement.Frequency();
+        this.saturation = ListFrequencyPlan.SaturationFor(requirement);
+        int version = method == null ? 0 : method.Version();
+        if (version == ListPrefixMethod.Scan) { return; }
+
+        int bits = method != null && method.CounterBits() > 0 ? method.CounterBits() : 8;
+        int bytes = ListFrequencyPlan.TableBytes * bits / 8;
+        int items = version >= ListPrefixMethod.ActualLength ? actualItems : requirement.MaxItems();
+        bool prefix = this.IsPrefix();
+        int comparisons = items * (items - 1) / (prefix ? 2 : 1);
+        int accesses = prefix ? items : 2 * items;
+        if (this.saturation < (1 << bits) && requirement.WorkspaceBytes() >= bytes
+        && comparisons > bytes + accesses && (!prefix || this.interval.Minimum() <= items)) {
+            this.counterBits = bits;
+            this.workspaceBytes = bytes;
+        } else {
+            this.adjacentScan = version == ListPrefixMethod.ReuseAdjacent;
+        }
+    }
+
+    internal static int SaturationFor(ListRequirement requirement) {
+        ListFrequency interval = requirement.Frequency();
+        // One value above a finite upper bound must stay distinguishable from the bound.
+        return interval.Maximum() < requirement.MaxItems() ? interval.Maximum() + 1 : interval.Minimum();
+    }
+
+    public ListFrequency Interval() { return this.interval; }
+    public bool IsPrefix() { return this.interval.Scope() == ListCountScope.Prefix; }
+    public int Saturation() { return this.saturation; }
+    public bool UsesAdjacentScan() { return this.adjacentScan; }
+    public bool UsesTable() { return this.counterBits != 0; }
+    public bool UsesPackedTable() { return this.counterBits != 0 && this.counterBits != 8; }
+    public int CounterBits() { return this.counterBits; }
+    public int WorkspaceBytes() { return this.workspaceBytes; }
+}

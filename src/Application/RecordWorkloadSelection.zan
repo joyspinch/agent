@@ -1,0 +1,154 @@
+using System;
+using Growth.Core;
+using Growth.Evaluation;
+
+namespace Growth.Application;
+
+internal class RecordWorkloadMetrics {
+    public int peakHashEntries;
+    public int peakScanComparisons;
+    public double weightedMicroseconds;
+    public long peakWorkingSetBytes;
+}
+
+internal class RecordProfileMeasurement {
+    public int hashEntries;
+    public int scanComparisons;
+    public long medianBatchMicroseconds;
+    public long peakWorkingSetBytes;
+}
+
+internal class RecordWorkloadSelection {
+    public const int MaximumProfiles = 4;
+    public const int MaximumComparisons = RecordMethod.MaxRows * (RecordMethod.MaxRows - 1) / 2;
+    public const int BenchmarkVersion = 2;
+    public const int NoFit = -1;
+    public RecordWorkloadMetrics[] metrics;
+
+    public RecordWorkloadSelection(int hashPrefix) {
+        this.metrics = new RecordWorkloadMetrics[RecordWorkloadSelection.CandidateCount(hashPrefix)];
+        for (int i = 0; i < this.metrics.Length; i = i + 1) { this.metrics[i] = new RecordWorkloadMetrics(); }
+    }
+
+    public static int CandidateCount(int hashPrefix) {
+        return hashPrefix > 0 ? RecordProgram.Hybrid + 1 : RecordProgram.Scan + 1;
+    }
+
+    public static int HashPrefix(int maxHashEntries) {
+        return maxHashEntries < RecordMethod.MaxRows ? maxHashEntries : 0;
+    }
+
+    public static string StrategyName(int strategy) {
+        if (strategy == RecordProgram.Hybrid) { return "hybrid"; }
+        return strategy == RecordProgram.Hash ? "hash" : "scan";
+    }
+
+    public static void VerifyCases(RecordProgram baseline, RecordMethod original, RecordProgram candidate,
+    RecordMethod method, int[] binding, int[] canonicalBinding, int[] types, int hashPrefix) {
+        int[][][] checks = RecordMethodSelection.Cases(method, canonicalBinding, types);
+        for (int i = 0; i < checks.Length; i = i + 1) {
+            RecordWorkloadSelection.Verify(baseline, original, candidate, binding, checks[i], hashPrefix);
+        }
+    }
+
+    public static RecordProfileMeasurement[] MeasureProfile(RecordMethod original, RecordProgram candidate, int[] binding,
+    int[][] rows, int hashPrefix, RecordProfileMeasurement[] cached) {
+        long[][] expected = RecordMethodEvaluation.Reference(original, binding, rows);
+        RecordGroupingWork work = new RecordGroupingWork();
+        int count = RecordWorkloadSelection.CandidateCount(hashPrefix);
+        RecordProfileMeasurement[] profile = cached != null ? cached : new RecordProfileMeasurement[count];
+        for (int strategy = 0; strategy < count; strategy = strategy + 1) {
+            int prefix = strategy == RecordProgram.Hybrid ? hashPrefix : 0;
+            RecordMethodEvaluation.RequireEqual(expected, candidate.Execute(rows, strategy, work, prefix));
+            if (cached != null) {
+                RecordProfileMeasurement saved = cached[strategy];
+                Numeric.Require(saved.hashEntries == work.hashEntries && saved.scanComparisons == work.scanComparisons,
+                "Record workload work counts disagree with saved profile evidence");
+            } else {
+                RecordProfileMeasurement measured = new RecordProfileMeasurement();
+                measured.hashEntries = work.hashEntries;
+                measured.scanComparisons = work.scanComparisons;
+                profile[strategy] = measured;
+            }
+        }
+        if (cached != null) { return profile; }
+
+        long[][] timings = new long[count][];
+        for (int strategy = 0; strategy < count; strategy = strategy + 1) {
+            timings[strategy] = new long[RecordMethodSelection.TimingBatches];
+        }
+        for (int batch = 0; batch < RecordMethodSelection.TimingBatches; batch = batch + 1) {
+            for (int offset = 0; offset < count; offset = offset + 1) {
+                int strategy = (batch + offset) % count;
+                int prefix = strategy == RecordProgram.Hybrid ? hashPrefix : 0;
+                timings[strategy][batch] = RecordWorkloadSelection.Time(candidate, rows, strategy, prefix);
+            }
+        }
+        for (int strategy = 0; strategy < count; strategy = strategy + 1) {
+            long elapsed = RecordMethodSelection.Median(timings[strategy]);
+            Numeric.Require(elapsed >= 0L, "Invalid record workload timing evidence");
+            profile[strategy].medianBatchMicroseconds = elapsed;
+        }
+        return profile;
+    }
+
+    public static RecordWorkloadSelection Summarize(RecordProfileMeasurement[][] profiles, int[] weights, int hashPrefix) {
+        RecordWorkloadSelection result = new RecordWorkloadSelection(hashPrefix);
+        int weight = 0;
+        for (int i = 0; i < profiles.Length; i = i + 1) {
+            for (int strategy = 0; strategy < result.metrics.Length; strategy = strategy + 1) {
+                RecordProfileMeasurement profile = profiles[i][strategy];
+                RecordWorkloadMetrics metrics = result.metrics[strategy];
+                if (profile.hashEntries > metrics.peakHashEntries) { metrics.peakHashEntries = profile.hashEntries; }
+                if (profile.scanComparisons > metrics.peakScanComparisons) { metrics.peakScanComparisons = profile.scanComparisons; }
+                if (profile.peakWorkingSetBytes > metrics.peakWorkingSetBytes) { metrics.peakWorkingSetBytes = profile.peakWorkingSetBytes; }
+                metrics.weightedMicroseconds = metrics.weightedMicroseconds + (double)profile.medianBatchMicroseconds * weights[i];
+            }
+            weight = weight + weights[i];
+        }
+        double repetitions = (double)(weight * RecordMethodSelection.TimingRounds);
+        for (int strategy = 0; strategy < result.metrics.Length; strategy = strategy + 1) {
+            RecordWorkloadMetrics metrics = result.metrics[strategy];
+            metrics.weightedMicroseconds = metrics.weightedMicroseconds / repetitions;
+        }
+        return result;
+    }
+
+    public static long[][] Verify(RecordProgram baseline, RecordMethod original, RecordProgram candidate, int[] binding,
+    int[][] rows, int hashPrefix, RecordGroupingWork[] peaks = null) {
+        long[][] expected = RecordMethodEvaluation.Reference(original, binding, rows);
+        RecordMethodEvaluation.RequireEqual(expected, baseline.Execute(rows));
+        RecordGroupingWork work = peaks == null ? null : new RecordGroupingWork();
+        for (int strategy = 0; strategy < RecordWorkloadSelection.CandidateCount(hashPrefix); strategy = strategy + 1) {
+            int prefix = strategy == RecordProgram.Hybrid ? hashPrefix : 0;
+            RecordMethodEvaluation.RequireEqual(expected, candidate.Execute(rows, strategy, work, prefix));
+            if (peaks != null) { peaks[strategy].Include(work); }
+        }
+        return expected;
+    }
+
+    // Limits qualify measured work on the workload and sample.
+    public int Choose(int maxHashEntries, int maxScanComparisons, RecordGroupingWork[] sample = null, long maxPeakWorkingSetBytes = 0L) {
+        int best = RecordWorkloadSelection.NoFit;
+        double bestTime = 0.0;
+        for (int strategy = 0; strategy < this.metrics.Length; strategy = strategy + 1) {
+            RecordWorkloadMetrics metrics = this.metrics[strategy];
+            if (metrics.peakHashEntries > maxHashEntries || metrics.peakScanComparisons > maxScanComparisons) { continue; }
+            if (sample != null && (sample[strategy].hashEntries > maxHashEntries || sample[strategy].scanComparisons > maxScanComparisons)) { continue; }
+            if (maxPeakWorkingSetBytes > 0L && (metrics.peakWorkingSetBytes <= 0L || metrics.peakWorkingSetBytes > maxPeakWorkingSetBytes)) { continue; }
+            if (best == RecordWorkloadSelection.NoFit || metrics.weightedMicroseconds < bestTime) {
+                best = strategy;
+                bestTime = metrics.weightedMicroseconds;
+            }
+        }
+        return best;
+    }
+
+    public static long Time(RecordProgram program, int[][] rows, int strategy, int hashPrefix) {
+        long start = Stopwatch.GetMicroseconds();
+        for (int round = 0; round < RecordMethodSelection.TimingRounds; round = round + 1) {
+            program.Execute(rows, strategy, null, hashPrefix);
+        }
+        return Stopwatch.GetMicroseconds() - start;
+    }
+}

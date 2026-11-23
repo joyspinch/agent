@@ -1,0 +1,25 @@
+namespace Growth.Core;
+
+public class RequirementLesson {
+    public GrammarRule rule;
+    public ProgramValue[][] inputs;
+    public ProgramValue[] expected;
+
+    public RequirementLesson() {}
+
+    public RequirementLesson(GrammarRule rule, ProgramValue[][] inputs, ProgramValue[] expected) {
+        this.rule = rule;
+        this.inputs = inputs;
+        this.expected = expected;
+    }
+}
+
+public class RequirementDemonstration {
+    public string text;
+    public RequirementExpression expression;
+
+    public RequirementDemonstration(string text, RequirementExpression expression) {
+        this.text = text;
+        this.expression = expression;
+    }
+}

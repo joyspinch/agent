@@ -1,0 +1,89 @@
+using System;
+using System.IO;
+using System.Json;
+using Growth.Core;
+
+namespace Growth.Infrastructure;
+
+public class TaskLearningQueue {
+    internal const int MaximumJobs = 32;
+
+    public static async void Run(string manifestPath, string directory, string python, string verifier,
+    string privateKey, string trustedKeys) {
+        string root = Path.GetFullPath(directory);
+        Numeric.Require(Directory.Exists(root) && !File.IsReparsePoint(root), "Expected a regular learning queue directory");
+        string lockPath = Path.Combine(root, ".queue.lock");
+        Numeric.Require(!File.IsReparsePoint(lockPath) && !Directory.Exists(lockPath), "Invalid learning queue lock path");
+        long guard = File.TryLock(lockPath);
+        Numeric.Require(guard != 0, "Learning queue is already locked or unavailable");
+        try {
+            TaskSnapshotFiles.RequireRegular(manifestPath);
+            byte[] bytes = TaskSnapshotFiles.Read(manifestPath, TaskLearningRun.InputBytes);
+            string digest = TaskSnapshotFiles.Digest(bytes);
+            JsonValue manifest = TaskSnapshotFiles.Parse(bytes);
+            RequirementFile.Fields(manifest, "|schemaVersion|intervalMs|modules|parentSha256|coach|transport|priorAcceptance|jobs|", 8);
+            JsonFields.Integer(manifest, "schemaVersion", 1, 1);
+            int interval = JsonFields.Integer(manifest, "intervalMs", 0, 60000);
+            JsonValue jobs = JsonFields.Field(manifest, "jobs");
+            Numeric.Require(jobs.IsArray() && jobs.Count() >= 1 && jobs.Count() <= TaskLearningQueue.MaximumJobs,
+            "Learning queue requires one to thirty-two jobs");
+            for (int i = 0; i < jobs.Count(); i = i + 1) {
+                JsonValue job = jobs.At(i);
+                RequirementFile.Fields(job, "|batch|topics|", 2);
+                TaskLearningConfig.ValidateLedgerReference(JsonFields.Field(job, "batch"), false);
+                new TaskLearningConfig(TaskLearningJob.Settings(manifest, JsonFields.Field(job, "topics")), trustedKeys);
+            }
+
+            TaskLearningQueue.Claim(root, digest);
+            JsonValue head = TaskLearningJob.Seed(manifest, trustedKeys);
+            JsonValue outcomes = JsonValue.NewArray();
+            string status = "drained";
+            string resultPath = Path.Combine(root, "result.json");
+            bool complete = File.Exists(resultPath);
+            TaskLearningJob worker = new TaskLearningJob(root, interval, python, verifier, privateKey, trustedKeys);
+            for (int i = 0; i < jobs.Count(); i = i + 1) {
+                JsonValue job = jobs.At(i);
+                JsonValue settings = TaskLearningJob.Settings(manifest, JsonFields.Field(job, "topics"), head);
+                JsonValue receipt = await worker.Execute(i + 1, settings, head, complete, JsonFields.Field(job, "batch"));
+                string outcome = RequirementFile.Text(receipt, "status");
+                head = JsonFields.Field(receipt, "head");
+                JsonValue row = JsonValue.NewObject();
+                row.PutStr("status", outcome);
+                row.Put("attempts", JsonFields.Field(receipt, "attempts"));
+                JsonValue evidence = receipt.Get(TaskLearningRetrieval.EvidenceDigest);
+                if (evidence != null) { row.Put(TaskLearningRetrieval.EvidenceDigest, evidence); }
+                outcomes.Append(row);
+                if (outcome == "capacity") {
+                    status = "capacity";
+                    break;
+                }
+            }
+            JsonValue result = JsonValue.NewObject();
+            result.PutInt("schemaVersion", 1);
+            result.PutStr("manifestSha256", digest);
+            result.PutStr("status", status);
+            result.Put("jobs", outcomes);
+            result.Put("head", head);
+            if (complete) {
+                Numeric.Require(TaskLearningJob.ReadDocument(resultPath).ToJson() == result.ToJson(),
+                "Learning queue result differs from the committed decisions");
+            } else { TaskSnapshotFiles.WriteNewDocument(resultPath, result, true); }
+        } finally { File.Unlock(guard); }
+    }
+
+    private static void Claim(string root, string digest) {
+        string path = Path.Combine(root, "queue.json");
+        JsonValue claim = JsonValue.NewObject();
+        claim.PutInt("schemaVersion", 1);
+        claim.PutStr("manifestSha256", digest);
+        claim.PutStr("workingDirectory", Environment.CurrentDirectory);
+        if (File.Exists(path)) {
+            Numeric.Require(TaskLearningJob.ReadDocument(path).ToJson() == claim.ToJson(),
+            "Learning queue manifest or working directory changed");
+            return;
+        }
+        TaskLearningJob.RequireUnclaimed(root, "queue.json", ".queue.lock");
+        TaskSnapshotFiles.WriteNewDocument(path, claim, true);
+    }
+
+}

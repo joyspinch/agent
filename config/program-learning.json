@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "host": "127.0.0.1",
+  "port": 7450,
+  "path": "/v1/chat/completions",
+  "model": "gpt-6.1-sol",
+  "timeoutMs": 600000,
+  "apiKeyEnvironment": "AGENT_COACH_API_KEY",
+  "curriculumPath": "",
+  "seeds": [101, 202, 303],
+  "epochs": 80,
+  "learningRate": 0.2
+}

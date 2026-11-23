@@ -1,0 +1,434 @@
+using System;
+using System.Json;
+using Growth.Core;
+using Growth.Models;
+using Growth.Training;
+using Growth.Evaluation;
+
+namespace Growth.Verification;
+
+public class RequirementInductionChecks {
+    private static void Reject(Action<int> action) {
+        bool rejected = false;
+        try { action(0); }
+        catch (ArgumentException error) {
+            Numeric.Require(error.Message != null && error.Message.Length > 0, "Missing induction rejection diagnostic");
+            rejected = true;
+        }
+        Numeric.Require(rejected, "Malformed induction data was accepted");
+    }
+
+    private static int X(int example) { return new int[]{ -3, 4, 0, 2 }[example]; }
+    private static int Y(int example) { return new int[]{ 2, -1, 5, 2 }[example]; }
+
+    private static int[] Values(int example) {
+        if (example == 0) { return new int[]{ -3, 0, 2 }; }
+        if (example == 1) { return new int[]{ 1, -2 }; }
+        if (example == 2) { return new int[0]; }
+        return new int[]{ -1, 0, 3 };
+    }
+
+    // These outputs are frozen independently of the inducer and ProgramOperations.Apply.
+    private static ProgramValue Expected(int action, int type, int example, bool reverse) {
+        if (action == -1) { return ProgramValue.Integer(RequirementInductionChecks.X(example)); }
+        if (action == -2) { return ProgramValue.Integer(RequirementInductionChecks.Y(example)); }
+        if (action == -3 || (action == -4 && type == 1)) { return ProgramValue.Sequence(RequirementInductionChecks.Values(example)); }
+        if (action == -4) { return ProgramValue.Integer(RequirementInductionChecks.X(example)); }
+        if (action < 8) {
+            int[][] outputs = new int[][]{
+                new int[]{ 3, -4, 0, -2 }, new int[]{ 3, 4, 0, 2 }, new int[]{ 9, 16, 0, 4 },
+                new int[]{ -1, 3, 5, 4 }, reverse ? new int[]{ 5, -5, 5, 0 } : new int[]{ -5, 5, -5, 0 },
+                new int[]{ -6, -4, 0, 4 }, new int[]{ -3, -1, 0, 2 }, new int[]{ 2, 4, 5, 2 }
+            };
+            return ProgramValue.Integer(outputs[action][example]);
+        }
+        if (action == 13) { return ProgramValue.Integer(new int[]{ -1, -1, 0, 2 }[example]); }
+        if (action == 14) { return ProgramValue.Integer(new int[]{ 3, 2, 0, 3 }[example]); }
+        if (example == 2) { return ProgramValue.Sequence(new int[0]); }
+        int[][] outputs;
+        if (example == 0) {
+            outputs = new int[][]{ new int[]{ 3, 0, -2 }, new int[]{ 3, 0, 2 }, new int[]{ 9, 0, 4 },
+            new int[]{ 2 }, new int[]{ 0, 2 } };
+        } else if (example == 1) {
+            outputs = new int[][]{ new int[]{ -1, 2 }, new int[]{ 1, 2 }, new int[]{ 1, 4 }, new int[]{ 1 }, new int[]{ 1 } };
+        } else {
+            outputs = new int[][]{ new int[]{ 1, 0, -3 }, new int[]{ 1, 0, 3 }, new int[]{ 1, 0, 9 }, new int[]{ 3 }, new int[]{ 0, 3 } };
+        }
+        return ProgramValue.Sequence(outputs[action - 8]);
+    }
+
+    private static RequirementExampleLesson Lesson(string pattern, int action, int type, bool reverse) {
+        int[] slots = new int[0];
+        if (action == -4) { slots = new int[]{ type }; }
+        else if (action >= 3 && action <= 7) { slots = new int[]{ 0, 0 }; }
+        else if (action >= 0) { slots = new int[]{ action < 3 ? 0 : 1 }; }
+        ProgramValue[][] inputs = new ProgramValue[4][];
+        ProgramValue[] expected = new ProgramValue[4];
+        for (int i = 0; i < 4; i = i + 1) {
+            ProgramValue x = ProgramValue.Integer(RequirementInductionChecks.X(i));
+            ProgramValue y = ProgramValue.Integer(RequirementInductionChecks.Y(i));
+            ProgramValue values = ProgramValue.Sequence(RequirementInductionChecks.Values(i));
+            if (slots.Length == 0) { inputs[i] = new ProgramValue[]{ x, y, values }; }
+            else if (slots.Length == 2) { inputs[i] = new ProgramValue[]{ x, y }; }
+            else { inputs[i] = new ProgramValue[]{ slots[0] == 0 ? x : values }; }
+            expected[i] = RequirementInductionChecks.Expected(action, type, i, reverse);
+        }
+        return new RequirementExampleLesson(pattern, type, slots, inputs, expected);
+    }
+
+    private static RequirementExampleLesson[] Course() {
+        string[] first = new string[]{ "negate {0}", "absolute value of {0}", "square of {0}",
+        "add {0} and {1}", "subtract {0} from {1}", "multiply {0} and {1}", "minimum of {0} and {1}",
+        "maximum of {0} and {1}", "negate {0}", "absolute value of {0}", "square of {0}",
+        "positive items of {0}", "nonnegative items of {0}", "sum of {0}", "count of {0}" };
+        string[] second = new string[]{ "reverse sign of {0}", "remove sign of {0}", "square {0}",
+        "total of {0} and {1}", "take {0} from {1}", "product of {0} and {1}", "smaller of {0} and {1}",
+        "larger of {0} and {1}", "reverse sign of {0}", "remove sign of {0}", "square {0}",
+        "keep positive items of {0}", "keep nonnegative items of {0}", "total of {0}", "length of {0}" };
+        RequirementExampleLesson[] lessons = new RequirementExampleLesson[40];
+        for (int action = 0; action < 15; action = action + 1) {
+            int type = action >= 8 && action <= 12 ? 1 : 0;
+            lessons[action * 2] = RequirementInductionChecks.Lesson(first[action], action, type, action == 4);
+            lessons[action * 2 + 1] = RequirementInductionChecks.Lesson(second[action], action, type, action == 4);
+        }
+        string[] leaves = new string[]{ "x", "first integer", "y", "second integer", "values", "input list" };
+        for (int i = 0; i < leaves.Length; i = i + 1) {
+            int action = -1 - i / 2;
+            lessons[30 + i] = RequirementInductionChecks.Lesson(leaves[i], action, action == -3 ? 1 : 0, false);
+        }
+        lessons[36] = RequirementInductionChecks.Lesson("return {0}", -4, 0, false);
+        lessons[37] = RequirementInductionChecks.Lesson("compute {0}", -4, 0, false);
+        lessons[38] = RequirementInductionChecks.Lesson("return {0}", -4, 1, false);
+        lessons[39] = RequirementInductionChecks.Lesson("compute {0}", -4, 1, false);
+        return lessons;
+    }
+
+    private static string ValueSignature(ProgramValue value) {
+        string result = Convert.ToString(value.type) + ":" + Convert.ToString(value.scalar);
+        for (int i = 0; i < value.items.Length; i = i + 1) { result = result + "," + Convert.ToString(value.items[i]); }
+        return result;
+    }
+
+    private static string LessonSignature(RequirementExampleLesson lesson) {
+        string result = lesson.pattern + "|" + Convert.ToString(lesson.type);
+        for (int i = 0; i < lesson.slots.Length; i = i + 1) { result = result + "|" + Convert.ToString(lesson.slots[i]); }
+        for (int i = 0; i < lesson.inputs.Length; i = i + 1) {
+            result = result + ";";
+            for (int j = 0; j < lesson.inputs[i].Length; j = j + 1) {
+                result = result + "[" + RequirementInductionChecks.ValueSignature(lesson.inputs[i][j]) + "]";
+            }
+            result = result + "=" + RequirementInductionChecks.ValueSignature(lesson.expected[i]);
+        }
+        return result;
+    }
+
+    private static string RulesSignature(GrammarRule[] rules) {
+        string result = "";
+        for (int i = 0; i < rules.Length; i = i + 1) { result = result + ";" + rules[i].Signature(); }
+        return result;
+    }
+
+    private static string OutcomesSignature(RequirementRuleInference[] outcomes) {
+        string result = "";
+        for (int i = 0; i < outcomes.Length; i = i + 1) {
+            result = result + "|" + Convert.ToString(outcomes[i].status) + ":" + Convert.ToString(outcomes[i].testedCandidates)
+            + RequirementInductionChecks.RulesSignature(outcomes[i].candidates);
+        }
+        return result;
+    }
+
+    private static RequirementRuleInference Unique(RequirementExampleLesson lesson, int action, int count, int left, int right) {
+        string before = RequirementInductionChecks.LessonSignature(lesson);
+        RequirementRuleInference outcome = RequirementInducer.Infer(lesson);
+        Numeric.Require(outcome != null && outcome.status == 0 && outcome.testedCandidates == count
+        && outcome.candidates != null && outcome.candidates.Length == 1, "Induction did not identify exactly one primitive");
+        GrammarRule candidate = outcome.candidates[0];
+        Numeric.Require(candidate.pattern == lesson.pattern && candidate.type == lesson.type && candidate.action == action
+        && candidate.left == left && candidate.right == right, "Induction changed primitive or surface binding");
+        Numeric.Require(RequirementInductionChecks.LessonSignature(lesson) == before, "Inference mutated an example lesson");
+        candidate.Validate();
+        return outcome;
+    }
+
+    private static void PrimitiveCheck() {
+        for (int action = 0; action < 15; action = action + 1) {
+            bool binary = action >= 3 && action <= 7;
+            int type = action >= 8 && action <= 12 ? 1 : 0;
+            string pattern = binary ? "opaque {0} beside {1}" : "opaque {0}";
+            int count = binary || type == 1 ? 6 : (action < 3 ? 4 : 2);
+            RequirementInductionChecks.Unique(RequirementInductionChecks.Lesson(pattern, action, type, action == 4), action, count,
+            action == 4 ? 1 : 0, binary ? (action == 4 ? 0 : 1) : -1);
+        }
+        for (int action = -1; action >= -3; action = action - 1) {
+            RequirementInductionChecks.Unique(RequirementInductionChecks.Lesson("opaque", action, action == -3 ? 1 : 0, false),
+            action, action == -3 ? 1 : 2, -1, -1);
+        }
+        for (int type = 0; type <= 1; type = type + 1) {
+            RequirementInductionChecks.Unique(RequirementInductionChecks.Lesson("opaque {0}", -4, type, false), -4, type == 0 ? 4 : 6, 0, -1);
+        }
+        RequirementInductionChecks.Unique(RequirementInductionChecks.Lesson("opaque {0} beside {1}", 4, 0, false), 4, 6, 0, 1);
+        // Familiar words deliberately carry different IO semantics.
+        RequirementInductionChecks.Unique(RequirementInductionChecks.Lesson("negate {0}", 2, 0, false), 2, 4, 0, -1);
+    }
+
+    private static RequirementExampleLesson Zero(string pattern, int type, int[] slots) {
+        ProgramValue[][] inputs = new ProgramValue[4][];
+        ProgramValue[] expected = new ProgramValue[4];
+        for (int i = 0; i < 4; i = i + 1) {
+            inputs[i] = new ProgramValue[slots.Length == 0 ? 3 : slots.Length];
+            for (int j = 0; j < inputs[i].Length; j = j + 1) {
+                int inputType = slots.Length == 0 ? (j == 2 ? 1 : 0) : slots[j];
+                inputs[i][j] = inputType == 0 ? ProgramValue.Integer(0) : ProgramValue.Sequence(new int[]{ 0 });
+            }
+            expected[i] = type == 0 ? ProgramValue.Integer(0) : ProgramValue.Sequence(new int[]{ 0 });
+        }
+        return new RequirementExampleLesson(pattern, type, slots, inputs, expected);
+    }
+
+    private static void CandidateOrderCheck() {
+        RequirementExampleLesson[] lessons = new RequirementExampleLesson[]{
+            RequirementInductionChecks.Zero("opaque", 0, new int[0]),
+            RequirementInductionChecks.Zero("opaque {0}", 0, new int[]{ 0 }),
+            RequirementInductionChecks.Zero("opaque {0}", 1, new int[]{ 1 }),
+            RequirementInductionChecks.Zero("opaque {0}", 0, new int[]{ 1 }),
+            RequirementInductionChecks.Zero("opaque {0} beside {1}", 0, new int[]{ 0, 0 })
+        };
+        int[][] actions = new int[][]{ new int[]{ -1, -2 }, new int[]{ -4, 0, 1, 2 },
+        new int[]{ -4, 8, 9, 10, 12 }, new int[]{ 13 }, new int[]{ 3, 4, 4, 5, 6, 7 } };
+        int[] counts = new int[]{ 2, 4, 6, 2, 6 };
+        for (int i = 0; i < lessons.Length; i = i + 1) {
+            RequirementRuleInference result = RequirementInducer.Infer(lessons[i]);
+            Numeric.Require(result.testedCandidates == counts[i] && result.candidates.Length == actions[i].Length
+            && result.status == (actions[i].Length == 1 ? 0 : 2), "Candidate family, status or work count changed");
+            for (int j = 0; j < actions[i].Length; j = j + 1) {
+                GrammarRule rule = result.candidates[j];
+                Numeric.Require(rule.action == actions[i][j], "Candidate primitive order changed");
+                if (i == 4) {
+                    Numeric.Require(rule.left == (j == 2 ? 1 : 0) && rule.right == (j == 2 ? 0 : 1),
+                    "Commutative candidates duplicated or subtraction order changed");
+                }
+            }
+        }
+        RequirementExampleLesson unknown = RequirementInductionChecks.Lesson("opaque {0}", 0, 0, false);
+        unknown.expected[3] = ProgramValue.Integer(99);
+        RequirementRuleInference absent = RequirementInducer.Infer(unknown);
+        Numeric.Require(absent.status == 1 && absent.candidates.Length == 0 && absent.testedCandidates == 4,
+        "Inference ignored a later example or selected a nonexistent candidate");
+    }
+
+    private static void OverflowCheck() {
+        RequirementExampleLesson lesson = new RequirementExampleLesson("opaque {0}", 0, new int[]{ 0 },
+        new ProgramValue[][]{ new ProgramValue[]{ ProgramValue.Integer(-1000000) } },
+        new ProgramValue[]{ ProgramValue.Integer(-1000000) });
+        RequirementInductionChecks.Unique(lesson, -4, 4, 0, -1);
+        lesson = new RequirementExampleLesson("opaque {0}", 1, new int[]{ 1 },
+        new ProgramValue[][]{ new ProgramValue[]{ ProgramValue.Sequence(new int[]{ -1000000, 0, 2 }) } },
+        new ProgramValue[]{ ProgramValue.Sequence(new int[]{ -1000000, 0, 2 }) });
+        RequirementInductionChecks.Unique(lesson, -4, 6, 0, -1);
+        lesson = new RequirementExampleLesson("opaque {0} beside {1}", 0, new int[]{ 0, 0 },
+        new ProgramValue[][]{ new ProgramValue[]{ ProgramValue.Integer(1000000), ProgramValue.Integer(2) } },
+        new ProgramValue[]{ ProgramValue.Integer(1000000) });
+        RequirementInductionChecks.Unique(lesson, 7, 6, 0, 1);
+        lesson = new RequirementExampleLesson("opaque {0}", 0, new int[]{ 1 },
+        new ProgramValue[][]{ new ProgramValue[]{ ProgramValue.Sequence(new int[]{ 1000000, 1000000 }) } },
+        new ProgramValue[]{ ProgramValue.Integer(2) });
+        RequirementInductionChecks.Unique(lesson, 14, 2, 0, -1);
+    }
+
+    private static void ValidationCheck() {
+        RequirementExampleLesson lesson = new RequirementExampleLesson();
+        lesson.pattern = "opaque {0}";
+        lesson.type = 0;
+        lesson.slots = new int[]{ 0 };
+        lesson.inputs = new ProgramValue[][]{ new ProgramValue[]{ ProgramValue.Integer(4) } };
+        lesson.expected = new ProgramValue[]{ ProgramValue.Integer(-4) };
+        lesson.Validate();
+        RequirementInductionChecks.Unique(lesson, 0, 4, 0, -1);
+        RequirementInductionChecks.Reject((int ignored) => { RequirementInducer.Infer(null); });
+        string[] patterns = new string[]{ "", " ", "{0}", "bad {1}", "bad {0} {0}", "bad {2}", "bad!", "UPPER {0}" };
+        for (int i = 0; i < patterns.Length; i = i + 1) {
+            lesson = RequirementInductionChecks.Lesson("opaque {0}", 0, 0, false);
+            lesson.pattern = patterns[i];
+            RequirementInductionChecks.Reject((int ignored) => { RequirementInducer.Infer(lesson); });
+        }
+        lesson = RequirementInductionChecks.Lesson("opaque {0} beside {1}", 3, 0, false);
+        lesson.pattern = "opaque {1} beside {0}";
+        RequirementInductionChecks.Reject((int ignored) => { RequirementInducer.Infer(lesson); });
+        for (int invalid = 0; invalid < 24; invalid = invalid + 1) {
+            lesson = RequirementInductionChecks.Lesson("opaque {0}", 0, 0, false);
+            if (invalid == 0) { lesson.pattern = null; }
+            if (invalid == 1) { lesson.type = 2; }
+            if (invalid == 2) { lesson.slots = null; }
+            if (invalid == 3) { lesson.slots = new int[]{ 2 }; }
+            if (invalid == 4) { lesson.slots = new int[]{ 0, 0, 0 }; }
+            if (invalid == 5) { lesson.type = 1; }
+            if (invalid == 6) { lesson.inputs = null; }
+            if (invalid == 7) { lesson.expected = null; }
+            if (invalid == 8) { lesson.inputs = new ProgramValue[0][]; lesson.expected = new ProgramValue[0]; }
+            if (invalid == 9) { lesson.inputs = new ProgramValue[5][]; lesson.expected = new ProgramValue[5]; }
+            if (invalid == 10) { lesson.expected = new ProgramValue[3]; }
+            if (invalid == 11) { lesson.inputs[3] = null; }
+            if (invalid == 12) { lesson.inputs[3] = new ProgramValue[0]; }
+            if (invalid == 13) { lesson.inputs[3][0] = null; }
+            if (invalid == 14) { lesson.inputs[3][0] = ProgramValue.Sequence(new int[0]); }
+            if (invalid == 15) { lesson.expected[3] = null; }
+            if (invalid == 16) { lesson.expected[3] = ProgramValue.Sequence(new int[0]); }
+            if (invalid == 17) { lesson.inputs[3][0].scalar = 1000001; }
+            if (invalid == 18) { lesson.expected[3].scalar = -1000001; }
+            if (invalid == 19) { lesson.inputs[3][0].items = new int[]{ 0 }; }
+            if (invalid == 20) { lesson.inputs[3][0].type = 2; }
+            if (invalid == 21) { lesson.inputs[3][0].items = null; }
+            if (invalid == 22) { lesson.slots = new int[]{ 1, 0 }; }
+            if (invalid == 23) { lesson.pattern = "word word word word word word word word word word word word word word word word word word word word word word word word {0}"; }
+            // Even a final malformed example must fail before candidate mismatch can hide it.
+            if (lesson.expected != null && lesson.expected.Length > 0) { lesson.expected[0] = ProgramValue.Integer(99); }
+            RequirementInductionChecks.Reject((int ignored) => { RequirementInducer.Infer(lesson); });
+        }
+        lesson = RequirementInductionChecks.Lesson("opaque", -1, 0, false);
+        lesson.inputs[3] = new ProgramValue[]{ ProgramValue.Integer(0) };
+        RequirementInductionChecks.Reject((int ignored) => { RequirementInducer.Infer(lesson); });
+        lesson = RequirementInductionChecks.Lesson("opaque {0}", 8, 1, false);
+        lesson.inputs[3][0].items = new int[65];
+        RequirementInductionChecks.Reject((int ignored) => { RequirementInducer.Infer(lesson); });
+        lesson = RequirementInductionChecks.Lesson("opaque {0}", 8, 1, false);
+        lesson.expected[3].items[0] = 1000001;
+        RequirementInductionChecks.Reject((int ignored) => { RequirementInducer.Infer(lesson); });
+        RequirementInductionChecks.Reject((int ignored) => { RequirementInducer.Learn(null); });
+        RequirementInductionChecks.Reject((int ignored) => { RequirementInducer.Learn(new RequirementExampleLesson[39]); });
+        RequirementInductionChecks.Reject((int ignored) => { RequirementInducer.Learn(new RequirementExampleLesson[41]); });
+        RequirementExampleLesson[] course = RequirementInductionChecks.Course();
+        course[0].inputs = new ProgramValue[][]{ course[0].inputs[0] };
+        course[0].expected = new ProgramValue[]{ course[0].expected[0] };
+        RequirementInductionChecks.Reject((int ignored) => { RequirementInducer.Learn(course); });
+        course = RequirementInductionChecks.Course();
+        course[39] = null;
+        RequirementInductionChecks.Reject((int ignored) => { RequirementInducer.Learn(course); });
+        course = RequirementInductionChecks.Course();
+        course[1] = course[0];
+        RequirementInductionChecks.Reject((int ignored) => { RequirementInducer.Learn(course); });
+    }
+
+    private static void CourseAndCopiesCheck() {
+        RequirementExampleLesson[] course = RequirementInductionChecks.Course();
+        string[] before = new string[course.Length];
+        for (int i = 0; i < course.Length; i = i + 1) { before[i] = RequirementInductionChecks.LessonSignature(course[i]); }
+        RequirementInductionResult result = RequirementInducer.Learn(course);
+        Numeric.Require(result.learner != null && result.accepted == 40 && result.unknown == 0 && result.ambiguous == 0
+        && result.outcomes.Length == 40 && result.learner.Snapshot().Length == 40, "Frozen IO course did not induce forty rules");
+        for (int i = 0; i < course.Length; i = i + 1) {
+            Numeric.Require(RequirementInductionChecks.LessonSignature(course[i]) == before[i], "Learning modified course evidence");
+        }
+        string rules = RequirementInductionChecks.RulesSignature(result.learner.Snapshot());
+        course[0].pattern = "changed {0}";
+        course[0].slots[0] = 1;
+        course[0].inputs[0][0].scalar = 77;
+        course[16].inputs[0][0].items[0] = 88;
+        course[16].expected[0].items[0] = 99;
+        Numeric.Require(RequirementInductionChecks.RulesSignature(result.learner.Snapshot()) == rules, "Learner aliases course arrays");
+        result.outcomes[0].candidates[0].slots[0] = 1;
+        result.outcomes[0].candidates[0].pattern = "changed {0}";
+        Numeric.Require(RequirementInductionChecks.RulesSignature(result.learner.Snapshot()) == rules, "Learner aliases inference outcomes");
+        RequirementExampleLesson isolated = RequirementInductionChecks.Lesson("opaque {0}", 0, 0, false);
+        RequirementRuleInference inferred = RequirementInducer.Infer(isolated);
+        inferred.candidates[0].slots[0] = 1;
+        Numeric.Require(isolated.slots[0] == 0, "Inferred candidate aliases lesson slots");
+        RequirementExampleLesson[] sparse = new RequirementExampleLesson[40];
+        string alphabet = "abcdefghijklmnopqrstuvwxyz";
+        for (int i = 0; i < sparse.Length; i = i + 1) {
+            sparse[i] = RequirementInductionChecks.Lesson("opaque " + alphabet.Substring(i / 26, 1)
+            + alphabet.Substring(i % 26, 1) + " {0}", 0, 0, false);
+        }
+        RequirementInductionResult onlyNegation = RequirementInducer.Learn(sparse);
+        Numeric.Require(onlyNegation.accepted == 40 && onlyNegation.learner.Snapshot().Length == 40,
+        "Course applied semantic coverage filtering or invented replacement lessons");
+    }
+
+    private static void WithheldAndDemonstrationsCheck() {
+        RequirementExampleLesson[] course = RequirementInductionChecks.Course();
+        course[0] = RequirementInductionChecks.Zero(course[0].pattern, 0, new int[]{ 0 });
+        for (int i = 0; i < 4; i = i + 1) { course[1].expected[i] = ProgramValue.Integer(99); }
+        RequirementInductionResult result = RequirementInducer.Learn(course);
+        Numeric.Require(result.accepted == 38 && result.ambiguous == 1 && result.unknown == 1
+        && result.outcomes[0].status == 2 && result.outcomes[1].status == 1 && result.learner.Snapshot().Length == 38,
+        "Unknown or ambiguous lessons entered the student");
+        Numeric.Require(result.learner.Predict("negate x").status == 1 && result.learner.Predict("reverse sign of x").status == 1,
+        "Learner selected the first unresolved candidate");
+        RequirementDemonstration[] demonstrations = RequirementInducer.Demonstrations(result);
+        GrammarRule[] rules = result.learner.Snapshot();
+        Numeric.Require(demonstrations.Length == rules.Length, "Full-sentence lookup must contain accepted rules only");
+        for (int i = 0; i < rules.Length; i = i + 1) {
+            GrammarRule rule = rules[i];
+            RequirementExpression[] operands = new RequirementExpression[rule.slots.Length];
+            string text = rule.pattern;
+            for (int slot = 0; slot < operands.Length; slot = slot + 1) {
+                operands[slot] = RequirementExpression.Leaf(rule.slots[slot] == 1 ? -3 : (slot == 0 ? -1 : -2));
+                text = text.Replace("{" + Convert.ToString(slot) + "}", operands[slot].key);
+            }
+            RequirementExpression expected;
+            if (rule.action >= -3 && rule.action <= -1) { expected = RequirementExpression.Leaf(rule.action); }
+            else if (rule.action == -4) { expected = operands[0]; }
+            else { expected = RequirementExpression.Apply(rule.action, operands[rule.left], rule.right == -1 ? null : operands[rule.right]); }
+            Numeric.Require(demonstrations[i].text == RequirementTokens.Normalize(text) && demonstrations[i].expression.key == expected.key,
+            "Inferred-rule lookup introduced an independent semantic label");
+        }
+        Numeric.Require(demonstrations[6].text == "subtract x from y" && demonstrations[6].expression.key == "4(y,x)",
+        "Inferred subtraction lookup reversed surface binding");
+    }
+
+    private static void EvaluationCheck() {
+        RequirementExampleLesson[] course = RequirementInductionChecks.Course();
+        RequirementInductionResult result = RequirementInducer.Learn(course);
+        string rules = RequirementInductionChecks.RulesSignature(result.learner.Snapshot());
+        string outcomes = RequirementInductionChecks.OutcomesSignature(result.outcomes);
+        string[] evidence = new string[course.Length];
+        for (int i = 0; i < course.Length; i = i + 1) { evidence[i] = RequirementInductionChecks.LessonSignature(course[i]); }
+        RequirementPrediction prediction = result.learner.Predict("subtract x from y");
+        Numeric.Require(prediction.status == 0 && prediction.expression.key == "4(y,x)"
+        && prediction.BuildProgram().Execute(7, 2, new int[0]).scalar == -5, "IO-induced subtraction failed composition");
+        RequirementDemonstration[] demonstrations = RequirementInducer.Demonstrations(result);
+        RequirementEvaluationResult learned = RequirementEvaluation.Run(result.learner);
+        RequirementEvaluationResult memory = RequirementEvaluation.RunMemorization(demonstrations);
+        Numeric.Require(learned.tasks.Count == 47 && learned.atomicTasks == 15 && learned.compositeTasks == 24
+        && learned.rejectionTasks == 8 && learned.behaviorCases == 312 && memory.tasks.Count == 47 && memory.behaviorCases == 312,
+        "Induction changed the frozen evaluation suite");
+        Numeric.Require(RequirementInductionChecks.RulesSignature(result.learner.Snapshot()) == rules
+        && RequirementInductionChecks.OutcomesSignature(result.outcomes) == outcomes,
+        "Evaluation or demonstration construction changed inference state");
+        for (int i = 0; i < course.Length; i = i + 1) {
+            Numeric.Require(RequirementInductionChecks.LessonSignature(course[i]) == evidence[i], "Evaluation changed course evidence");
+        }
+        for (int i = 0; i < course.Length; i = i + 1) { course[i].expected = null; course[i].inputs = null; }
+        RequirementPrediction again = result.learner.Predict("subtract x from y");
+        Numeric.Require(again.status == prediction.status && again.expression.key == prediction.expression.key,
+        "Prediction consulted training examples");
+    }
+
+    public static JsonValue Run() {
+        RequirementInductionChecks.PrimitiveCheck();
+        RequirementInductionChecks.CandidateOrderCheck();
+        RequirementInductionChecks.OverflowCheck();
+        RequirementInductionChecks.ValidationCheck();
+        RequirementInductionChecks.CourseAndCopiesCheck();
+        RequirementInductionChecks.WithheldAndDemonstrationsCheck();
+        RequirementInductionChecks.EvaluationCheck();
+        JsonValue result = JsonValue.NewObject();
+        result.PutInt("schemaVersion", 1);
+        result.PutBool("passed", true);
+        result.PutBool("anonymousPatternsChecked", true);
+        result.PutBool("candidateOrderChecked", true);
+        result.PutBool("primitiveSeparationChecked", true);
+        result.PutBool("reverseBindingChecked", true);
+        result.PutBool("ambiguousWithheldChecked", true);
+        result.PutBool("unknownWithheldChecked", true);
+        result.PutBool("commutativeCanonicalChecked", true);
+        result.PutBool("overflowExcludedChecked", true);
+        result.PutBool("malformedRejectedChecked", true);
+        result.PutBool("courseBoundsChecked", true);
+        result.PutBool("copiesChecked", true);
+        result.PutBool("noSemanticCoverageChecked", true);
+        result.PutBool("demonstrationsChecked", true);
+        result.PutBool("predictionIsolationChecked", true);
+        result.PutBool("evaluationReadOnlyChecked", true);
+        return result;
+    }
+}

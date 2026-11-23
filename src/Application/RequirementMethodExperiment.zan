@@ -1,0 +1,96 @@
+using System.Collections.Generic;
+using Growth.Core;
+using Growth.Evaluation;
+using Growth.Models;
+using Growth.Tasks;
+using Growth.Training;
+
+namespace Growth.Application;
+
+public class RequirementMethodPlan {
+    public string baselineCheckpoint;
+    public RequirementExampleLesson[] lessons;
+
+    public RequirementMethodPlan(string baselineCheckpoint, RequirementExampleLesson[] lessons) {
+        this.baselineCheckpoint = baselineCheckpoint;
+        this.lessons = lessons;
+    }
+}
+
+public class RequirementMethodExperimentResult {
+    public RequirementMethodInduction induction;
+    public CompositionalStudent learner;
+    public int baseRuleCount;
+    public int ruleCount;
+    public int exactOverlap;
+    public RequirementEvaluationResult baseline;
+    public RequirementEvaluationResult memorization;
+    public RequirementEvaluationResult learned;
+    public RequirementEvaluationResult regressionBase;
+    public RequirementEvaluationResult regressionLearned;
+}
+
+public class RequirementMethodExperiment {
+    public static void RequirePublishable(RequirementMethodExperimentResult result) {
+        Numeric.Require(result.induction.methods.Length > 0, "No unique requirement methods to publish");
+        RequirementMethodEvaluation.RequirePassed(result.learned);
+        RequirementMethodEvaluation.RequirePassed(result.regressionLearned);
+
+        GrammarRule[] rules = result.learner.Snapshot();
+        CompositionalStudent withoutMethod = new CompositionalStudent();
+        for (int omitted = result.baseRuleCount; omitted < rules.Length; omitted = omitted + 1) {
+            GrammarRule[] remaining = new GrammarRule[rules.Length - 1];
+            for (int i = 0; i < remaining.Length; i = i + 1) {
+                remaining[i] = rules[i < omitted ? i : i + 1];
+            }
+            withoutMethod.Restore(remaining);
+            bool used = false;
+            for (int i = 0; i < result.learned.tasks.Count && !used; i = i + 1) {
+                RequirementTaskEvaluation task = result.learned.tasks[i];
+                if (task.status != 0) { continue; }
+                RequirementPrediction prediction = withoutMethod.Predict(task.text);
+                used = prediction.status != 0 || prediction.expression.key != task.expectedKey;
+            }
+            Numeric.Require(used, "Requirement method has no independent task coverage: " + rules[omitted].pattern);
+        }
+    }
+
+    public static RequirementMethodExperimentResult Run(CompositionalStudent baseline, RequirementExampleLesson[] lessons) {
+        Numeric.Require(baseline != null, "Missing method baseline");
+        GrammarRule[] baseRules = baseline.Snapshot();
+        RequirementMethodInduction induction = RequirementMethodInducer.Learn(lessons);
+        int total = baseRules.Length + induction.methods.Length;
+        Numeric.Require(total <= 96, "Method publication exceeds the 96-rule grammar capacity");
+        GrammarRule[] rules = new GrammarRule[total];
+        for (int i = 0; i < baseRules.Length; i = i + 1) { rules[i] = baseRules[i]; }
+        RequirementDemonstration[] demonstrations = new RequirementDemonstration[induction.methods.Length];
+        for (int i = 0; i < induction.methods.Length; i = i + 1) {
+            GrammarRule method = induction.methods[i];
+            rules[baseRules.Length + i] = method;
+            demonstrations[i] = RequirementInducer.Demonstrate(method);
+        }
+        CompositionalStudent learner = new CompositionalStudent();
+        learner.Restore(rules);
+        List<RequirementTask> tasks = RequirementMethodTasks.All();
+        RequirementMethodExperimentResult result = new RequirementMethodExperimentResult();
+        result.induction = induction;
+        result.learner = learner;
+        result.baseRuleCount = baseRules.Length;
+        result.ruleCount = rules.Length;
+        for (int i = 0; i < tasks.Count; i = i + 1) {
+            string text = RequirementTokens.Normalize(tasks[i].text);
+            for (int j = 0; j < demonstrations.Length; j = j + 1) {
+                if (text == demonstrations[j].text) {
+                    result.exactOverlap = result.exactOverlap + 1;
+                    break;
+                }
+            }
+        }
+        result.baseline = RequirementExperiment.MeasureOn(baseline, tasks);
+        result.memorization = RequirementEvaluation.RunMemorizationOn(demonstrations, tasks);
+        result.learned = RequirementExperiment.MeasureOn(learner, tasks);
+        result.regressionBase = RequirementExperiment.Measure(baseline);
+        result.regressionLearned = RequirementExperiment.Measure(learner);
+        return result;
+    }
+}

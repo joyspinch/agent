@@ -1,0 +1,327 @@
+using System;
+using System.Collections.Generic;
+using Growth.Core;
+
+namespace Growth.Models;
+
+public class TaskGoalIntent {
+    public const int Unspecified = -1;
+    public const int Integer = 0;
+    public const int IntegerList = 1;
+    public const int Groups = 2;
+    private const string ListHeader = "given a list of integers,";
+    private const string CountQuestion = "how many integers are in ";
+
+    public string text = "";
+    public bool records;
+    public int resultType = TaskGoalIntent.Unspecified;
+    public int maxHashEntries = TaskGoalIntent.Unspecified;
+    public int maxScanComparisons = TaskGoalIntent.Unspecified;
+    public const int MaximumExamples = 8;
+    private List<TaskGoalExample> examples = new List<TaskGoalExample>();
+    private List<TaskGoalSource> exampleSources = new List<TaskGoalSource>();
+    private List<TaskGoalSource> programSources = new List<TaskGoalSource>();
+    private List<int> programEnds = new List<int>();
+    public TaskGoalSource domainSource;
+    public TaskGoalSource resultSource;
+    public TaskGoalSource hashSource;
+    public TaskGoalSource scanSource;
+    private List<TaskGoalSource> domainSources = new List<TaskGoalSource>();
+    private List<TaskGoalSource> resultSources = new List<TaskGoalSource>();
+    private List<TaskGoalSource> hashSources = new List<TaskGoalSource>();
+    private List<TaskGoalSource> scanSources = new List<TaskGoalSource>();
+    private bool report;
+
+    public TaskGoalSource[] DomainSources() { return this.domainSources.ToArray(); }
+    public TaskGoalSource[] ResultSources() { return this.resultSources.ToArray(); }
+    public TaskGoalSource[] HashSources() { return this.hashSources.ToArray(); }
+    public TaskGoalSource[] ScanSources() { return this.scanSources.ToArray(); }
+
+    public TaskGoalSource ProgramSource(int index) { return this.programSources[index]; }
+    public TaskGoalSource ExampleSource(int index) { return this.exampleSources[index]; }
+
+    public TaskGoalSource[] ProgramSources(int start, int end) {
+        List<TaskGoalSource> sources = new List<TaskGoalSource>();
+        int clauseStart = 0;
+        for (int i = 0; i < this.programEnds.Count && clauseStart < end; i = i + 1) {
+            if (start < this.programEnds[i]) { sources.Add(this.programSources[i]); }
+            clauseStart = this.programEnds[i] + 2;
+        }
+        return sources.ToArray();
+    }
+
+    public int ExampleCount() { return this.examples.Count; }
+
+    public TaskGoalExample Example(int index) { return this.examples[index]; }
+
+    private bool hasDomain;
+    private bool hasConstraints;
+
+    public static TaskGoalIntent Parse(string text, bool report = false) {
+        Numeric.Require(text.Length > 0 && text.Length <= 8192, "Goal text must contain 1..8192 bytes");
+        TaskGoalIntent goal = new TaskGoalIntent();
+        goal.report = report;
+        int start = 0;
+        int depth = 0;
+        int brackets = 0;
+        int firstArrayEnd = -1;
+        bool quoted = false;
+        for (int i = 0; i <= text.Length; i = i + 1) {
+            int ch = i == text.Length ? ';' : text[i] & 255;
+            if (quoted) {
+                if (ch == '\\') { i = i + 1; }
+                else if (ch == '"') { quoted = false; }
+                continue;
+            }
+            if (ch == '[') {
+                brackets = brackets + 1;
+                continue;
+            }
+            if (brackets > 0) {
+                if (ch == '"') { quoted = true; }
+                if (ch == ']') {
+                    brackets = brackets - 1;
+                    if (brackets == 0 && firstArrayEnd < 0) { firstArrayEnd = i - start; }
+                }
+                continue;
+            }
+            if (ch == '(') { depth = depth + 1; }
+            if (ch == ')') { depth = depth - 1; }
+            Numeric.Require(depth >= 0, "Unbalanced parentheses in goal text");
+            if (depth != 0 || (ch != ';' && ch != '.' && ch != '?' && ch != '\n' && ch != '\r')) { continue; }
+            goal.Sentence(text.Substring(start, i - start), firstArrayEnd, start);
+            start = i + 1;
+            firstArrayEnd = -1;
+        }
+        Numeric.Require(brackets == 0 && !quoted, "Unclosed goal example list");
+        Numeric.Require(depth == 0, "Unbalanced parentheses in goal text");
+        TaskGoalIssue.Require(goal.text != "" && goal.hasDomain, report, "missing", goal.text == "" ? "goal" : "domain",
+        "Could not identify the goal domain from text", new TaskGoalSource("/text"));
+        TaskGoalIssue.Require(goal.resultType == TaskGoalIntent.Unspecified || (goal.resultType == TaskGoalIntent.Groups) == goal.records,
+        report, "conflict", "output", "Goal result type conflicts with its domain", goal.resultSource, goal.domainSource);
+        TaskGoalIssue.Require(goal.records || (goal.maxHashEntries < 0 && goal.maxScanComparisons < 0), report, "conflict", "policy",
+        "Record resource constraints require a record goal", goal.hashSource == null ? goal.scanSource : goal.hashSource, goal.domainSource);
+        return goal;
+    }
+
+    private static string Normalize(string text) {
+        string result = "";
+        int start = 0;
+        for (int i = 0; i <= text.Length; i = i + 1) {
+            int ch = i == text.Length ? ' ' : text[i] & 255;
+            if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') { continue; }
+            if (i > start) {
+                if (result != "") { result = result + " "; }
+                result = result + text.Substring(start, i - start);
+            }
+            start = i + 1;
+        }
+        return result.ToLower();
+    }
+
+    private void SetDomain(bool records, TaskGoalSource source) {
+        TaskGoalIssue.Require(!this.hasDomain || this.records == records, this.report, "conflict", "domain",
+        "Conflicting goal domains in text", source, this.domainSource);
+        if (!this.hasDomain) { this.domainSource = source; }
+        int last = this.domainSources.Count - 1;
+        if (last < 0 || this.domainSources[last].start != source.start) { this.domainSources.Add(source); }
+        this.hasDomain = true;
+        this.records = records;
+    }
+
+    private static TaskGoalSource Source(string raw, int offset) {
+        int start = 0;
+        int end = raw.Length;
+        while (start < end && (raw[start] & 255) <= 32) { start = start + 1; }
+        while (end > start && (raw[end - 1] & 255) <= 32) { end = end - 1; }
+        return new TaskGoalSource("/text", offset + start, offset + end);
+    }
+
+    private void Sentence(string raw, int firstArrayEnd, int offset) {
+        if (!this.report || firstArrayEnd >= 0 || this.records) {
+            this.Clause(raw, firstArrayEnd, offset);
+            return;
+        }
+        string head = TaskGoalIntent.Normalize(raw);
+        if (this.text == "") { head = TaskGoalIntent.WithoutCourtesy(head); }
+        int headerEnd = -1;
+        if (this.text == "" && head.StartsWith(TaskGoalIntent.ListHeader)) {
+            // A courtesy prefix and the input declaration each have their own comma.
+            headerEnd = raw.IndexOf(",");
+            if (TaskGoalIntent.Normalize(raw.Substring(0, headerEnd)) == "please") {
+                headerEnd = raw.IndexOf(",", headerEnd + 1);
+            }
+            head = head.Substring(TaskGoalIntent.ListHeader.Length).Trim();
+        }
+        if (this.text == "") { head = TaskGoalIntent.WithoutRequestPrefix(head); }
+        int start = 0;
+        int depth = 0;
+        bool control = TaskGoalIntent.ControlClause(head);
+        for (int i = headerEnd + 1; i < raw.Length && !control; i = i + 1) {
+            int c = raw[i] & 255;
+            if (c == '(') { depth = depth + 1; }
+            if (c == ')') { depth = depth - 1; }
+            if (c != ',' || depth != 0) { continue; }
+            int next = i + 1;
+            while (next < raw.Length && ((raw[next] & 255) == ' ' || (raw[next] & 255) == '\t')) { next = next + 1; }
+            if (next + 4 > raw.Length || raw.Substring(next, 4).ToLower() != "then") { continue; }
+            int end = next + 4;
+            if (end < raw.Length && (raw[end] & 255) != ' ' && (raw[end] & 255) != '\t') { continue; }
+            string part = raw.Substring(start, i - start);
+            string left = TaskGoalIntent.Normalize(part);
+            if (!this.hasDomain && headerEnd < 0) {
+                string first = TaskGoalIntent.WithoutRequestPrefix(TaskGoalIntent.WithoutCourtesy(left));
+                if (!TaskGoalIntent.ListProgram(first) && !first.StartsWith(TaskGoalIntent.CountQuestion)) { continue; }
+            }
+            head = TaskGoalIntent.Normalize(raw.Substring(next));
+            TaskGoalIssue.Require(left != "" && left != "then" && head != "then", true,
+            "invalid", "goal", "Expected program clauses on both sides of ', then'", TaskGoalIntent.Source(raw, offset));
+            this.Clause(part, -1, offset + start);
+            start = next;
+            i = end - 1;
+            control = TaskGoalIntent.ControlClause(head);
+        }
+        this.Clause(raw.Substring(start), -1, offset + start);
+    }
+
+    private static bool ListProgram(string clause) {
+        return clause.StartsWith("sum of ") || clause.StartsWith("count of ") || clause.StartsWith("energy of ")
+        || clause.StartsWith("keep values ") || clause.StartsWith("keep only ") || clause == "keep every value";
+    }
+
+    private static bool ControlClause(string head) {
+        if (head.StartsWith("then ")) { head = head.Substring(5); }
+        return head.StartsWith("if ") || head == "repeat" || head.StartsWith("repeat ");
+    }
+
+    private static string WithoutCourtesy(string text) {
+        if (text.StartsWith("please, ")) { return text.Substring(8); }
+        if (text.StartsWith("please ")) { return text.Substring(7); }
+        return text;
+    }
+
+    private static string WithoutRequestPrefix(string text) {
+        if (text.StartsWith("what is the ")) { return text.Substring(12); }
+        if (text.StartsWith("find the ")) { return text.Substring(9); }
+        if (text.StartsWith("calculate the ")) { return text.Substring(14); }
+        if (text.StartsWith("compute the ")) { return text.Substring(12); }
+        return text;
+    }
+
+    private void Clause(string raw, int firstArrayEnd, int offset) {
+        int arrayStart = firstArrayEnd < 0 ? -1 : raw.IndexOf("[");
+        string head = TaskGoalIntent.Normalize(arrayStart < 0 ? raw : raw.Substring(0, arrayStart));
+        if (head == "" && arrayStart < 0) { return; }
+        TaskGoalSource source = TaskGoalIntent.Source(raw, offset);
+        bool recordExample = head == "for records" || head.StartsWith("for records ");
+        bool listExample = head == "for input" || head.StartsWith(TaskGoalExample.Prefix);
+        if (recordExample || listExample) {
+            Numeric.Require(this.text != "", "Goal examples must follow the program clauses");
+            Numeric.Require(this.hasDomain && this.records == recordExample, recordExample
+            ? "Record text examples require a record goal" : "Text examples require an integer list goal");
+            Numeric.Require(this.examples.Count < TaskGoalIntent.MaximumExamples, "Expected at most eight goal examples");
+            if (recordExample) {
+                Numeric.Require(head == "for records" && arrayStart >= 0, "Expected a JSON array after 'for records'");
+                string rows = raw.Substring(arrayStart, firstArrayEnd + 1 - arrayStart);
+                string tail = raw.Substring(firstArrayEnd + 1).Trim();
+                Numeric.Require(tail.StartsWith(","), "Expected ', expect' after the goal example rows");
+                tail = tail.Substring(1).Trim();
+                int groupsStart = tail.IndexOf("[");
+                Numeric.Require(groupsStart >= 0 && TaskGoalIntent.Normalize(tail.Substring(0, groupsStart)) == "expect",
+                "Expected ', expect' followed by a JSON group array");
+                this.examples.Add(TaskGoalExample.Record(rows, tail.Substring(groupsStart)));
+            } else {
+                this.examples.Add(TaskGoalExample.Parse(TaskGoalIntent.Normalize(raw)));
+            }
+            this.exampleSources.Add(source);
+            return;
+        }
+        Numeric.Require(this.examples.Count == 0, "Goal examples must be the last clauses");
+        string clause = arrayStart < 0 ? head : TaskGoalIntent.Normalize(raw);
+        if (this.Constraint(clause, source)) {
+            Numeric.Require(this.report || this.text != "", "Goal constraints must follow the program clauses");
+            this.hasConstraints = true;
+            return;
+        }
+        Numeric.Require(this.report || !this.hasConstraints, "Program clause after goal constraints");
+        if (this.text == "") {
+            clause = TaskGoalIntent.WithoutCourtesy(clause);
+            string recordHeader = "given the records,";
+            if (clause.StartsWith(recordHeader)) {
+                this.SetDomain(true, source);
+                clause = clause.Substring(recordHeader.Length).Trim();
+            } else if (clause.StartsWith(TaskGoalIntent.ListHeader)) {
+                this.SetDomain(false, source);
+                clause = clause.Substring(TaskGoalIntent.ListHeader.Length).Trim();
+            }
+            clause = TaskGoalIntent.WithoutRequestPrefix(clause);
+        }
+        if (clause.StartsWith(TaskGoalIntent.CountQuestion)) {
+            this.SetDomain(false, source);
+            clause = "count of " + clause.Substring(TaskGoalIntent.CountQuestion.Length);
+        }
+        string summarize = "summarize the records by ";
+        if (clause.StartsWith(summarize)) {
+            this.SetDomain(true, source);
+            clause = "for each " + clause.Substring(summarize.Length);
+        }
+        if (clause.StartsWith("for each ") || clause.StartsWith("group by ") || clause.StartsWith("keep records where ")
+        || clause.StartsWith("select records where ") || clause.StartsWith("only records where ") || clause.StartsWith("include only records where ")) {
+            this.SetDomain(true, source);
+        } else if (TaskGoalIntent.ListProgram(clause)) {
+            this.SetDomain(false, source);
+        }
+        Numeric.Require(clause != "", "Missing program clause after goal input declaration");
+        if (this.text != "") { this.text = this.text + "; "; }
+        this.text = this.text + clause;
+        this.programSources.Add(source);
+        this.programEnds.Add(this.text.Length);
+    }
+
+    private bool Constraint(string clause, TaskGoalSource source) {
+        int type = TaskGoalIntent.Unspecified;
+        if (clause == "return an integer") { type = TaskGoalIntent.Integer; }
+        if (clause == "return a list of integers") { type = TaskGoalIntent.IntegerList; }
+        if (clause == "return grouped records") { type = TaskGoalIntent.Groups; }
+        if (type != TaskGoalIntent.Unspecified) {
+            TaskGoalIssue.Require(this.resultType == TaskGoalIntent.Unspecified || this.resultType == type, this.report,
+            "conflict", "output", "Conflicting goal result types", source, this.resultSource);
+            if (this.resultSource == null) { this.resultSource = source; }
+            this.resultSources.Add(source);
+            this.resultType = type;
+            return true;
+        }
+        string prefix = "use at most ";
+        if (!clause.StartsWith(prefix)) { return false; }
+        int end = clause.IndexOf(" ", prefix.Length);
+        Numeric.Require(end > prefix.Length, "Expected a goal limit followed by its resource unit");
+        int value = TaskGoalIntent.Limit(clause.Substring(prefix.Length, end - prefix.Length));
+        string resource = clause.Substring(end + 1);
+        if (resource == "hash entries" || resource == "hash entry") {
+            TaskGoalIssue.Require(this.maxHashEntries < 0 || this.maxHashEntries == value, this.report,
+            "conflict", "maxHashEntries", "Conflicting goal hash-entry limits", source, this.hashSource);
+            if (this.hashSource == null) { this.hashSource = source; }
+            this.hashSources.Add(source);
+            this.maxHashEntries = value;
+        } else {
+            Numeric.Require(resource == "key comparisons" || resource == "key comparison", "Unknown goal resource unit");
+            TaskGoalIssue.Require(this.maxScanComparisons < 0 || this.maxScanComparisons == value, this.report,
+            "conflict", "maxScanComparisons", "Conflicting goal key-comparison limits", source, this.scanSource);
+            if (this.scanSource == null) { this.scanSource = source; }
+            this.scanSources.Add(source);
+            this.maxScanComparisons = value;
+        }
+        return true;
+    }
+
+    private static int Limit(string text) {
+        int result = 0;
+        for (int i = 0; i < text.Length; i = i + 1) {
+            int digit = (text[i] & 255) - '0';
+            Numeric.Require(digit >= 0 && digit <= 9 && result <= (2147483647 - digit) / 10,
+            "Goal resource limit must be a nonnegative 32-bit integer");
+            result = result * 10 + digit;
+        }
+        return result;
+    }
+}

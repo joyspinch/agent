@@ -1,0 +1,17 @@
+using System.Collections.Generic;
+using Growth.Training;
+
+namespace Growth.Application;
+
+public class FeatureSelectionReport {
+    public List<FeatureSelectionEvidence> operations;
+    public int observedSamples;
+    public int fitSamples;
+    public int selectionSamples;
+    public int candidateFitObservations;
+    public int solveCount;
+    public int selectionPredictions;
+    public int refitPointInsertions;
+    public int trainerStateNumericPayloadBound;
+    public int solveTemporaryNumericPayloadBound;
+}

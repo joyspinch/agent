@@ -1,0 +1,339 @@
+using System;
+using System.IO;
+using System.Json;
+using Growth.Core;
+using Growth.Models;
+using Growth.Application;
+using Growth.Evaluation;
+
+namespace Growth.Infrastructure;
+
+public class ProgramLearningFile {
+    private static void Fields(JsonValue value, string allowed, int count) {
+        Numeric.Require(value.IsObject() && value.Count() == count, "Invalid program learning object shape");
+        for (int i = 0; i < value.Count(); i = i + 1) {
+            string key = value.KeyAt(i);
+            Numeric.Require(key.IndexOf("|") < 0 && allowed.IndexOf("|" + key + "|") >= 0, "Unknown program learning field: " + key);
+            for (int j = 0; j < i; j = j + 1) {
+                Numeric.Require(key != value.KeyAt(j), "Duplicate program learning field: " + key);
+            }
+        }
+    }
+
+    private static string Text(JsonValue value, string key) {
+        JsonValue field = JsonFields.Field(value, key);
+        Numeric.Require(field.IsString(), "Expected string: " + key);
+        return field.AsString("");
+    }
+
+    private static int IntegerItem(JsonValue value, int minimum, int maximum) {
+        Numeric.Require(value != null && value.IsNumber(), "Expected integer array item");
+        double number = value.AsDouble(0.0);
+        Numeric.Require(number >= minimum && number <= maximum, "Integer array item out of range");
+        int result = (int)number;
+        Numeric.Require((double)result == number, "Expected integer array item");
+        return result;
+    }
+
+    public static ProgramLearningPlan LoadPlan(string path) {
+        JsonValue root = JsonValue.Parse(File.ReadAllText(path));
+        ProgramLearningFile.Fields(root, "|schemaVersion|host|port|path|model|timeoutMs|apiKeyEnvironment|curriculumPath|seeds|epochs|learningRate|", 11);
+        Numeric.Require(JsonFields.Integer(root, "schemaVersion", 1, 1) == 1, "Unsupported program learning config schema");
+        ProgramLearningPlan plan = new ProgramLearningPlan();
+        plan.host = ProgramLearningFile.Text(root, "host");
+        plan.port = JsonFields.Integer(root, "port", 1, 65535);
+        plan.path = ProgramLearningFile.Text(root, "path");
+        plan.model = ProgramLearningFile.Text(root, "model");
+        plan.timeoutMs = JsonFields.Integer(root, "timeoutMs", 1, 2147483647);
+        plan.apiKeyEnvironment = ProgramLearningFile.Text(root, "apiKeyEnvironment");
+        plan.curriculumPath = ProgramLearningFile.Text(root, "curriculumPath");
+        JsonValue seeds = JsonFields.Array(root, "seeds", 3);
+        plan.seeds = new int[3];
+        for (int i = 0; i < plan.seeds.Length; i = i + 1) {
+            plan.seeds[i] = ProgramLearningFile.IntegerItem(seeds.At(i), 1, 2147483647);
+        }
+        plan.epochs = JsonFields.Integer(root, "epochs", 80, 80);
+        plan.learningRate = JsonFields.Number(root, "learningRate");
+        plan.Validate();
+        return plan;
+    }
+
+    private static ProgramValue ReadValue(JsonValue value) {
+        Numeric.Require(value.IsObject(), "Program value must be an object");
+        int type = JsonFields.Integer(value, "type", 0, 1);
+        if (type == 0) {
+            ProgramLearningFile.Fields(value, "|type|scalar|", 2);
+            return ProgramValue.Integer(JsonFields.Integer(value, "scalar", -1000000, 1000000));
+        }
+        ProgramLearningFile.Fields(value, "|type|items|", 2);
+        JsonValue items = JsonFields.Field(value, "items");
+        Numeric.Require(items.IsArray() && items.Count() <= 64, "Program list must contain at most 64 integers");
+        int[] result = new int[items.Count()];
+        for (int i = 0; i < result.Length; i = i + 1) {
+            result[i] = ProgramLearningFile.IntegerItem(items.At(i), -1000000, 1000000);
+        }
+        return ProgramValue.Sequence(result);
+    }
+
+    private static JsonValue ValueJson(ProgramValue value) {
+        value.Validate();
+        JsonValue result = JsonValue.NewObject();
+        result.PutInt("type", value.type);
+        if (value.type == 0) { result.PutInt("scalar", value.scalar); }
+        else { result.Put("items", ProgramLearningFile.Integers(value.items)); }
+        return result;
+    }
+
+    private static JsonValue Integers(int[] values) {
+        Numeric.Require(values != null, "Missing integer array");
+        JsonValue result = JsonValue.NewArray();
+        for (int i = 0; i < values.Length; i = i + 1) { result.AppendInt(values[i]); }
+        return result;
+    }
+
+    private static bool Equal(ProgramValue left, ProgramValue right) {
+        if (left.type != right.type) { return false; }
+        if (left.type == 0) { return left.scalar == right.scalar; }
+        if (left.items.Length != right.items.Length) { return false; }
+        for (int i = 0; i < left.items.Length; i = i + 1) {
+            if (left.items[i] != right.items[i]) { return false; }
+        }
+        return true;
+    }
+
+    private static bool NumberLeak(string text, string token) {
+        int start = 0;
+        while (start < text.Length) {
+            int index = text.IndexOf(token, start);
+            if (index < 0) { return false; }
+            int stop = index + token.Length;
+            bool boundary = index == 0;
+            if (!boundary) {
+                int before = text[index - 1] & 255;
+                boundary = !((before >= 97 && before <= 122) || (before >= 48 && before <= 57));
+            }
+            if (boundary) {
+                int at = stop;
+                while (at < text.Length) {
+                    int c = text[at] & 255;
+                    if (c == 32 || c == 9 || c == 10 || c == 13 || c == 35 || c == 58 || c == 61 || c == 45 || c == 95 || c == 40 || c == 91) { at = at + 1; }
+                    else { break; }
+                }
+                if (at < text.Length && (text[at] & 255) >= 48 && (text[at] & 255) <= 57) { return true; }
+            }
+            start = stop;
+        }
+        return false;
+    }
+
+    public static void ValidateCourse(ProgramLesson[] lessons) {
+        Numeric.Require(lessons != null && lessons.Length == 45, "Course must contain exactly 45 lessons");
+        int[] counts = new int[15];
+        for (int i = 0; i < lessons.Length; i = i + 1) {
+            ProgramLesson lesson = lessons[i];
+            Numeric.Require(lesson != null && lesson.action >= 0 && lesson.action <= 14, "Invalid lesson action");
+            Numeric.Require(lesson.text != null && lesson.text.Trim().Length > 0 && lesson.text.Length <= 512, "Lesson text must contain 1..512 bytes");
+            string lower = lesson.text.ToLower();
+            Numeric.Require(!ProgramLearningFile.NumberLeak(lower, "action") && !ProgramLearningFile.NumberLeak(lower, "operation"), "Lesson text leaks an action or operation number");
+            for (int j = 0; j < i; j = j + 1) {
+                Numeric.Require(lesson.text != lessons[j].text, "Lesson texts must be distinct");
+            }
+            Numeric.Require(lesson.input != null && lesson.expected != null, "Missing lesson value");
+            lesson.input.Validate();
+            lesson.expected.Validate();
+            bool binary = lesson.action >= 3 && lesson.action <= 7;
+            if (binary) {
+                Numeric.Require(lesson.other != null, "Binary lesson requires other");
+                lesson.other.Validate();
+            } else { Numeric.Require(lesson.other == null, "Unary lesson requires other=null"); }
+            ProgramValue expected = ProgramOperations.Apply(lesson.action, lesson.input, lesson.other);
+            Numeric.Require(ProgramLearningFile.Equal(expected, lesson.expected), "Lesson expected value contradicts the operation");
+            counts[lesson.action] = counts[lesson.action] + 1;
+        }
+        for (int action = 0; action < counts.Length; action = action + 1) {
+            Numeric.Require(counts[action] == 3, "Each action must have exactly three lessons");
+        }
+    }
+
+    public static ProgramLesson[] ParseCourse(string json) {
+        JsonValue root = JsonValue.Parse(json);
+        ProgramLearningFile.Fields(root, "|schemaVersion|lessons|", 2);
+        Numeric.Require(JsonFields.Integer(root, "schemaVersion", 1, 1) == 1, "Unsupported course schema");
+        JsonValue values = JsonFields.Array(root, "lessons", 45);
+        ProgramLesson[] lessons = new ProgramLesson[45];
+        for (int i = 0; i < lessons.Length; i = i + 1) {
+            JsonValue row = values.At(i);
+            Numeric.Require(row != null, "Missing lesson");
+            ProgramLearningFile.Fields(row, "|action|text|input|other|expected|", 5);
+            int action = JsonFields.Integer(row, "action", 0, 14);
+            ProgramValue input = ProgramLearningFile.ReadValue(JsonFields.Field(row, "input"));
+            JsonValue otherJson = JsonFields.Field(row, "other");
+            ProgramValue other = null;
+            if (!otherJson.IsNull()) { other = ProgramLearningFile.ReadValue(otherJson); }
+            ProgramValue expected = ProgramLearningFile.ReadValue(JsonFields.Field(row, "expected"));
+            lessons[i] = new ProgramLesson(action, ProgramLearningFile.Text(row, "text"), input, other, expected);
+        }
+        ProgramLearningFile.ValidateCourse(lessons);
+        return lessons;
+    }
+
+    public static ProgramLesson[] LoadCourse(string path) {
+        return ProgramLearningFile.ParseCourse(File.ReadAllText(path));
+    }
+
+    public static void SaveCourse(string path, ProgramLesson[] lessons) {
+        ProgramLearningFile.ValidateCourse(lessons);
+        JsonValue root = JsonValue.NewObject();
+        root.PutInt("schemaVersion", 1);
+        JsonValue rows = JsonValue.NewArray();
+        for (int i = 0; i < lessons.Length; i = i + 1) {
+            ProgramLesson lesson = lessons[i];
+            JsonValue row = JsonValue.NewObject();
+            row.PutInt("action", lesson.action);
+            row.PutStr("text", lesson.text);
+            row.Put("input", ProgramLearningFile.ValueJson(lesson.input));
+            row.Put("other", lesson.other == null ? JsonValue.NewNull() : ProgramLearningFile.ValueJson(lesson.other));
+            row.Put("expected", ProgramLearningFile.ValueJson(lesson.expected));
+            rows.Append(row);
+        }
+        root.Put("lessons", rows);
+        ProgramLearningFile.WriteNew(path, root.ToJson());
+    }
+
+    private static void CheckWeights(double[] weights) {
+        Numeric.Require(weights != null && weights.Length == 3855, "Student checkpoint parameter count must be 3855");
+        for (int i = 0; i < weights.Length; i = i + 1) {
+            double value = weights[i];
+            Numeric.Require(value == value && value - value == 0.0, "Non-finite student weight");
+        }
+    }
+
+    public static ProgramStudent LoadStudent(string path) {
+        JsonValue root = JsonValue.Parse(File.ReadAllText(path));
+        ProgramLearningFile.Fields(root, "|schemaVersion|architecture|featureVersion|parameterCount|weights|trainingResumeSupported|", 6);
+        Numeric.Require(JsonFields.Integer(root, "schemaVersion", 1, 1) == 1, "Unsupported student checkpoint schema");
+        Numeric.Require(ProgramLearningFile.Text(root, "architecture") == "local-structure-student-v1", "Unsupported student architecture");
+        Numeric.Require(JsonFields.Integer(root, "featureVersion", 1, 1) == 1, "Unsupported student feature version");
+        Numeric.Require(JsonFields.Integer(root, "parameterCount", 3855, 3855) == 3855, "Student parameter count mismatch");
+        JsonValue resume = JsonFields.Field(root, "trainingResumeSupported");
+        Numeric.Require(resume.IsBool() && !resume.AsBool(true), "Student checkpoint is inference-only");
+        JsonValue values = JsonFields.Array(root, "weights", 3855);
+        double[] weights = new double[3855];
+        for (int i = 0; i < weights.Length; i = i + 1) {
+            JsonValue value = values.At(i);
+            Numeric.Require(value != null && value.IsNumber(), "Expected numeric student weight");
+            weights[i] = value.AsDouble(0.0);
+        }
+        ProgramLearningFile.CheckWeights(weights);
+        ProgramStudent model = new ProgramStudent();
+        model.Restore(weights);
+        return model;
+    }
+
+    public static void SaveStudent(string path, ProgramStudent model) {
+        Numeric.Require(model != null, "Missing student model");
+        double[] weights = model.Snapshot();
+        ProgramLearningFile.CheckWeights(weights);
+        JsonValue root = JsonValue.NewObject();
+        root.PutInt("schemaVersion", 1);
+        root.PutStr("architecture", "local-structure-student-v1");
+        root.PutInt("featureVersion", 1);
+        root.PutInt("parameterCount", 3855);
+        root.Put("weights", JsonValue.NewDoubleArray(weights));
+        root.PutBool("trainingResumeSupported", false);
+        ProgramLearningFile.WriteNew(path, root.ToJson());
+    }
+
+    public static ProgramGraph LoadGraph(string path) {
+        JsonValue root = JsonValue.Parse(File.ReadAllText(path));
+        ProgramLearningFile.Fields(root, "|schemaVersion|nodes|", 2);
+        Numeric.Require(JsonFields.Integer(root, "schemaVersion", 1, 1) == 1, "Unsupported program graph schema");
+        JsonValue rows = JsonFields.Field(root, "nodes");
+        Numeric.Require(rows.IsArray() && rows.Count() >= 1 && rows.Count() <= 64, "Program graph requires 1..64 nodes");
+        ProgramNode[] nodes = new ProgramNode[rows.Count()];
+        for (int i = 0; i < nodes.Length; i = i + 1) {
+            JsonValue row = rows.At(i);
+            Numeric.Require(row != null, "Missing graph node");
+            ProgramLearningFile.Fields(row, "|kind|type|left|right|constant|text|", 6);
+            nodes[i] = new ProgramNode(JsonFields.Integer(row, "kind", 0, 4), JsonFields.Integer(row, "type", 0, 1),
+            JsonFields.Integer(row, "left", -1, i - 1), JsonFields.Integer(row, "right", -1, i - 1),
+            JsonFields.Integer(row, "constant", -1000000, 1000000), ProgramLearningFile.Text(row, "text"));
+        }
+        ProgramGraph graph = new ProgramGraph(nodes);
+        graph.Validate();
+        return graph;
+    }
+
+    private static JsonValue EvaluationJson(ProgramEvaluationResult result) {
+        Numeric.Require(result != null && result.tasks != null, "Missing program evaluation result");
+        JsonValue root = JsonValue.NewObject();
+        root.PutInt("atomicTasks", result.atomicTasks);
+        root.PutInt("atomicCorrect", result.atomicCorrect);
+        root.PutInt("compositeTasks", result.compositeTasks);
+        root.PutInt("compositeCorrect", result.compositeCorrect);
+        root.PutInt("behaviorCases", result.behaviorCases);
+        root.PutInt("behaviorPassed", result.behaviorPassed);
+        JsonValue tasks = JsonValue.NewArray();
+        for (int i = 0; i < result.tasks.Count; i = i + 1) {
+            ProgramTaskEvaluation task = result.tasks[i];
+            JsonValue row = JsonValue.NewObject();
+            row.PutStr("id", task.id);
+            row.Put("actions", ProgramLearningFile.Integers(task.actions));
+            row.Put("expectedActions", ProgramLearningFile.Integers(task.expectedActions));
+            row.PutBool("structureCorrect", task.structureCorrect);
+            row.PutInt("cases", task.cases);
+            row.PutInt("passed", task.passed);
+            row.PutStr("source", task.source);
+            tasks.Append(row);
+        }
+        root.Put("tasks", tasks);
+        return root;
+    }
+
+    public static void SaveReport(string path, ProgramLearningResult result) {
+        Numeric.Require(result != null && result.runs != null, "Missing program learning result");
+        JsonValue root = JsonValue.NewObject();
+        root.PutInt("schemaVersion", 1);
+        root.PutStr("experiment", "local-structure-program-learning-v1");
+        root.PutStr("checkpointScope", "inference-only");
+        root.PutBool("trainingResumeSupported", false);
+        root.PutInt("primitiveDescriptionOverlap", result.primitiveDescriptionOverlap);
+        root.Put("baseline", ProgramLearningFile.EvaluationJson(result.baseline));
+        JsonValue runs = JsonValue.NewArray();
+        for (int i = 0; i < result.runs.Count; i = i + 1) {
+            ProgramLearningRunResult run = result.runs[i];
+            Numeric.Require(Numeric.IsFinite(run.initialLoss) && Numeric.IsFinite(run.finalLoss), "Non-finite program learning loss");
+            JsonValue row = JsonValue.NewObject();
+            row.PutStr("id", run.id);
+            row.PutInt("seed", run.seed);
+            row.PutInt("updates", run.updates);
+            row.PutDouble("initialLoss", run.initialLoss);
+            row.PutDouble("finalLoss", run.finalLoss);
+            row.Put("evaluation", ProgramLearningFile.EvaluationJson(run.evaluation));
+            runs.Append(row);
+        }
+        root.Put("runs", runs);
+        ProgramLearningFile.WriteNew(path, root.ToJson());
+    }
+
+    public static void SaveGenerated(string path, StructuredProgram program) {
+        Numeric.Require(program != null, "Missing generated program");
+        JsonValue root = JsonValue.NewObject();
+        root.PutInt("schemaVersion", 1);
+        root.PutStr("architecture", "structured-program-v1");
+        root.Put("actions", ProgramLearningFile.Integers(program.ActionSnapshot()));
+        root.PutStr("source", program.PythonSource("solve"));
+        ProgramLearningFile.WriteNew(path, root.ToJson());
+    }
+
+    public static void AssertNewFile(string path) {
+        string full = Path.GetFullPath(path);
+        Numeric.Require(Directory.Exists(Path.GetDirectoryName(full)), "Output directory must already exist");
+        Numeric.Require(!File.Exists(full) && !Directory.Exists(full), "Refusing to replace existing artifact: " + path);
+    }
+
+    public static void WriteNew(string path, string content) {
+        ProgramLearningFile.AssertNewFile(path);
+        File.WriteAllText(path, content);
+    }
+}

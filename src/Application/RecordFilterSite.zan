@@ -1,0 +1,49 @@
+using Growth.Core;
+
+namespace Growth.Application;
+
+internal class RecordFilterSite {
+    public readonly int start;
+    public readonly int end;
+    public readonly RecordFilter filter;
+    private readonly int[] parameters;
+
+    public RecordFilterSite(int start, int end, RecordFilter filter, int[] parameters) {
+        this.start = start;
+        this.end = end;
+        this.filter = filter;
+        this.parameters = parameters;
+    }
+
+    public RecordFilter BindRoles(int[] roles) {
+        if (roles.Length != this.parameters.Length) { return null; }
+        int[] order = new int[roles.Length];
+        int[] types = new int[roles.Length];
+        for (int i = 0; i < roles.Length; i = i + 1) {
+            int role = 0;
+            while (role < roles.Length && roles[role] != this.parameters[i]) { role = role + 1; }
+            if (role == roles.Length) { return null; }
+            order[i] = role;
+            types[role] = this.filter.types[i];
+        }
+        return new RecordFilter(types, RecordFilterSite.Map(this.filter.code, order));
+    }
+
+    public int[] Rebind(RecordFilter learned, int[] learnedOrder, int[] currentOrder) {
+        int[] slots = new int[learnedOrder.Length];
+        for (int i = 0; i < slots.Length; i = i + 1) {
+            slots[learnedOrder[i]] = this.parameters[currentOrder[i]];
+        }
+        return RecordFilterSite.Map(learned.code, slots);
+    }
+
+    private static int[] Map(int[] original, int[] slots) {
+        int[] code = new int[original.Length];
+        for (int i = 0; i < code.Length; i = i + 1) {
+            int token = original[i];
+            code[i] = token >= RecordMethod.FirstSlot && token < RecordMethod.OperatorBase
+            ? RecordMethod.FirstSlot + slots[token - RecordMethod.FirstSlot] : token;
+        }
+        return code;
+    }
+}

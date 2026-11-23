@@ -1,0 +1,124 @@
+using System;
+using System.Collections.Generic;
+using Growth.Core;
+using Growth.Models;
+using Growth.Tasks;
+using Growth.Training;
+using Growth.Evaluation;
+
+namespace Growth.Application;
+
+public class KnowledgeRevisionExperiment {
+    private ExperimentConfig config;
+    private IArtifactStore artifacts;
+
+    public KnowledgeRevisionExperiment(ExperimentConfig config, IArtifactStore artifacts) {
+        config.Validate();
+        Numeric.Require(config.knowledgeRevision != null, "Missing knowledgeRevision configuration");
+        this.config = config;
+        this.artifacts = artifacts;
+    }
+
+    private static void CheckOtherOperations(GuardedTransition model, int operation,
+    int[] statuses, int[] features, double[] coefficients) {
+        for (int other = 0; other < TransitionSpace.OperationCount; other = other + 1) {
+            if (other == operation) { continue; }
+            Numeric.Require(model.Status(other) == statuses[other] && model.Feature(other) == features[other],
+            "Knowledge revision changed another operation state");
+            for (int i = 0; i < 3; i = i + 1) {
+                Numeric.Require(BitConverter.DoubleToInt64Bits(model.Coefficient(other, i))
+                == BitConverter.DoubleToInt64Bits(coefficients[other * 3 + i]),
+                "Knowledge revision changed another operation coefficient");
+            }
+        }
+    }
+
+    private SelectiveModelMeasurement Measure(KnowledgeRevisionTrainer trainer, RuleWorld world) {
+        GuardedTransition model = trainer.Model();
+        int[] statuses = model.StatusSnapshot();
+        int[] features = model.FeatureSnapshot();
+        double[] coefficients = model.Snapshot();
+        GuardedTransition stored = trainer.StoredModel();
+        int[] storedStatuses = stored.StatusSnapshot();
+        int[] storedFeatures = stored.FeatureSnapshot();
+        double[] storedCoefficients = stored.Snapshot();
+        SelectiveModelMeasurement result = new SelectiveModelMeasurement();
+        result.mode = "knowledge-revision";
+        SelectiveEvaluation evaluator = new SelectiveEvaluation(world, this.config.evaluation);
+        result.evaluation = evaluator.Run(model, false);
+        KnowledgeRevisionExperiment.CheckOtherOperations(model, -1, statuses, features, coefficients);
+        KnowledgeRevisionExperiment.CheckOtherOperations(stored, -1, storedStatuses, storedFeatures, storedCoefficients);
+        return result;
+    }
+
+    private KnowledgeRevisionRunResult RunOne(int seed, bool reverse, string directory) {
+        KnowledgeRevisionTrainer trainer = new KnowledgeRevisionTrainer(this.config.task.trainingGridSize,
+        this.config.expansionMaximumMse, this.config.expansionMaximumAbsoluteError);
+        Random random = Random.Seeded(seed + 3000);
+        KnowledgeRevisionRunResult result = new KnowledgeRevisionRunResult();
+        result.seed = seed;
+        result.order = reverse ? "reverse" : "forward";
+        result.id = "s" + seed.ToString() + "-" + result.order;
+        result.rounds = new List<KnowledgeRevisionRoundResult>();
+        for (int round = 0; round <= this.config.knowledgeRevision.revisions.Length; round = round + 1) {
+            TaskDefinition task = round == 0 ? this.config.task : this.config.knowledgeRevision.revisions[round - 1];
+            RuleWorld world = new RuleWorld(task);
+            world.CheckDisjointGrids();
+            KnowledgeRevisionRoundResult next = new KnowledgeRevisionRoundResult();
+            next.round = round;
+            next.name = round == 0 ? "initial" : this.config.knowledgeRevision.names[round - 1];
+            next.decisions = new List<KnowledgeRevisionDecision>();
+            for (int stage = 0; stage < TransitionSpace.OperationCount; stage = stage + 1) {
+                int operation = reverse ? TransitionSpace.OperationCount - 1 - stage : stage;
+                GuardedTransition serving = trainer.Model();
+                GuardedTransition stored = trainer.StoredModel();
+                int[] statuses = serving.StatusSnapshot();
+                int[] features = serving.FeatureSnapshot();
+                double[] coefficients = serving.Snapshot();
+                int[] storedStatuses = stored.StatusSnapshot();
+                int[] storedFeatures = stored.FeatureSnapshot();
+                double[] storedCoefficients = stored.Snapshot();
+                int[] indices = new int[task.trainingGridSize];
+                for (int i = 0; i < indices.Length; i = i + 1) { indices[i] = i; }
+                for (int i = indices.Length - 1; i > 0; i = i - 1) {
+                    int selected = random.NextBelow(i + 1);
+                    int previous = indices[i];
+                    indices[i] = indices[selected];
+                    indices[selected] = previous;
+                }
+                trainer.Begin(operation);
+                for (int i = 0; i < indices.Length; i = i + 1) {
+                    trainer.Observe(world.Query(operation, indices[i]));
+                }
+                next.decisions.Add(trainer.Finish());
+                KnowledgeRevisionExperiment.CheckOtherOperations(serving, operation, statuses, features, coefficients);
+                KnowledgeRevisionExperiment.CheckOtherOperations(stored, operation, storedStatuses, storedFeatures, storedCoefficients);
+            }
+            next.evidenceCount = trainer.Evidence().Count;
+            next.maximumEvidenceCount = trainer.MaxEvidenceCount();
+            Numeric.Require(next.evidenceCount <= next.maximumEvidenceCount, "Knowledge revision evidence exceeded capacity");
+            next.measurement = this.Measure(trainer, world);
+            next.oracleQueries = world.Queries();
+            Numeric.Require(next.oracleQueries == TransitionSpace.OperationCount * task.trainingGridSize,
+            "Knowledge revision label budget mismatch");
+            result.oracleQueries = result.oracleQueries + next.oracleQueries;
+            result.rounds.Add(next);
+        }
+        this.artifacts.SaveExpansionCheckpoint(directory + "/" + result.id + "-serving.json", trainer.Model());
+        this.artifacts.SaveExpansionCheckpoint(directory + "/" + result.id + "-stored.json", trainer.StoredModel());
+        return result;
+    }
+
+    public KnowledgeRevisionResult Run(string directory) {
+        this.artifacts.Prepare(directory);
+        KnowledgeRevisionResult result = new KnowledgeRevisionResult();
+        result.trainingGridSize = this.config.task.trainingGridSize;
+        result.runs = new List<KnowledgeRevisionRunResult>();
+        for (int i = 0; i < this.config.seeds.Length; i = i + 1) {
+            result.runs.Add(this.RunOne(this.config.seeds[i], false, directory));
+            result.runs.Add(this.RunOne(this.config.seeds[i], true, directory));
+        }
+        this.artifacts.SaveKnowledgeRevision(directory + "/results.json", result);
+        return result;
+    }
+}

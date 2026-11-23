@@ -1,0 +1,121 @@
+using System;
+
+namespace Growth.Core;
+
+public class GrammarRule {
+    public string pattern;
+    public int action;
+    public int type;
+    public int[] slots;
+    public int left;
+    public int right;
+    private RequirementMethodTerm method;
+
+    public GrammarRule(string pattern, int action, int type, int[] slots, int left, int right) {
+        this.SetPattern(pattern, type, slots);
+        this.action = action;
+        this.left = left;
+        this.right = right;
+        this.Validate();
+    }
+
+    public GrammarRule(string pattern, int type, int[] slots, RequirementMethodTerm method) {
+        Numeric.Require(method != null, "Missing grammar method");
+        this.SetPattern(pattern, type, slots);
+        this.action = -5;
+        this.left = -1;
+        this.right = -1;
+        this.method = method;
+        this.Validate();
+    }
+
+    private void SetPattern(string pattern, int type, int[] slots) {
+        Numeric.Require(slots != null, "Missing grammar slot types");
+        this.pattern = RequirementTokens.Normalize(pattern);
+        this.type = type;
+        this.slots = new int[slots.Length];
+        for (int i = 0; i < slots.Length; i = i + 1) { this.slots[i] = slots[i]; }
+    }
+
+    public RequirementMethodTerm Method() { return this.method; }
+
+    public RequirementExpression Bind(RequirementExpression first, RequirementExpression second) {
+        if (this.method != null) { return this.method.Bind(first, second); }
+        if (this.action >= -3 && this.action <= -1) { return RequirementExpression.Leaf(this.action); }
+        RequirementExpression left = this.left == 0 ? first : second;
+        RequirementExpression right = null;
+        if (this.right >= 0) { right = this.right == 0 ? first : second; }
+        return RequirementExpression.Apply(this.action, left, right);
+    }
+
+    public static void ValidatePattern(string pattern, int type, int[] slots) {
+        Numeric.Require(pattern != null && slots != null, "Missing grammar pattern data");
+        Numeric.Require(pattern == RequirementTokens.Normalize(pattern), "Grammar pattern must be normalized");
+        Numeric.Require(type == 0 || type == 1, "Invalid grammar output type");
+        Numeric.Require(slots.Length <= 2, "Grammar has at most two slots");
+        string[] words = RequirementTokens.Split(pattern);
+        Numeric.Require(words.Length <= 24, "Grammar pattern exceeds 24 tokens");
+        int nextSlot = 0;
+        int literals = 0;
+        for (int i = 0; i < words.Length; i = i + 1) {
+            if (words[i] == "{0}" || words[i] == "{1}") {
+                int slot = words[i] == "{0}" ? 0 : 1;
+                Numeric.Require(slot == nextSlot && slot < slots.Length, "Grammar slots must occur once in order");
+                nextSlot = nextSlot + 1;
+            } else { literals = literals + 1; }
+        }
+        Numeric.Require(nextSlot == slots.Length && literals > 0, "Grammar requires all slots and a literal");
+        for (int i = 0; i < slots.Length; i = i + 1) {
+            Numeric.Require(slots[i] == 0 || slots[i] == 1, "Invalid grammar slot type");
+        }
+    }
+
+    public void Validate() {
+        GrammarRule.ValidatePattern(this.pattern, this.type, this.slots);
+        if (this.method != null) {
+            Numeric.Require(this.action == -5 && this.left == -1 && this.right == -1, "Invalid method rule binding fields");
+            this.method.ValidateSignature(this.slots, this.type);
+            return;
+        }
+        Numeric.Require(this.action >= -4 && this.action < 15, "Invalid grammar action");
+        if (this.action >= -3 && this.action <= -1) {
+            Numeric.Require(this.slots.Length == 0 && this.left == -1 && this.right == -1, "Leaf grammar cannot bind slots");
+            Numeric.Require(this.type == (this.action == -3 ? 1 : 0), "Leaf grammar output type mismatch");
+            return;
+        }
+        Numeric.Require(this.left >= 0 && this.left < this.slots.Length, "Invalid grammar left binding");
+        if (this.action == -4) {
+            Numeric.Require(this.slots.Length == 1 && this.left == 0 && this.right == -1
+            && this.slots[0] == this.type, "Invalid identity grammar");
+            return;
+        }
+        int bank = ProgramOperations.Bank(this.action);
+        if (bank == 1) {
+            Numeric.Require(this.slots.Length == 2 && this.right >= 0 && this.right < 2
+            && this.left != this.right, "Binary grammar must bind both slots once");
+            Numeric.Require(this.slots[0] == 0 && this.slots[1] == 0 && this.type == 0, "Binary grammar type mismatch");
+        } else {
+            Numeric.Require(this.slots.Length == 1 && this.left == 0 && this.right == -1, "Unary grammar must bind one slot");
+            int inputType = bank == 0 ? 0 : 1;
+            int outputType = bank == 2 ? 1 : 0;
+            Numeric.Require(this.slots[0] == inputType && this.type == outputType, "Unary grammar type mismatch");
+        }
+    }
+
+    public GrammarRule Copy() {
+        if (this.method != null) { return new GrammarRule(this.pattern, this.type, this.slots, this.method); }
+        return new GrammarRule(this.pattern, this.action, this.type, this.slots, this.left, this.right);
+    }
+
+    public string Signature() {
+        string result = this.pattern + "|" + Convert.ToString(this.action) + "|" + Convert.ToString(this.type)
+        + "|" + Convert.ToString(this.left) + "|" + Convert.ToString(this.right);
+        for (int i = 0; i < this.slots.Length; i = i + 1) { result = result + "|" + Convert.ToString(this.slots[i]); }
+        if (this.method != null) {
+            int[] body = this.method.Body();
+            result = result + "|body";
+            for (int i = 0; i < body.Length; i = i + 1) { result = result + "|" + Convert.ToString(body[i]); }
+        }
+        return result;
+    }
+}

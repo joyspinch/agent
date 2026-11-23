@@ -1,0 +1,70 @@
+using System.Collections.Generic;
+using Growth.Core;
+
+namespace Growth.Models;
+
+public class TaskGoalExample {
+    public const string Prefix = "for input ";
+    public int[] values;
+    public int scalar;
+    public int[] items;
+    public string rows;
+    public string groups;
+
+    internal static TaskGoalExample Record(string rows, string groups) {
+        TaskGoalExample example = new TaskGoalExample();
+        example.rows = rows;
+        example.groups = groups;
+        return example;
+    }
+
+    internal static TaskGoalExample Parse(string clause) {
+        Numeric.Require(clause.StartsWith(TaskGoalExample.Prefix), "Expected an integer list after 'for input'");
+        int end = clause.IndexOf("]", TaskGoalExample.Prefix.Length);
+        Numeric.Require(end >= 0, "Expected an integer list after 'for input'");
+        string tail = clause.Substring(end + 1).Trim();
+        Numeric.Require(tail.StartsWith(","), "Expected ', expect' after the goal example input");
+        tail = tail.Substring(1).Trim();
+        string expect = "expect ";
+        Numeric.Require(tail.StartsWith(expect), "Expected ', expect' after the goal example input");
+        string output = tail.Substring(expect.Length);
+
+        TaskGoalExample example = new TaskGoalExample();
+        example.values = TaskGoalExample.Integers(clause.Substring(TaskGoalExample.Prefix.Length,
+        end + 1 - TaskGoalExample.Prefix.Length), ListPlan.MinimumValue, ListPlan.MaximumValue);
+        int limit = ProgramValue.IntegerLimit;
+        if (output.StartsWith("[")) { example.items = TaskGoalExample.Integers(output, -limit, limit); }
+        else { example.scalar = TaskGoalExample.Integer(output, -limit, limit); }
+        return example;
+    }
+
+    private static int[] Integers(string text, int minimum, int maximum) {
+        Numeric.Require(text.StartsWith("[") && text.EndsWith("]"), "Expected a bracketed goal example list");
+        List<int> values = new List<int>();
+        int end = text.Length - 1;
+        if (text.Substring(1, end - 1).Trim() == "") { return values.ToArray(); }
+        int start = 1;
+        for (int i = start; i <= end; i = i + 1) {
+            if (i < end && text[i] != ',') { continue; }
+            Numeric.Require(values.Count < ListRequirement.MaximumItems, "Goal example list exceeds 2048 items");
+            values.Add(TaskGoalExample.Integer(text.Substring(start, i - start).Trim(), minimum, maximum));
+            start = i + 1;
+        }
+        return values.ToArray();
+    }
+
+    private static int Integer(string text, int minimum, int maximum) {
+        bool negative = text.StartsWith("-");
+        int start = negative ? 1 : 0;
+        Numeric.Require(text.Length > start, "Expected a decimal integer in goal example");
+        int value = 0;
+        int limit = negative ? -minimum : maximum;
+        for (int i = start; i < text.Length; i = i + 1) {
+            int digit = (text[i] & 255) - '0';
+            Numeric.Require(digit >= 0 && digit <= 9, "Expected a decimal integer in goal example");
+            Numeric.Require(value <= (limit - digit) / 10, "Goal example integer out of range");
+            value = value * 10 + digit;
+        }
+        return negative ? -value : value;
+    }
+}

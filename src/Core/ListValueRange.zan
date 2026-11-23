@@ -1,0 +1,17 @@
+namespace Growth.Core;
+
+public class ListValueRange {
+    private int minimum;
+    private int maximum;
+
+    public ListValueRange(int minimum, int maximum) {
+        Numeric.Require(minimum >= ListPlan.MinimumValue && minimum <= maximum && maximum <= ListPlan.MaximumValue,
+        "List value range must be ordered and within -1024..1023");
+        this.minimum = minimum;
+        this.maximum = maximum;
+    }
+
+    public int Minimum() { return this.minimum; }
+    public int Maximum() { return this.maximum; }
+    public bool Includes(int value) { return value >= this.minimum && value <= this.maximum; }
+}

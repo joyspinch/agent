@@ -1,0 +1,96 @@
+using System.Collections.Generic;
+using Growth.Core;
+
+namespace Growth.Tasks;
+
+public class ProgramTask {
+    public string id;
+    public ProgramGraph graph;
+    public int[] expectedActions;
+}
+
+public class ProgramTasks {
+    private static ProgramTask Make(string id, int[] actions, string[] texts, int[] left, int[] right) {
+        Numeric.Require(actions.Length == texts.Length && actions.Length == left.Length && actions.Length == right.Length,
+        "Invalid program task fixture");
+        ProgramNode[] nodes = new ProgramNode[actions.Length + 3];
+        int[] expected = new int[nodes.Length];
+        nodes[0] = new ProgramNode(0, 0, -1, -1, 0, "");
+        nodes[1] = new ProgramNode(1, 0, -1, -1, 0, "");
+        nodes[2] = new ProgramNode(2, 1, -1, -1, 0, "");
+        expected[0] = -1;
+        expected[1] = -1;
+        expected[2] = -1;
+        for (int i = 0; i < actions.Length; i = i + 1) {
+            int bank = ProgramOperations.Bank(actions[i]);
+            nodes[i + 3] = new ProgramNode(4, bank == 2 ? 1 : 0, left[i], right[i], 0, texts[i]);
+            expected[i + 3] = actions[i];
+        }
+        ProgramTask result = new ProgramTask();
+        result.id = id;
+        result.graph = new ProgramGraph(nodes);
+        result.expectedActions = expected;
+        return result;
+    }
+
+    public static List<ProgramTask> All() {
+        string[] first = new string[15];
+        string[] second = new string[15];
+        first[0] = "negate the integer"; second[0] = "reverse the sign of the number";
+        first[1] = "absolute value of the integer"; second[1] = "remove the sign from the number";
+        first[2] = "square the integer"; second[2] = "multiply the number by itself";
+        first[3] = "add the two integers"; second[3] = "compute the sum of both numbers";
+        first[4] = "subtract the second integer from the first"; second[4] = "first number minus second number";
+        first[5] = "multiply both integers"; second[5] = "compute the product of the two numbers";
+        first[6] = "minimum of the two integers"; second[6] = "choose the smaller number";
+        first[7] = "maximum of the two integers"; second[7] = "choose the larger number";
+        first[8] = "negate every list element"; second[8] = "reverse the sign of each item";
+        first[9] = "absolute value of every list element"; second[9] = "remove the sign from each item";
+        first[10] = "square every list element"; second[10] = "multiply each item by itself";
+        first[11] = "keep strictly positive list elements"; second[11] = "retain items greater than zero";
+        first[12] = "keep nonnegative list elements"; second[12] = "retain items greater than or equal to zero";
+        first[13] = "sum all list elements"; second[13] = "compute the total of the items";
+        first[14] = "count all list elements"; second[14] = "compute the length of the list";
+        List<ProgramTask> tasks = new List<ProgramTask>();
+        for (int action = 0; action < 15; action = action + 1) {
+            int bank = ProgramOperations.Bank(action);
+            for (int variation = 0; variation < 2; variation = variation + 1) {
+                int[] actions = new int[1]; actions[0] = action;
+                string[] texts = new string[1]; texts[0] = variation == 0 ? first[action] : second[action];
+                int[] left = new int[1]; left[0] = bank >= 2 ? 2 : 0;
+                int[] right = new int[1]; right[0] = bank == 1 ? 1 : -1;
+                tasks.Add(ProgramTasks.Make("atomic-" + action + "-" + variation, actions, texts, left, right));
+            }
+        }
+        // These compositions and their wording are fixed independently of the coach response.
+        tasks.Add(ProgramTasks.Make("compose-0", new int[] {3, 1}, new string[] {first[3], second[1]}, new int[] {0, 3}, new int[] {1, -1}));
+        tasks.Add(ProgramTasks.Make("compose-1", new int[] {4, 2}, new string[] {first[4], second[2]}, new int[] {0, 3}, new int[] {1, -1}));
+        tasks.Add(ProgramTasks.Make("compose-2", new int[] {1, 1, 7}, new string[] {first[1], second[1], second[7]}, new int[] {0, 1, 3}, new int[] {-1, -1, 4}));
+        tasks.Add(ProgramTasks.Make("compose-3", new int[] {11, 13}, new string[] {second[11], first[13]}, new int[] {2, 3}, new int[] {-1, -1}));
+        tasks.Add(ProgramTasks.Make("compose-4", new int[] {12, 14}, new string[] {first[12], second[14]}, new int[] {2, 3}, new int[] {-1, -1}));
+        tasks.Add(ProgramTasks.Make("compose-5", new int[] {10, 13}, new string[] {first[10], second[13]}, new int[] {2, 3}, new int[] {-1, -1}));
+        tasks.Add(ProgramTasks.Make("compose-6", new int[] {8, 11, 14}, new string[] {second[8], first[11], first[14]}, new int[] {2, 3, 4}, new int[] {-1, -1, -1}));
+        tasks.Add(ProgramTasks.Make("compose-7", new int[] {8, 9, 13}, new string[] {first[8], second[9], first[13]}, new int[] {2, 3, 4}, new int[] {-1, -1, -1}));
+        tasks.Add(ProgramTasks.Make("compose-8", new int[] {13, 3}, new string[] {second[13], second[3]}, new int[] {2, 3}, new int[] {-1, 0}));
+        tasks.Add(ProgramTasks.Make("compose-9", new int[] {13, 14, 7}, new string[] {first[13], first[14], first[7]}, new int[] {2, 2, 3}, new int[] {-1, -1, 4}));
+        tasks.Add(ProgramTasks.Make("compose-10", new int[] {10, 13, 2, 4, 1},
+        new string[] {second[10], first[13], first[2], second[4], first[1]}, new int[] {2, 3, 0, 4, 6}, new int[] {-1, -1, -1, 5, -1}));
+        tasks.Add(ProgramTasks.Make("compose-11", new int[] {2, 1, 6}, new string[] {second[2], first[1], first[6]}, new int[] {0, 1, 3}, new int[] {-1, -1, 4}));
+        return tasks;
+    }
+
+    public static int[] Values(int index) {
+        Numeric.Require(index >= 0 && index < 8, "Invalid program input fixture");
+        if (index == 0) { return new int[0]; }
+        if (index == 1) { return new int[] {0}; }
+        if (index == 2) { return new int[] {-3, 0, 2, -3, 2}; }
+        if (index == 3) { return new int[] {1, 2, 3}; }
+        if (index == 4) { return new int[] {-1, -2, -3}; }
+        if (index == 5) { return new int[] {0, 0, 0}; }
+        if (index == 6) { return new int[] {5, -5, 1, -1}; }
+        return new int[] {2, 2, 2, -2};
+    }
+
+    public static int X(int index) { return index - 4; }
+    public static int Y(int index) { return 3 - index; }
+}

@@ -1,0 +1,223 @@
+using Growth.Core;
+
+namespace Growth.Models;
+
+public class CompositionalStudent : RequirementPredictor {
+    private GrammarRule[] rules;
+    private string[][] patterns;
+
+    public CompositionalStudent() {
+        this.rules = new GrammarRule[0];
+        this.patterns = new string[0][];
+    }
+
+    // A precompiled flat control for the scale experiment. The caller owns the frozen rules.
+    public static CompositionalStudent CreateFlatControl(GrammarRule[] validatedRules) {
+        Numeric.Require(validatedRules != null, "Missing flat control grammar");
+        CompositionalStudent student = new CompositionalStudent();
+        student.rules = validatedRules;
+        student.patterns = CompositionalStudent.SplitPatterns(validatedRules);
+        return student;
+    }
+
+    public static RequirementPrediction PredictRules(GrammarRule[] rules, string[] words) {
+        return new RequirementChart(rules, CompositionalStudent.SplitPatterns(rules), words).Run();
+    }
+
+    public static RequirementAlternatives PredictBoundRules(GrammarRule[] rules, string[] words, int[] ports) {
+        return new RequirementChart(rules, CompositionalStudent.SplitPatterns(rules), words, ports).Alternatives();
+    }
+
+    private static string[][] SplitPatterns(GrammarRule[] rules) {
+        string[][] patterns = new string[rules.Length][];
+        for (int i = 0; i < rules.Length; i = i + 1) {
+            patterns[i] = RequirementTokens.Split(rules[i].pattern);
+        }
+        return patterns;
+    }
+
+    public GrammarRule[] Snapshot() {
+        GrammarRule[] result = new GrammarRule[this.rules.Length];
+        for (int i = 0; i < result.Length; i = i + 1) { result[i] = this.rules[i].Copy(); }
+        return result;
+    }
+
+    public void Restore(GrammarRule[] rules) {
+        Numeric.Require(rules != null && rules.Length <= 96, "Grammar requires at most 96 rules");
+        GrammarRule[] next = new GrammarRule[rules.Length];
+        string[][] patterns = new string[rules.Length][];
+        for (int i = 0; i < rules.Length; i = i + 1) {
+            Numeric.Require(rules[i] != null, "Missing grammar rule");
+            next[i] = rules[i].Copy();
+            patterns[i] = RequirementTokens.Split(next[i].pattern);
+            for (int j = 0; j < i; j = j + 1) {
+                Numeric.Require(next[j].Signature() != next[i].Signature(), "Duplicate grammar rule");
+            }
+        }
+        this.rules = next;
+        this.patterns = patterns;
+    }
+
+    public override RequirementPrediction Predict(string text) {
+        string[] words = RequirementTokens.Split(text);
+        return new RequirementChart(this.rules, this.patterns, words).Run();
+    }
+
+    public override RequirementAlternatives PredictBound(string[] words, int[] ports) {
+        return new RequirementChart(this.rules, this.patterns, words, ports).Alternatives();
+    }
+}
+
+class RequirementCell {
+    public RequirementExpression first;
+    public RequirementExpression second;
+
+    public void Add(RequirementExpression expression) {
+        if (this.first == null) { this.first = expression; }
+        else if (this.first.key != expression.key && this.second == null) { this.second = expression; }
+    }
+}
+
+class RequirementChart {
+    private GrammarRule[] rules;
+    private string[][] patterns;
+    private string[] words;
+    private int[] ports;
+    private RequirementCell[] cells;
+    private int width;
+    private int work;
+    private int ruleCount;
+    private bool exhausted;
+    private int spanStart;
+    private int spanEnd;
+
+    public RequirementChart(GrammarRule[] rules, string[][] patterns, string[] words, int[] ports = null) {
+        Numeric.Require(words != null && words.Length > 0 && words.Length <= 96, "Invalid requirement chart size");
+        Numeric.Require(ports == null || ports.Length == words.Length, "Mismatched requirement operand bindings");
+        this.rules = rules;
+        this.patterns = patterns;
+        this.words = words;
+        this.ports = ports;
+        this.width = words.Length + 1;
+        this.cells = new RequirementCell[this.width * this.width * 2];
+        if (ports != null) {
+            for (int i = 0; i < ports.Length; i = i + 1) {
+                int port = ports[i];
+                Numeric.Require(port >= -1 && port <= 2, "Invalid requirement operand port");
+                if (port < 0) { continue; }
+                RequirementExpression operand = RequirementExpression.Leaf(-port - 1);
+                int index = this.Index(i, i + 1, operand.type);
+                this.cells[index] = new RequirementCell();
+                this.cells[index].Add(operand);
+            }
+        }
+    }
+
+    private bool Step() {
+        if (this.work >= 200000) { this.exhausted = true; return false; }
+        this.work = this.work + 1;
+        return true;
+    }
+
+    private int Index(int start, int end, int type) { return (start * this.width + end) * 2 + type; }
+
+    private void Publish(GrammarRule rule, RequirementExpression first, RequirementExpression second) {
+        RequirementExpression expression = rule.Bind(first, second);
+        if (expression.nodeCount > 64) { this.exhausted = true; return; }
+        int index = this.Index(this.spanStart, this.spanEnd, rule.type);
+        if (this.cells[index] == null) { this.cells[index] = new RequirementCell(); }
+        this.cells[index].Add(expression);
+    }
+
+    private void Match(int ruleIndex, int part, int position, RequirementExpression first, RequirementExpression second) {
+        if (this.exhausted || !this.Step()) { return; }
+        GrammarRule rule = this.rules[ruleIndex];
+        string[] pattern = this.patterns[ruleIndex];
+        if (part == pattern.Length) {
+            if (position == this.spanEnd) { this.Publish(rule, first, second); }
+            return;
+        }
+        if (this.spanEnd - position < pattern.Length - part) { return; }
+        string token = pattern[part];
+        int slot = -1;
+        if (token == "{0}") { slot = 0; }
+        else if (token == "{1}") { slot = 1; }
+        if (slot == -1) {
+            if (position < this.spanEnd && (this.ports == null || this.ports[position] < 0) && this.words[position] == token) {
+                this.Match(ruleIndex, part + 1, position + 1, first, second);
+            }
+            return;
+        }
+        int maximum = this.spanEnd - (pattern.Length - part - 1);
+        for (int end = position + 1; end <= maximum && !this.exhausted; end = end + 1) {
+            if (!this.Step()) { return; }
+            // Every rule has a literal, so all captures are strictly shorter than this span.
+            RequirementCell cell = this.cells[this.Index(position, end, rule.slots[slot])];
+            if (cell == null) { continue; }
+            RequirementExpression nextFirst = slot == 0 ? cell.first : first;
+            RequirementExpression nextSecond = slot == 1 ? cell.first : second;
+            this.Match(ruleIndex, part + 1, end, nextFirst, nextSecond);
+            if (cell.second != null && !this.exhausted) {
+                nextFirst = slot == 0 ? cell.second : first;
+                nextSecond = slot == 1 ? cell.second : second;
+                this.Match(ruleIndex, part + 1, end, nextFirst, nextSecond);
+            }
+        }
+    }
+
+    private void Fill() {
+        for (int length = 1; length <= this.words.Length && !this.exhausted; length = length + 1) {
+            for (int start = 0; start + length <= this.words.Length && !this.exhausted; start = start + 1) {
+                this.spanStart = start;
+                this.spanEnd = start + length;
+                for (int i = 0; i < this.rules.Length && !this.exhausted; i = i + 1) {
+                    int action = this.rules[i].action;
+                    if (this.ports != null && action >= -3 && action <= -1) { continue; }
+                    this.ruleCount = this.ruleCount + 1;
+                    this.Match(i, 0, start, null, null);
+                }
+            }
+        }
+    }
+
+    public RequirementAlternatives Alternatives() {
+        this.Fill();
+        if (this.exhausted) { return new RequirementAlternatives(true, new RequirementExpression[0]); }
+        RequirementCell scalar = this.cells[this.Index(0, this.words.Length, 0)];
+        RequirementCell list = this.cells[this.Index(0, this.words.Length, 1)];
+        int count = RequirementChart.Count(scalar) + RequirementChart.Count(list);
+        RequirementExpression[] expressions = new RequirementExpression[count];
+        int next = 0;
+        if (scalar != null) {
+            expressions[next++] = scalar.first;
+            if (scalar.second != null) { expressions[next++] = scalar.second; }
+        }
+        if (list != null) {
+            expressions[next++] = list.first;
+            if (list.second != null) { expressions[next] = list.second; }
+        }
+        return new RequirementAlternatives(false, expressions);
+    }
+
+    private static int Count(RequirementCell cell) {
+        if (cell == null) { return 0; }
+        return cell.second == null ? 1 : 2;
+    }
+
+    public RequirementPrediction Run() {
+        this.Fill();
+        if (this.exhausted) { return new RequirementPrediction(3, null, this.work, this.ruleCount); }
+        RequirementExpression unique = null;
+        bool ambiguous = false;
+        for (int type = 0; type < 2; type = type + 1) {
+            RequirementCell root = this.cells[this.Index(0, this.words.Length, type)];
+            if (root == null) { continue; }
+            if (unique == null) { unique = root.first; }
+            else if (unique.key != root.first.key) { ambiguous = true; }
+            if (root.second != null) { ambiguous = true; }
+        }
+        if (ambiguous) { return new RequirementPrediction(2, null, this.work, this.ruleCount); }
+        if (unique == null) { return new RequirementPrediction(1, null, this.work, this.ruleCount); }
+        return new RequirementPrediction(0, unique, this.work, this.ruleCount);
+    }
+}

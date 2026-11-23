@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "protocolVersion": 2,
+  "hiddenSize": 21,
+  "localHiddenSize": 12,
+  "updatesPerStage": 256,
+  "batchSize": 16,
+  "learningRate": 0.025,
+  "replayCapacity": 128,
+  "trainingGridSize": 64,
+  "evaluationGridSize": 32,
+  "maximumCompositionLength": 5,
+  "compositionsPerLength": 128,
+  "successTolerance": 0.05,
+  "gradientTolerance": 0.000001,
+  "predictionRestoreTolerance": 0.000000000001,
+  "benchmarkIterations": 10000,
+  "seeds": [101, 202, 303, 404, 505],
+  "rules": [
+    {"name": "alpha", "quadratic": 0.3, "slope": 0.35, "offset": 0.15},
+    {"name": "beta", "quadratic": -0.25, "slope": -0.3, "offset": -0.2},
+    {"name": "gamma", "quadratic": 0.35, "slope": 0.2, "offset": -0.1},
+    {"name": "delta", "quadratic": -0.2, "slope": 0.45, "offset": 0.05}
+  ]
+}

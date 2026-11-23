@@ -1,0 +1,66 @@
+using Growth.Core;
+
+namespace Growth.Application;
+
+public class TaskGraphFunction {
+    public const int MaximumParameters = 8;
+    public const int MaximumWork = 4096;
+
+    public readonly int index;
+    public readonly int resultType;
+    public readonly int work;
+    private int[] parameters;
+    private TaskGraphStage[] stages;
+    private TaskGraphStage output;
+
+    public TaskGraphFunction(int index, int[] parameters, TaskGraphStage[] stages, TaskGraphStage output, int resultType) {
+        Numeric.Require(index >= 0 && parameters != null && parameters.Length <= TaskGraphFunction.MaximumParameters, "Invalid task function parameters");
+        Numeric.Require(stages != null && stages.Length <= TaskGraphProgram.MaximumStages, "Invalid task function stages");
+        Numeric.Require(output != null && output.reference != TaskGraphStage.Unbound, "Task function output must name a binding");
+        Numeric.Require(output.ResultType() == resultType, "Task function result differs from declared type");
+        this.parameters = new int[parameters.Length];
+        for (int i = 0; i < parameters.Length; i = i + 1) {
+            Numeric.Require(parameters[i] == 0 || parameters[i] == 1, "Invalid task parameter type");
+            this.parameters[i] = parameters[i];
+        }
+        this.stages = new TaskGraphStage[stages.Length];
+        int work = output.Work();
+        for (int i = 0; i < stages.Length; i = i + 1) {
+            Numeric.Require(stages[i] != null, "Missing task function stage");
+            this.stages[i] = stages[i];
+            this.stages[i].ValidateBindings(this.stages, i, this.parameters);
+            work = work + this.stages[i].Work();
+        }
+        output.ValidateBindings(this.stages, stages.Length, this.parameters);
+        Numeric.Require(work <= TaskGraphFunction.MaximumWork, "Task function exceeds its static execution budget");
+        this.index = index;
+        this.output = output;
+        this.resultType = resultType;
+        this.work = work;
+    }
+
+    public int ParameterCount() { return this.parameters.Length; }
+    public int ParameterType(int index) { return this.parameters[index]; }
+    public int StageCount() { return this.stages.Length; }
+    public TaskGraphStage Stage(int index) { return this.stages[index]; }
+    public TaskGraphStage Output() { return this.output; }
+}
+
+public class TaskGraphCall {
+    public readonly TaskGraphFunction function;
+    private int[] arguments;
+
+    public TaskGraphCall(TaskGraphFunction function, int[] arguments) {
+        Numeric.Require(function != null && arguments != null && function.ParameterCount() == arguments.Length,
+        "Incorrect number of task call arguments");
+        this.function = function;
+        this.arguments = new int[arguments.Length];
+        for (int i = 0; i < arguments.Length; i = i + 1) {
+            Numeric.Require(arguments[i] != TaskGraphStage.Unbound, "Missing task call argument binding");
+            this.arguments[i] = arguments[i];
+        }
+    }
+
+    internal int ArgumentCount() { return this.arguments.Length; }
+    internal int Argument(int index) { return this.arguments[index]; }
+}

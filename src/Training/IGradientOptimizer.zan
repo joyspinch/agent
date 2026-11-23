@@ -1,0 +1,9 @@
+using Growth.Models;
+
+namespace Growth.Training;
+
+public interface IGradientOptimizer {
+    string Name();
+    int StateBytes();
+    void Apply(NeuralModel model, int count, double learningRate);
+}

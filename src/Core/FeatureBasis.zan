@@ -1,0 +1,33 @@
+using System;
+
+namespace Growth.Core;
+
+public class FeatureBasis {
+    public static int Count() { return 3; }
+
+    public static double Value(double input, int kind) {
+        Numeric.Require(Numeric.IsFinite(input), "Feature input must be finite");
+        Numeric.Require(kind >= 0 && kind < FeatureBasis.Count(), "Invalid feature basis");
+        double value = 0.0;
+        if (kind == 0) {
+            value = input * input;
+        } else if (kind == 1) {
+            value = Math.Sin(3.141592653589793 * input);
+        } else {
+            value = Math.Abs(input);
+        }
+        Numeric.Require(Numeric.IsFinite(value), "Non-finite feature value");
+        return value;
+    }
+
+    public static string Name(int kind) {
+        Numeric.Require(kind >= 0 && kind < FeatureBasis.Count(), "Invalid feature basis");
+        if (kind == 0) {
+            return "square";
+        }
+        if (kind == 1) {
+            return "sine";
+        }
+        return "absolute";
+    }
+}

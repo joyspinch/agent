@@ -1,0 +1,14 @@
+using Growth.Core;
+using Growth.Models;
+
+namespace Growth.Verification;
+
+public class OptimizerGradientFixture : LocalTransitionCell {
+    public OptimizerGradientFixture() : base(2, 1, true) { }
+
+    // Verification alone can inject invalid gradients without weakening the model contract.
+    public void SetGradient(int index, double value) {
+        Numeric.Require(index >= 0 && index < this.gradient.Length, "Fixture gradient index out of range");
+        this.gradient[index] = value;
+    }
+}

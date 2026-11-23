@@ -1,0 +1,113 @@
+using System;
+using System.Collections.Generic;
+using Growth.Core;
+using Growth.Models;
+using Growth.Tasks;
+using Growth.Training;
+using Growth.Evaluation;
+
+namespace Growth.Application;
+
+public class ActiveSamplingExperiment {
+    private ExperimentConfig config;
+    private IArtifactStore artifacts;
+
+    public ActiveSamplingExperiment(ExperimentConfig config, IArtifactStore artifacts) {
+        config.Validate();
+        Numeric.Require(config.activeSampling != null, "Missing activeSampling configuration");
+        this.config = config;
+        this.artifacts = artifacts;
+    }
+
+    private ModelMeasurement Measure(BasisTransition model, string mode) {
+        int[] beforeFeatures = model.BasisSnapshot();
+        double[] beforeCoefficients = model.Snapshot();
+        Evaluation evaluator = new Evaluation(new RuleWorld(this.config.task), this.config.evaluation);
+        ModelMeasurement result = new ModelMeasurement();
+        result.mode = mode;
+        result.evaluation = evaluator.Run(model, false);
+        int[] afterFeatures = model.BasisSnapshot();
+        double[] afterCoefficients = model.Snapshot();
+        for (int i = 0; i < beforeFeatures.Length; i = i + 1) {
+            Numeric.Require(beforeFeatures[i] == afterFeatures[i], "Active evaluation changed a feature");
+        }
+        for (int i = 0; i < beforeCoefficients.Length; i = i + 1) {
+            Numeric.Require(BitConverter.DoubleToInt64Bits(beforeCoefficients[i])
+            == BitConverter.DoubleToInt64Bits(afterCoefficients[i]), "Active evaluation changed a coefficient");
+        }
+        return result;
+    }
+
+    private ActiveSamplingRunResult RunOne(int seed, bool reverse, int mode, string directory) {
+        ActiveSamplingPlan plan = this.config.activeSampling;
+        ActiveSamplingTrainer trainer = new ActiveSamplingTrainer(this.config.task.trainingGridSize,
+        plan.fitLabelsPerOperation, plan.selectionLabelsPerOperation, mode, seed);
+        RuleWorld world = new RuleWorld(this.config.task);
+        ActiveSamplingRunResult result = new ActiveSamplingRunResult();
+        result.seed = seed;
+        result.order = reverse ? "reverse" : "forward";
+        result.mode = ActiveSamplingTrainer.Mode(mode);
+        result.id = "s" + seed.ToString() + "-" + result.order + "-" + result.mode;
+        result.stages = new List<StageResult>();
+        result.decisions = new List<ActiveSamplingDecision>();
+        for (int stage = 0; stage < TransitionSpace.OperationCount; stage = stage + 1) {
+            int operation = reverse ? TransitionSpace.OperationCount - 1 - stage : stage;
+            int[] beforeFeatures = trainer.Model().BasisSnapshot();
+            double[] beforeCoefficients = trainer.Model().Snapshot();
+            trainer.Begin(operation);
+            for (int i = 0; i < plan.fitLabelsPerOperation; i = i + 1) {
+                int index = trainer.NextFitIndex();
+                trainer.ObserveFit(world.Query(operation, index));
+            }
+            // Selection labels are revealed only after all fitting queries are fixed.
+            for (int i = 0; i < plan.selectionLabelsPerOperation; i = i + 1) {
+                int index = trainer.NextSelectionIndex();
+                trainer.ObserveSelection(world.Query(operation, index));
+            }
+            result.decisions.Add(trainer.Finish());
+            int[] afterFeatures = trainer.Model().BasisSnapshot();
+            double[] afterCoefficients = trainer.Model().Snapshot();
+            for (int other = 0; other < TransitionSpace.OperationCount; other = other + 1) {
+                if (other == operation) { continue; }
+                Numeric.Require(beforeFeatures[other] == afterFeatures[other], "Active training changed another feature");
+                for (int i = 0; i < 3; i = i + 1) {
+                    int index = other * 3 + i;
+                    Numeric.Require(BitConverter.DoubleToInt64Bits(beforeCoefficients[index])
+                    == BitConverter.DoubleToInt64Bits(afterCoefficients[index]), "Active training changed another coefficient");
+                }
+            }
+            StageResult stageResult = new StageResult();
+            stageResult.stage = stage + 1;
+            stageResult.operation = operation;
+            stageResult.models = new List<ModelMeasurement>();
+            stageResult.models.Add(this.Measure(trainer.Model(), result.mode));
+            result.stages.Add(stageResult);
+        }
+        result.oracleQueries = world.Queries();
+        Numeric.Require(result.oracleQueries == TransitionSpace.OperationCount
+        * (plan.fitLabelsPerOperation + plan.selectionLabelsPerOperation), "Active sampling exceeded its label budget");
+        result.finalModel = this.Measure(trainer.Model(), result.mode);
+        this.artifacts.SaveBasisCheckpoint(directory + "/" + result.id + ".json", trainer.Model());
+        return result;
+    }
+
+    public ActiveSamplingResult Run(string directory) {
+        RuleWorld world = new RuleWorld(this.config.task);
+        world.CheckDisjointGrids();
+        this.artifacts.Prepare(directory);
+        ActiveSamplingResult result = new ActiveSamplingResult();
+        result.trainingGridSize = this.config.task.trainingGridSize;
+        result.fitLabelsPerOperation = this.config.activeSampling.fitLabelsPerOperation;
+        result.selectionLabelsPerOperation = this.config.activeSampling.selectionLabelsPerOperation;
+        result.runs = new List<ActiveSamplingRunResult>();
+        for (int i = 0; i < this.config.seeds.Length; i = i + 1) {
+            for (int order = 0; order < 2; order = order + 1) {
+                for (int mode = 0; mode < 3; mode = mode + 1) {
+                    result.runs.Add(this.RunOne(this.config.seeds[i], order == 1, mode, directory));
+                }
+            }
+        }
+        this.artifacts.SaveActiveSampling(directory + "/results.json", result);
+        return result;
+    }
+}

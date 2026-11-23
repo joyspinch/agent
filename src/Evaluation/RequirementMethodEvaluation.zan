@@ -1,0 +1,19 @@
+using Growth.Core;
+using Growth.Tasks;
+
+namespace Growth.Evaluation;
+
+public class RequirementMethodEvaluation {
+    public static void RequireSuite(RequirementPredictor predictor) {
+        RequirementMethodEvaluation.RequirePassed(RequirementEvaluation.RunOn(predictor, RequirementMethodTasks.All()));
+        RequirementMethodEvaluation.RequirePassed(RequirementEvaluation.Run(predictor));
+    }
+
+    public static void RequirePassed(RequirementEvaluationResult result) {
+        for (int i = 0; i < result.tasks.Count; i = i + 1) {
+            RequirementTaskEvaluation task = result.tasks[i];
+            Numeric.Require(task.structureCorrect && task.passed == task.cases,
+            "Requirement method publication failed task: " + task.id);
+        }
+    }
+}

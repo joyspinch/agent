@@ -1,0 +1,54 @@
+using System.Collections.Generic;
+using Growth.Core;
+using Growth.Models;
+using Growth.Training;
+using Growth.Tasks;
+using Growth.Evaluation;
+
+namespace Growth.Application;
+
+public class RequirementInductionExperimentResult {
+    public RequirementInductionResult induction;
+    public RequirementEvaluationResult baseline;
+    public RequirementEvaluationResult memorization;
+    public RequirementEvaluationResult learned;
+    public int demonstrationCount;
+    public int exactOverlap;
+    public CompositionalStudent learner;
+}
+
+public class RequirementInductionExperiment {
+    public static RequirementInductionExperimentResult Run(RequirementExampleLesson[] lessons) {
+        Numeric.Require(lessons != null, "Missing requirement example course");
+        // The fixed task suite is never supplied to induction or demonstration construction.
+        List<RequirementTask> tasks = RequirementTasks.All();
+        RequirementInductionResult induction = RequirementInducer.Learn(lessons);
+        Numeric.Require(induction != null && induction.learner != null, "Requirement induction returned no student");
+        RequirementDemonstration[] demonstrations = RequirementInducer.Demonstrations(induction);
+        Numeric.Require(demonstrations != null, "Missing inferred-rule lookup demonstrations");
+        RequirementInductionExperimentResult result = new RequirementInductionExperimentResult();
+        result.induction = induction;
+        result.learner = induction.learner;
+        result.demonstrationCount = demonstrations.Length;
+        string[] texts = new string[demonstrations.Length];
+        for (int i = 0; i < demonstrations.Length; i = i + 1) {
+            Numeric.Require(demonstrations[i] != null && demonstrations[i].expression != null,
+            "Invalid inferred-rule lookup demonstration");
+            texts[i] = RequirementTokens.Normalize(demonstrations[i].text);
+        }
+        for (int task = 0; task < tasks.Count; task = task + 1) {
+            string text = RequirementTokens.Normalize(tasks[task].text);
+            for (int demonstration = 0; demonstration < texts.Length; demonstration = demonstration + 1) {
+                if (text == texts[demonstration]) {
+                    result.exactOverlap = result.exactOverlap + 1;
+                    break;
+                }
+            }
+        }
+        result.baseline = RequirementExperiment.Measure(new CompositionalStudent());
+        // This optimistic sentence lookup derives labels from accepted inferred rules.
+        result.memorization = RequirementEvaluation.RunMemorization(demonstrations);
+        result.learned = RequirementExperiment.Measure(result.learner);
+        return result;
+    }
+}

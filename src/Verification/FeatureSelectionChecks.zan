@@ -1,0 +1,723 @@
+using System;
+using System.Json;
+using System.Collections.Generic;
+using Growth.Core;
+using Growth.Models;
+using Growth.Training;
+using Growth.Application;
+
+namespace Growth.Verification;
+
+public class FeatureSelectionChecks {
+    private const int GridSize = 64;
+    private const double Pi = 3.141592653589793;
+    private const double Tolerance = 1e-9;
+
+    private static double Input(int index, int size) {
+        return -1.0 + 2.0 * (double)index / (double)(size - 1);
+    }
+
+    // Fixture equations stay independent of FeatureBasis and of the task oracle.
+    private static double Feature(double input, int kind) {
+        if (kind == 0) { return input * input; }
+        if (kind == 1) { return Math.Sin(FeatureSelectionChecks.Pi * input); }
+        if (kind == 2) { return Math.Abs(input); }
+        return input * input * input;
+    }
+
+    private static double Target(double input, int operation, int kind, bool affine) {
+        double offset = 0.05 * (double)(operation - 1);
+        double slope = 0.10 + 0.025 * (double)operation;
+        double amplitude = affine ? 0.0 : 0.20 + 0.025 * (double)operation;
+        return offset + slope * input + amplitude * FeatureSelectionChecks.Feature(input, kind);
+    }
+
+    private static double[] Targets(int size, int operation, int kind, bool affine) {
+        double[] result = new double[size];
+        for (int i = 0; i < size; i = i + 1) {
+            result[i] = FeatureSelectionChecks.Target(FeatureSelectionChecks.Input(i, size), operation, kind, affine);
+        }
+        return result;
+    }
+
+    private static int[] Counts(int size, int operation, bool uniform) {
+        int[] result = new int[size];
+        for (int i = 0; i < size; i = i + 1) {
+            result[i] = uniform ? 1 : 1 + (i + operation) % 3;
+        }
+        return result;
+    }
+
+    private static int[] FinishOrder() {
+        int[] result = new int[4];
+        result[0] = 2;
+        result[1] = 0;
+        result[2] = 3;
+        result[3] = 1;
+        return result;
+    }
+
+    private static void ObservePoints(FeatureSelectionTrainer trainer, int operation, double[] targets,
+    int[] counts, bool includeFit, bool includeSelection) {
+        for (int i = 0; i < targets.Length; i = i + 1) {
+            bool selection = i % 4 == 0;
+            if ((selection && includeSelection) || (!selection && includeFit)) {
+                for (int repeat = 0; repeat < counts[i]; repeat = repeat + 1) {
+                    trainer.Observe(new Sample(operation, i, FeatureSelectionChecks.Input(i, targets.Length), targets[i]));
+                }
+            }
+        }
+    }
+
+    private static void SameInts(int[] actual, int[] expected, string message) {
+        Numeric.Require(actual.Length == expected.Length, message);
+        for (int i = 0; i < actual.Length; i = i + 1) {
+            Numeric.Require(actual[i] == expected[i], message);
+        }
+    }
+
+    private static int[] CopyInts(int[] values) {
+        int[] result = new int[values.Length];
+        for (int i = 0; i < values.Length; i = i + 1) { result[i] = values[i]; }
+        return result;
+    }
+
+    private static double[] CopyDoubles(double[] values) {
+        double[] result = new double[values.Length];
+        for (int i = 0; i < values.Length; i = i + 1) { result[i] = values[i]; }
+        return result;
+    }
+
+    private static void SameDoubles(double[] actual, double[] expected, string message) {
+        Numeric.Require(actual.Length == expected.Length, message);
+        for (int i = 0; i < actual.Length; i = i + 1) {
+            Numeric.Require(BitConverter.DoubleToInt64Bits(actual[i]) == BitConverter.DoubleToInt64Bits(expected[i]), message);
+        }
+    }
+
+    private static void SameEvidence(FeatureSelectionEvidence actual, FeatureSelectionEvidence expected) {
+        Numeric.Require(actual.operation == expected.operation && actual.fitSamples == expected.fitSamples
+        && actual.selectionSamples == expected.selectionSamples && actual.selectedBasis == expected.selectedBasis,
+        "Feature evidence scalar changed");
+        Numeric.Require(BitConverter.DoubleToInt64Bits(actual.runnerUpGap) == BitConverter.DoubleToInt64Bits(expected.runnerUpGap),
+        "Feature evidence gap changed");
+        FeatureSelectionChecks.SameInts(actual.gridCounts, expected.gridCounts, "Feature evidence counts changed");
+        FeatureSelectionChecks.SameDoubles(actual.candidateCoefficients, expected.candidateCoefficients, "Feature fit evidence changed");
+        FeatureSelectionChecks.SameDoubles(actual.selectionMse, expected.selectionMse, "Feature score evidence changed");
+        FeatureSelectionChecks.SameDoubles(actual.refitCoefficients, expected.refitCoefficients, "Feature refit evidence changed");
+    }
+
+    private static void EvidencePreserved(FeatureSelectionTrainer trainer, List<FeatureSelectionEvidence> previous, bool exactCount) {
+        List<FeatureSelectionEvidence> current = trainer.Evidence();
+        Numeric.Require(!exactCount || current.Count == previous.Count, "Rejected action changed completed evidence count");
+        for (int i = 1; i < current.Count; i = i + 1) {
+            Numeric.Require(current[i - 1].operation < current[i].operation, "Feature evidence is not in operation order");
+        }
+        for (int i = 0; i < previous.Count; i = i + 1) {
+            bool found = false;
+            for (int j = 0; j < current.Count; j = j + 1) {
+                if (previous[i].operation == current[j].operation) {
+                    FeatureSelectionChecks.SameEvidence(current[j], previous[i]);
+                    found = true;
+                }
+            }
+            Numeric.Require(found, "Completed feature evidence disappeared");
+        }
+    }
+
+    private static FeatureSelectionEvidence EvidenceFor(FeatureSelectionTrainer trainer, int operation) {
+        List<FeatureSelectionEvidence> evidence = trainer.Evidence();
+        for (int i = 0; i < evidence.Count; i = i + 1) {
+            if (evidence[i].operation == operation) { return evidence[i]; }
+        }
+        throw new ArgumentException("Missing completed feature evidence in self-test");
+    }
+
+    private static int[] Counters(FeatureSelectionTrainer trainer) {
+        int[] result = new int[9];
+        result[0] = trainer.ObservedSamples();
+        result[1] = trainer.FitSamples();
+        result[2] = trainer.SelectionSamples();
+        result[3] = trainer.CandidateFitObservations();
+        result[4] = trainer.SolveCount();
+        result[5] = trainer.SelectionPredictions();
+        result[6] = trainer.RefitPointInsertions();
+        result[7] = trainer.StateBytes();
+        result[8] = trainer.SolveScratchBytes();
+        return result;
+    }
+
+    private static void CheckCounters(FeatureSelectionTrainer trainer, int size, int fit, int selection, int completed) {
+        Numeric.Require(trainer.ObservedSamples() == fit + selection && trainer.FitSamples() == fit
+        && trainer.SelectionSamples() == selection && trainer.CandidateFitObservations() == 3 * fit,
+        "Feature observation accounting mismatch");
+        Numeric.Require(trainer.SolveCount() == 6 * completed
+        && trainer.SelectionPredictions() == 3 * (size / 4) * completed
+        && trainer.RefitPointInsertions() == 3 * (size / 4) * completed, "Feature completion accounting mismatch");
+        Numeric.Require(trainer.StateBytes() == 64 * size + 2112 && trainer.SolveScratchBytes() == 4 * size + 828,
+        "Feature fixed payload accounting mismatch");
+    }
+
+    private static double[] ModelWeights(FeatureSelectionTrainer trainer) {
+        double[] result = new double[48];
+        for (int mode = 0; mode < 4; mode = mode + 1) {
+            double[] weights = trainer.Model(mode).Snapshot();
+            Numeric.Require(weights.Length == 12, "Invalid feature model snapshot shape");
+            for (int i = 0; i < weights.Length; i = i + 1) { result[mode * 12 + i] = weights[i]; }
+        }
+        return result;
+    }
+
+    private static int[] ModelBases(FeatureSelectionTrainer trainer) {
+        int[] result = new int[16];
+        for (int mode = 0; mode < 4; mode = mode + 1) {
+            int[] bases = trainer.Model(mode).BasisSnapshot();
+            Numeric.Require(bases.Length == 4, "Invalid feature basis snapshot shape");
+            for (int i = 0; i < bases.Length; i = i + 1) { result[mode * 4 + i] = bases[i]; }
+        }
+        return result;
+    }
+
+    private static double[] Predictions(FeatureSelectionTrainer trainer) {
+        double[] result = new double[48];
+        for (int mode = 0; mode < 4; mode = mode + 1) {
+            for (int operation = 0; operation < 4; operation = operation + 1) {
+                for (int i = 0; i < 3; i = i + 1) {
+                    result[(mode * 4 + operation) * 3 + i] = trainer.Model(mode).Predict(-0.625 + 0.5 * (double)i, operation);
+                }
+            }
+        }
+        return result;
+    }
+
+    private static void OtherOperationsUnchanged(FeatureSelectionTrainer trainer, int operation, double[] weights,
+    int[] bases, double[] predictions) {
+        double[] currentPredictions = FeatureSelectionChecks.Predictions(trainer);
+        for (int mode = 0; mode < 4; mode = mode + 1) {
+            for (int other = 0; other < 4; other = other + 1) {
+                if (other != operation) {
+                    Numeric.Require(trainer.Model(mode).Basis(other) == bases[mode * 4 + other], "Finish changed another operation basis");
+                    for (int i = 0; i < 3; i = i + 1) {
+                        Numeric.Require(BitConverter.DoubleToInt64Bits(trainer.Model(mode).Coefficient(other, i))
+                        == BitConverter.DoubleToInt64Bits(weights[(mode * 4 + other) * 3 + i]), "Finish changed another operation coefficient bits");
+                        int index = (mode * 4 + other) * 3 + i;
+                        Numeric.Require(BitConverter.DoubleToInt64Bits(currentPredictions[index])
+                        == BitConverter.DoubleToInt64Bits(predictions[index]), "Finish changed another operation prediction bits");
+                    }
+                }
+            }
+        }
+    }
+
+    private static void Reject(Action<int> action, string message) {
+        bool rejected = false;
+        try {
+            action(0);
+        } catch (ArgumentException error) {
+            Numeric.Require(error.Message == message, "Feature rejection had an unexpected diagnostic");
+            rejected = true;
+        }
+        Numeric.Require(rejected, "Invalid feature action was accepted");
+    }
+
+    private static void RejectTrainer(FeatureSelectionTrainer trainer, Action<int> action, string message) {
+        double[] weights = FeatureSelectionChecks.ModelWeights(trainer);
+        int[] bases = FeatureSelectionChecks.ModelBases(trainer);
+        int[] counters = FeatureSelectionChecks.Counters(trainer);
+        List<FeatureSelectionEvidence> evidence = trainer.Evidence();
+        FeatureSelectionChecks.Reject(action, message);
+        FeatureSelectionChecks.SameDoubles(FeatureSelectionChecks.ModelWeights(trainer), weights, "Rejected action changed model bits");
+        FeatureSelectionChecks.SameInts(FeatureSelectionChecks.ModelBases(trainer), bases, "Rejected action changed model bases");
+        FeatureSelectionChecks.SameInts(FeatureSelectionChecks.Counters(trainer), counters, "Rejected action changed counters or payload");
+        FeatureSelectionChecks.EvidencePreserved(trainer, evidence, true);
+    }
+
+    // Residual orthogonality checks the weighted least-squares contract without duplicating its solver.
+    private static double ResidualMagnitude(double[] coefficients, int kind, double[] targets, int[] counts, bool fitOnly) {
+        double sum = 0.0;
+        double sumX = 0.0;
+        double sumFeature = 0.0;
+        double scale = 1.0;
+        for (int i = 0; i < targets.Length; i = i + 1) {
+            if (!fitOnly || i % 4 != 0) {
+                double input = FeatureSelectionChecks.Input(i, targets.Length);
+                double feature = FeatureSelectionChecks.Feature(input, kind);
+                double prediction = coefficients[kind * 3] + coefficients[kind * 3 + 1] * input + coefficients[kind * 3 + 2] * feature;
+                double residual = (double)counts[i] * (prediction - targets[i]);
+                sum = sum + residual;
+                sumX = sumX + residual * input;
+                sumFeature = sumFeature + residual * feature;
+                scale = scale + (double)counts[i] * (1.0 + Math.Abs(prediction) + Math.Abs(targets[i]));
+            }
+        }
+        return (Math.Abs(sum) + Math.Abs(sumX) + Math.Abs(sumFeature)) / scale;
+    }
+
+    private static void CheckEvidence(FeatureSelectionEvidence evidence, int operation, double[] targets, int[] counts) {
+        Numeric.Require(evidence.operation == operation && evidence.candidateCoefficients.Length == 9
+        && evidence.selectionMse.Length == 3 && evidence.refitCoefficients.Length == 9, "Invalid feature evidence shape");
+        FeatureSelectionChecks.SameInts(evidence.gridCounts, counts, "Feature evidence omitted repeated observations");
+        int fit = 0;
+        int selection = 0;
+        for (int i = 0; i < counts.Length; i = i + 1) {
+            if (i % 4 == 0) { selection = selection + counts[i]; } else { fit = fit + counts[i]; }
+        }
+        Numeric.Require(evidence.fitSamples == fit && evidence.selectionSamples == selection, "Feature evidence partition counts mismatch");
+        for (int kind = 0; kind < 3; kind = kind + 1) {
+            Numeric.Require(FeatureSelectionChecks.ResidualMagnitude(evidence.candidateCoefficients, kind, targets, counts, true)
+            < FeatureSelectionChecks.Tolerance, "Candidate did not fit the counted fit-only observations");
+            Numeric.Require(FeatureSelectionChecks.ResidualMagnitude(evidence.refitCoefficients, kind, targets, counts, false)
+            < FeatureSelectionChecks.Tolerance, "Refit did not use the counted full observation stream");
+            double score = 0.0;
+            for (int i = 0; i < targets.Length; i = i + 4) {
+                double input = FeatureSelectionChecks.Input(i, targets.Length);
+                double prediction = evidence.candidateCoefficients[kind * 3] + evidence.candidateCoefficients[kind * 3 + 1] * input
+                + evidence.candidateCoefficients[kind * 3 + 2] * FeatureSelectionChecks.Feature(input, kind);
+                double error = prediction - targets[i];
+                score = score + error * error;
+            }
+            score = score / (double)(targets.Length / 4);
+            Numeric.Require(Math.Abs(evidence.selectionMse[kind] - score) < 1e-12, "Selection score is not unique-point fit-only MSE");
+        }
+        int selected = 0;
+        for (int kind = 1; kind < 3; kind = kind + 1) {
+            if (evidence.selectionMse[kind] < evidence.selectionMse[selected] - 1e-12) { selected = kind; }
+        }
+        Numeric.Require(evidence.selectedBasis == selected, "Feature selection violated the fixed tie rule");
+        double runnerUp = evidence.selectionMse[selected == 0 ? 1 : 0];
+        for (int kind = 0; kind < 3; kind = kind + 1) {
+            if (kind != selected && evidence.selectionMse[kind] < runnerUp) { runnerUp = evidence.selectionMse[kind]; }
+        }
+        Numeric.Require(Math.Abs(evidence.runnerUpGap - (runnerUp - evidence.selectionMse[selected])) < 1e-12,
+        "Feature runner-up gap mismatch");
+    }
+
+    private static void CheckPublished(FeatureSelectionTrainer trainer, FeatureSelectionEvidence evidence) {
+        for (int mode = 0; mode < 4; mode = mode + 1) {
+            BasisTransition model = trainer.Model(mode);
+            int kind = mode < 3 ? mode : evidence.selectedBasis;
+            Numeric.Require(model.Basis(evidence.operation) == kind && model.NumericPayloadBytes() == 112,
+            "Feature model basis or inference payload mismatch");
+            for (int i = 0; i < 3; i = i + 1) {
+                Numeric.Require(BitConverter.DoubleToInt64Bits(model.Coefficient(evidence.operation, i))
+                == BitConverter.DoubleToInt64Bits(evidence.refitCoefficients[kind * 3 + i]), "Published model differs from refit evidence");
+            }
+        }
+    }
+
+    private static void NonlinearCheck() {
+        int[] order = FeatureSelectionChecks.FinishOrder();
+        for (int kind = 0; kind < 3; kind = kind + 1) {
+            FeatureSelectionTrainer trainer = new FeatureSelectionTrainer(FeatureSelectionChecks.GridSize);
+            int totalFit = 0;
+            int totalSelection = 0;
+            for (int stage = 0; stage < order.Length; stage = stage + 1) {
+                int operation = order[stage];
+                double[] weights = FeatureSelectionChecks.ModelWeights(trainer);
+                int[] bases = FeatureSelectionChecks.ModelBases(trainer);
+                double[] predictions = FeatureSelectionChecks.Predictions(trainer);
+                List<FeatureSelectionEvidence> previous = trainer.Evidence();
+                double[] targets = FeatureSelectionChecks.Targets(FeatureSelectionChecks.GridSize, operation, kind, false);
+                int[] counts = FeatureSelectionChecks.Counts(FeatureSelectionChecks.GridSize, operation, false);
+                FeatureSelectionChecks.ObservePoints(trainer, operation, targets, counts, true, true);
+                FeatureSelectionChecks.SameDoubles(FeatureSelectionChecks.ModelWeights(trainer), weights, "Observe published feature weights before Finish");
+                FeatureSelectionChecks.SameInts(FeatureSelectionChecks.ModelBases(trainer), bases, "Observe published a feature choice before Finish");
+                FeatureSelectionChecks.EvidencePreserved(trainer, previous, true);
+                trainer.Finish(operation);
+                FeatureSelectionEvidence evidence = FeatureSelectionChecks.EvidenceFor(trainer, operation);
+                FeatureSelectionChecks.CheckEvidence(evidence, operation, targets, counts);
+                Numeric.Require(evidence.selectedBasis == kind, "Known non-affine fixture selected the wrong basis");
+                FeatureSelectionChecks.CheckPublished(trainer, evidence);
+                FeatureSelectionChecks.OtherOperationsUnchanged(trainer, operation, weights, bases, predictions);
+                FeatureSelectionChecks.EvidencePreserved(trainer, previous, false);
+                for (int i = 0; i < 3; i = i + 1) {
+                    double input = -0.43 + 0.37 * (double)i;
+                    double expected = FeatureSelectionChecks.Target(input, operation, kind, false);
+                    Numeric.Require(Math.Abs(trainer.Model(kind).Predict(input, operation) - expected) < 1e-10
+                    && Math.Abs(trainer.Model(3).Predict(input, operation) - expected) < 1e-10, "Known basis failed off-grid predictions");
+                }
+                totalFit = totalFit + evidence.fitSamples;
+                totalSelection = totalSelection + evidence.selectionSamples;
+                FeatureSelectionChecks.CheckCounters(trainer, FeatureSelectionChecks.GridSize, totalFit, totalSelection, stage + 1);
+            }
+            FeatureSelectionChecks.CopyCheck(trainer);
+        }
+    }
+
+    private static void AffineTieCheck() {
+        FeatureSelectionTrainer trainer = new FeatureSelectionTrainer(FeatureSelectionChecks.GridSize);
+        int[] order = FeatureSelectionChecks.FinishOrder();
+        for (int stage = 0; stage < order.Length; stage = stage + 1) {
+            int operation = order[stage];
+            double[] targets = FeatureSelectionChecks.Targets(FeatureSelectionChecks.GridSize, operation, 0, true);
+            int[] counts = FeatureSelectionChecks.Counts(FeatureSelectionChecks.GridSize, operation, true);
+            FeatureSelectionChecks.ObservePoints(trainer, operation, targets, counts, true, true);
+            trainer.Finish(operation);
+            FeatureSelectionEvidence evidence = FeatureSelectionChecks.EvidenceFor(trainer, operation);
+            FeatureSelectionChecks.CheckEvidence(evidence, operation, targets, counts);
+            Numeric.Require(evidence.selectedBasis == 0 && evidence.fitSamples == 48 && evidence.selectionSamples == 16,
+            "Affine tie did not choose square with the fixed 48/16 split");
+            for (int kind = 0; kind < 3; kind = kind + 1) {
+                Numeric.Require(evidence.selectionMse[kind] < 1e-20
+                && Math.Abs(evidence.candidateCoefficients[kind * 3 + 2]) < 1e-10,
+                "Affine fixture did not tie all three candidates");
+            }
+            FeatureSelectionChecks.CheckPublished(trainer, evidence);
+            FeatureSelectionChecks.CheckCounters(trainer, FeatureSelectionChecks.GridSize, 48 * (stage + 1), 16 * (stage + 1), stage + 1);
+        }
+    }
+
+    private static void HoldoutSeparationCheck() {
+        FeatureSelectionTrainer original = new FeatureSelectionTrainer(FeatureSelectionChecks.GridSize);
+        FeatureSelectionTrainer changed = new FeatureSelectionTrainer(FeatureSelectionChecks.GridSize);
+        double[] targets = FeatureSelectionChecks.Targets(FeatureSelectionChecks.GridSize, 0, 0, false);
+        double[] changedTargets = FeatureSelectionChecks.Targets(FeatureSelectionChecks.GridSize, 0, 0, false);
+        int[] counts = FeatureSelectionChecks.Counts(FeatureSelectionChecks.GridSize, 0, true);
+        counts[0] = 9;
+        FeatureSelectionChecks.ObservePoints(original, 0, targets, counts, true, false);
+        FeatureSelectionChecks.ObservePoints(changed, 0, changedTargets, counts, true, false);
+        FeatureSelectionChecks.CheckCounters(original, FeatureSelectionChecks.GridSize, 48, 0, 0);
+        FeatureSelectionChecks.CheckCounters(changed, FeatureSelectionChecks.GridSize, 48, 0, 0);
+        double[] before = FeatureSelectionChecks.ModelWeights(changed);
+        FeatureSelectionChecks.ObservePoints(original, 0, targets, counts, false, true);
+        original.Finish(0);
+        FeatureSelectionEvidence first = FeatureSelectionChecks.EvidenceFor(original, 0);
+        for (int i = 0; i < changedTargets.Length; i = i + 4) {
+            double input = FeatureSelectionChecks.Input(i, changedTargets.Length);
+            // Make only held-out labels agree exactly with the already frozen absolute candidate.
+            changedTargets[i] = first.candidateCoefficients[6] + first.candidateCoefficients[7] * input
+            + first.candidateCoefficients[8] * Math.Abs(input);
+        }
+        FeatureSelectionChecks.ObservePoints(changed, 0, changedTargets, counts, false, true);
+        FeatureSelectionChecks.CheckCounters(changed, FeatureSelectionChecks.GridSize, 48, 24, 0);
+        Numeric.Require(changed.Evidence().Count == 0, "Unfinished operation leaked completed evidence");
+        FeatureSelectionChecks.SameDoubles(FeatureSelectionChecks.ModelWeights(changed), before, "Holdout labels changed an unfinished predictor");
+        changed.Finish(0);
+        FeatureSelectionEvidence second = FeatureSelectionChecks.EvidenceFor(changed, 0);
+        FeatureSelectionChecks.SameDoubles(second.candidateCoefficients, first.candidateCoefficients, "Holdout labels contaminated the 48-point fit");
+        FeatureSelectionChecks.CheckEvidence(first, 0, targets, counts);
+        FeatureSelectionChecks.CheckEvidence(second, 0, changedTargets, counts);
+        Numeric.Require(first.selectedBasis == 0 && second.selectedBasis == 2 && second.selectionMse[2] < 1e-20
+        && Math.Abs(first.selectionMse[0] - second.selectionMse[0]) > 1e-6, "Holdout-only label changes did not change scoring and selection");
+        int[] uniqueCounts = FeatureSelectionChecks.Counts(FeatureSelectionChecks.GridSize, 0, true);
+        Numeric.Require(FeatureSelectionChecks.ResidualMagnitude(second.refitCoefficients, 0, changedTargets, uniqueCounts, false) > 1e-5,
+        "Weighted refit fixture cannot distinguish counts from unique points");
+        FeatureSelectionChecks.CheckPublished(changed, second);
+        FeatureSelectionChecks.CheckCounters(original, FeatureSelectionChecks.GridSize, 48, 24, 1);
+        FeatureSelectionChecks.CheckCounters(changed, FeatureSelectionChecks.GridSize, 48, 24, 1);
+    }
+
+    private static void CopyCheck(FeatureSelectionTrainer trainer) {
+        List<FeatureSelectionEvidence> original = trainer.Evidence();
+        List<FeatureSelectionEvidence> expected = new List<FeatureSelectionEvidence>();
+        for (int i = 0; i < original.Count; i = i + 1) { expected.Add(original[i].Copy()); }
+        List<FeatureSelectionEvidence> copy = trainer.Evidence();
+        FeatureSelectionEvidence first = copy[0];
+        first.operation = -1;
+        first.fitSamples = -1;
+        first.selectionSamples = -1;
+        first.selectedBasis = -1;
+        first.gridCounts[0] = -1;
+        first.candidateCoefficients[0] = 999.0;
+        first.selectionMse[0] = 999.0;
+        first.refitCoefficients[0] = 999.0;
+        first.runnerUpGap = 999.0;
+        copy.Clear();
+        FeatureSelectionChecks.EvidencePreserved(trainer, expected, true);
+        for (int mode = 0; mode < 4; mode = mode + 1) {
+            BasisTransition model = trainer.Model(mode);
+            double[] weights = FeatureSelectionChecks.CopyDoubles(model.Snapshot());
+            int[] bases = FeatureSelectionChecks.CopyInts(model.BasisSnapshot());
+            double[] changedWeights = model.Snapshot();
+            int[] changedBases = model.BasisSnapshot();
+            changedWeights[11] = 999.0;
+            changedBases[3] = -1;
+            FeatureSelectionChecks.SameDoubles(model.Snapshot(), weights, "Model Snapshot exposes internal coefficients");
+            FeatureSelectionChecks.SameInts(model.BasisSnapshot(), bases, "BasisSnapshot exposes internal basis IDs");
+        }
+    }
+
+    private static void RejectRestore(BasisTransition model, int[] bases, double[] coefficients, string message) {
+        double[] previous = FeatureSelectionChecks.CopyDoubles(model.Snapshot());
+        int[] previousBases = FeatureSelectionChecks.CopyInts(model.BasisSnapshot());
+        FeatureSelectionChecks.Reject((int ignored) => { model.Restore(bases, coefficients); }, message);
+        FeatureSelectionChecks.SameDoubles(model.Snapshot(), previous, "Invalid restore partially changed coefficient bits");
+        FeatureSelectionChecks.SameInts(model.BasisSnapshot(), previousBases, "Invalid restore partially changed basis IDs");
+    }
+
+    private static void BasisCheck() {
+        Numeric.Require(FeatureBasis.Count() == 3 && FeatureBasis.Name(0) == "square" && FeatureBasis.Name(1) == "sine"
+        && FeatureBasis.Name(2) == "absolute", "Feature library identity changed");
+        double nan = BitConverter.Int64BitsToDouble(9221120237041090560L);
+        double infinity = BitConverter.Int64BitsToDouble(9218868437227405312L);
+        for (int kind = 0; kind < 3; kind = kind + 1) {
+            BasisTransition model = new BasisTransition(kind);
+            Numeric.Require(model.Architecture() == "selected-basis-transition-v1" && model.NumericPayloadBytes() == 112,
+            "Invalid basis architecture or inference payload");
+            for (int operation = 0; operation < 4; operation = operation + 1) {
+                Numeric.Require(model.Basis(operation) == kind && model.Coefficient(operation, 0) == 0.0
+                && model.Coefficient(operation, 1) == 1.0 && model.Coefficient(operation, 2) == 0.0, "Basis model is not initially identity");
+                for (int i = 0; i < 5; i = i + 1) {
+                    double input = -1.0 + 0.5 * (double)i;
+                    Numeric.Require(Math.Abs(FeatureBasis.Value(input, kind) - FeatureSelectionChecks.Feature(input, kind)) < 1e-15
+                    && model.Predict(input, operation) == input, "Feature value or identity prediction mismatch");
+                }
+            }
+        }
+        BasisTransition restored = new BasisTransition(0);
+        int[] bases = restored.BasisSnapshot();
+        double[] coefficients = restored.Snapshot();
+        for (int operation = 0; operation < 4; operation = operation + 1) {
+            bases[operation] = operation % 3;
+            coefficients[operation * 3] = 0.1 * (double)operation;
+            coefficients[operation * 3 + 1] = -0.2;
+            coefficients[operation * 3 + 2] = 0.3;
+        }
+        coefficients[11] = -0.0;
+        restored.Restore(bases, coefficients);
+        FeatureSelectionChecks.SameInts(restored.BasisSnapshot(), bases, "Valid restore changed feature IDs");
+        FeatureSelectionChecks.SameDoubles(restored.Snapshot(), coefficients, "Valid restore changed coefficient bits");
+        bases[0] = -1;
+        coefficients[0] = nan;
+        Numeric.Require(restored.Basis(0) == 0 && restored.Coefficient(0, 0) == 0.0, "Restore retained caller arrays");
+        FeatureSelectionChecks.RejectRestore(restored, null, restored.Snapshot(), "Missing basis checkpoint arrays");
+        FeatureSelectionChecks.RejectRestore(restored, restored.BasisSnapshot(), null, "Missing basis checkpoint arrays");
+        FeatureSelectionChecks.RejectRestore(restored, new int[3], restored.Snapshot(), "Basis checkpoint shape mismatch");
+        FeatureSelectionChecks.RejectRestore(restored, restored.BasisSnapshot(), new double[11], "Basis checkpoint shape mismatch");
+        bases = restored.BasisSnapshot();
+        bases[0] = 2;
+        bases[3] = 3;
+        FeatureSelectionChecks.RejectRestore(restored, bases, restored.Snapshot(), "Invalid checkpoint feature basis");
+        bases[3] = -1;
+        FeatureSelectionChecks.RejectRestore(restored, bases, restored.Snapshot(), "Invalid checkpoint feature basis");
+        double[] invalid = new double[4];
+        invalid[0] = nan;
+        invalid[1] = infinity;
+        invalid[2] = 1000.01;
+        invalid[3] = -1000.01;
+        for (int i = 0; i < invalid.Length; i = i + 1) {
+            coefficients = restored.Snapshot();
+            coefficients[0] = 0.75;
+            coefficients[11] = invalid[i];
+            FeatureSelectionChecks.RejectRestore(restored, restored.BasisSnapshot(), coefficients, "Checkpoint basis coefficient out of bounds");
+        }
+        FeatureSelectionChecks.Reject((int ignored) => { FeatureBasis.Value(0.2, -1); }, "Invalid feature basis");
+        FeatureSelectionChecks.Reject((int ignored) => { FeatureBasis.Name(3); }, "Invalid feature basis");
+        FeatureSelectionChecks.Reject((int ignored) => { FeatureBasis.Value(nan, 0); }, "Feature input must be finite");
+        FeatureSelectionChecks.Reject((int ignored) => { FeatureBasis.Value(infinity, 1); }, "Feature input must be finite");
+        FeatureSelectionChecks.Reject((int ignored) => { BasisTransition rejected = new BasisTransition(3); }, "Invalid initial feature basis");
+        FeatureSelectionChecks.Reject((int ignored) => { restored.Basis(-1); }, "Invalid operation");
+        FeatureSelectionChecks.Reject((int ignored) => { restored.Coefficient(4, 0); }, "Invalid operation");
+        FeatureSelectionChecks.Reject((int ignored) => { restored.Coefficient(0, 3); }, "Coefficient index out of range");
+        FeatureSelectionChecks.Reject((int ignored) => { restored.Predict(nan, 0); }, "Prediction input must be finite");
+        FeatureSelectionChecks.Reject((int ignored) => { restored.Predict(0.2, 4); }, "Invalid operation");
+    }
+
+    private static FeatureSelectionTrainer GuardedTrainer(int size) {
+        FeatureSelectionTrainer trainer = new FeatureSelectionTrainer(size);
+        FeatureSelectionChecks.ObservePoints(trainer, 3, FeatureSelectionChecks.Targets(size, 3, 1, false),
+        FeatureSelectionChecks.Counts(size, 3, true), true, true);
+        trainer.Finish(3);
+        return trainer;
+    }
+
+    private static void RejectionCheck() {
+        int size = FeatureSelectionChecks.GridSize;
+        FeatureSelectionTrainer trainer = FeatureSelectionChecks.GuardedTrainer(size);
+        double[] targets = FeatureSelectionChecks.Targets(size, 0, 0, false);
+        double input = FeatureSelectionChecks.Input(1, size);
+        double nan = BitConverter.Int64BitsToDouble(9221120237041090560L);
+        double infinity = BitConverter.Int64BitsToDouble(9218868437227405312L);
+        trainer.Observe(new Sample(0, 1, input, targets[1]));
+        trainer.Observe(new Sample(0, 0, -1.0, targets[0]));
+        FeatureSelectionChecks.RejectTrainer(trainer, (int ignored) => { trainer.Observe(null); }, "Missing feature selection sample");
+        FeatureSelectionChecks.RejectTrainer(trainer, (int ignored) => { trainer.Observe(new Sample(-1, 1, input, targets[1])); }, "Invalid operation");
+        FeatureSelectionChecks.RejectTrainer(trainer, (int ignored) => { trainer.Observe(new Sample(4, 1, input, targets[1])); }, "Invalid operation");
+        FeatureSelectionChecks.RejectTrainer(trainer, (int ignored) => { trainer.Observe(new Sample(0, -1, input, 0.0)); }, "Feature selection grid index out of range");
+        FeatureSelectionChecks.RejectTrainer(trainer, (int ignored) => { trainer.Observe(new Sample(0, size, input, 0.0)); }, "Feature selection grid index out of range");
+        FeatureSelectionChecks.RejectTrainer(trainer, (int ignored) => { trainer.Observe(new Sample(0, 1, input + 0.001, targets[1])); }, "Sample does not match the training grid");
+        FeatureSelectionChecks.RejectTrainer(trainer, (int ignored) => { trainer.Observe(new Sample(0, 1, nan, targets[1])); }, "Prediction input must be finite");
+        FeatureSelectionChecks.RejectTrainer(trainer, (int ignored) => { trainer.Observe(new Sample(0, 1, input, nan)); }, "Feature selection target must be finite");
+        FeatureSelectionChecks.RejectTrainer(trainer, (int ignored) => { trainer.Observe(new Sample(0, 0, -1.0, infinity)); }, "Feature selection target must be finite");
+        FeatureSelectionChecks.RejectTrainer(trainer, (int ignored) => { trainer.Observe(new Sample(0, 1, input, targets[1] + 0.1)); }, "Conflicting label for an existing training grid point");
+        FeatureSelectionChecks.RejectTrainer(trainer, (int ignored) => { trainer.Observe(new Sample(0, 0, -1.0, targets[0] + 0.1)); }, "Conflicting label for an existing training grid point");
+        FeatureSelectionChecks.RejectTrainer(trainer, (int ignored) => { trainer.Observe(new Sample(3, 0, -1.0, 0.0)); }, "Cannot observe a completed operation");
+        FeatureSelectionChecks.RejectTrainer(trainer, (int ignored) => { trainer.Finish(3); }, "Feature selection operation already completed");
+        FeatureSelectionChecks.RejectTrainer(trainer, (int ignored) => { trainer.Finish(-1); }, "Invalid feature selection operation");
+        FeatureSelectionChecks.RejectTrainer(trainer, (int ignored) => { trainer.Finish(4); }, "Invalid feature selection operation");
+        FeatureSelectionChecks.RejectTrainer(trainer, (int ignored) => { trainer.Model(-1); }, "Invalid basis model mode");
+        FeatureSelectionChecks.RejectTrainer(trainer, (int ignored) => { trainer.Model(4); }, "Invalid basis model mode");
+        int[] counts = FeatureSelectionChecks.Counts(size, 0, true);
+        FeatureSelectionChecks.ObservePoints(trainer, 0, targets, counts, true, true);
+        counts[0] = 2;
+        counts[1] = 2;
+        trainer.Finish(0);
+        FeatureSelectionChecks.CheckEvidence(FeatureSelectionChecks.EvidenceFor(trainer, 0), 0, targets, counts);
+        FeatureSelectionChecks.Reject((int ignored) => { FeatureSelectionTrainer rejected = new FeatureSelectionTrainer(7); }, "Invalid feature selection training grid");
+        FeatureSelectionChecks.Reject((int ignored) => { FeatureSelectionTrainer rejected = new FeatureSelectionTrainer(10); }, "Invalid feature selection training grid");
+        FeatureSelectionChecks.Reject((int ignored) => { FeatureSelectionTrainer rejected = new FeatureSelectionTrainer(TransitionSpace.MaximumTrainingGridSize + 4); }, "Invalid feature selection training grid");
+    }
+
+    private static void FinishFailureCheck() {
+        int size = 8;
+        double[] targets = FeatureSelectionChecks.Targets(size, 0, 0, false);
+        int[] counts = FeatureSelectionChecks.Counts(size, 0, true);
+        FeatureSelectionTrainer missing = FeatureSelectionChecks.GuardedTrainer(size);
+        counts[4] = 0;
+        FeatureSelectionChecks.ObservePoints(missing, 0, targets, counts, true, true);
+        FeatureSelectionChecks.RejectTrainer(missing, (int ignored) => { missing.Finish(0); }, "Missing selection grid point");
+        missing.Observe(new Sample(0, 4, FeatureSelectionChecks.Input(4, size), targets[4]));
+        counts[4] = 1;
+        missing.Finish(0);
+        FeatureSelectionChecks.CheckEvidence(FeatureSelectionChecks.EvidenceFor(missing, 0), 0, targets, counts);
+        FeatureSelectionTrainer rank = FeatureSelectionChecks.GuardedTrainer(size);
+        rank.Observe(new Sample(0, 0, -1.0, targets[0]));
+        rank.Observe(new Sample(0, 4, FeatureSelectionChecks.Input(4, size), targets[4]));
+        rank.Observe(new Sample(0, 1, FeatureSelectionChecks.Input(1, size), targets[1]));
+        FeatureSelectionChecks.RejectTrainer(rank, (int ignored) => { rank.Finish(0); }, "Insufficient basis fit observations");
+        for (int i = 0; i < 3; i = i + 1) { rank.Observe(new Sample(0, 1, FeatureSelectionChecks.Input(1, size), targets[1])); }
+        FeatureSelectionChecks.RejectTrainer(rank, (int ignored) => { rank.Finish(0); }, "Singular basis normal equation");
+        for (int i = 2; i < size; i = i + 1) {
+            if (i != 4) { rank.Observe(new Sample(0, i, FeatureSelectionChecks.Input(i, size), targets[i])); }
+        }
+        counts[1] = 4;
+        rank.Finish(0);
+        FeatureSelectionChecks.CheckEvidence(FeatureSelectionChecks.EvidenceFor(rank, 0), 0, targets, counts);
+        FeatureSelectionTrainer score = FeatureSelectionChecks.GuardedTrainer(size);
+        FeatureSelectionTrainer refit = FeatureSelectionChecks.GuardedTrainer(size);
+        for (int i = 0; i < size; i = i + 1) {
+            double input = FeatureSelectionChecks.Input(i, size);
+            score.Observe(new Sample(0, i, input, i % 4 == 0 ? 1e200 : targets[i]));
+            refit.Observe(new Sample(0, i, input, i % 4 == 0 ? 1e6 : targets[i]));
+        }
+        FeatureSelectionChecks.RejectTrainer(score, (int ignored) => { score.Finish(0); }, "Non-finite selection squared error");
+        FeatureSelectionChecks.RejectTrainer(refit, (int ignored) => { refit.Finish(0); }, "Basis coefficient out of bounds");
+        FeatureSelectionTrainer overflow = FeatureSelectionChecks.GuardedTrainer(size);
+        double fitInput = FeatureSelectionChecks.Input(1, size);
+        overflow.Observe(new Sample(0, 1, fitInput, 6e307));
+        FeatureSelectionChecks.RejectTrainer(overflow, (int ignored) => { overflow.Observe(new Sample(0, 1, fitInput, 6e307)); },
+        "Non-finite basis sufficient statistics");
+    }
+
+    private static void CapacityCheck() {
+        FeatureSelectionTrainer trainer = new FeatureSelectionTrainer(FeatureSelectionChecks.GridSize);
+        double[] targets = FeatureSelectionChecks.Targets(FeatureSelectionChecks.GridSize, 0, 0, false);
+        int[] counts = FeatureSelectionChecks.Counts(FeatureSelectionChecks.GridSize, 0, true);
+        for (int round = 0; round < 32; round = round + 1) {
+            FeatureSelectionChecks.ObservePoints(trainer, 0, targets, counts, true, true);
+            FeatureSelectionChecks.CheckCounters(trainer, FeatureSelectionChecks.GridSize, 48 * (round + 1), 16 * (round + 1), 0);
+            Numeric.Require(trainer.Evidence().Count == 0, "Repeated samples grew completed evidence");
+        }
+        for (int i = 0; i < counts.Length; i = i + 1) { counts[i] = 32; }
+        trainer.Finish(0);
+        FeatureSelectionChecks.CheckEvidence(FeatureSelectionChecks.EvidenceFor(trainer, 0), 0, targets, counts);
+        FeatureSelectionChecks.CheckCounters(trainer, FeatureSelectionChecks.GridSize, 48 * 32, 16 * 32, 1);
+    }
+
+    private static JsonValue Ints(int[] values) {
+        JsonValue result = JsonValue.NewArray();
+        for (int i = 0; i < values.Length; i = i + 1) { result.AppendInt(values[i]); }
+        return result;
+    }
+
+    private static JsonValue Doubles(double[] values) {
+        JsonValue result = JsonValue.NewArray();
+        for (int i = 0; i < values.Length; i = i + 1) { result.AppendDouble(values[i]); }
+        return result;
+    }
+
+    private static JsonValue EvidenceJson(FeatureSelectionEvidence evidence) {
+        JsonValue result = JsonValue.NewObject();
+        result.PutInt("operation", evidence.operation);
+        result.PutInt("fitSamples", evidence.fitSamples);
+        result.PutInt("selectionSamples", evidence.selectionSamples);
+        result.PutInt("selectedBasis", evidence.selectedBasis);
+        result.Put("gridCounts", FeatureSelectionChecks.Ints(evidence.gridCounts));
+        result.Put("candidateCoefficients", FeatureSelectionChecks.Doubles(evidence.candidateCoefficients));
+        result.Put("selectionMse", FeatureSelectionChecks.Doubles(evidence.selectionMse));
+        result.Put("refitCoefficients", FeatureSelectionChecks.Doubles(evidence.refitCoefficients));
+        result.PutDouble("runnerUpGap", evidence.runnerUpGap);
+        return result;
+    }
+
+    private static JsonValue CounterJson(FeatureSelectionTrainer trainer) {
+        JsonValue result = JsonValue.NewObject();
+        result.PutInt("observedSamples", trainer.ObservedSamples());
+        result.PutInt("fitSamples", trainer.FitSamples());
+        result.PutInt("selectionSamples", trainer.SelectionSamples());
+        result.PutInt("candidateFitObservations", trainer.CandidateFitObservations());
+        result.PutInt("solveCount", trainer.SolveCount());
+        result.PutInt("selectionPredictions", trainer.SelectionPredictions());
+        result.PutInt("refitPointInsertions", trainer.RefitPointInsertions());
+        result.PutInt("stateBytes", trainer.StateBytes());
+        result.PutInt("solveScratchBytes", trainer.SolveScratchBytes());
+        return result;
+    }
+
+    private static JsonValue Trace() {
+        int size = 8;
+        FeatureSelectionTrainer trainer = new FeatureSelectionTrainer(size);
+        JsonValue samples = JsonValue.NewArray();
+        int[] order = FeatureSelectionChecks.FinishOrder();
+        for (int stage = 0; stage < order.Length; stage = stage + 1) {
+            int operation = order[stage];
+            double[] targets = FeatureSelectionChecks.Targets(size, operation, operation, false);
+            int[] counts = FeatureSelectionChecks.Counts(size, operation, false);
+            FeatureSelectionChecks.ObservePoints(trainer, operation, targets, counts, true, true);
+            trainer.Finish(operation);
+            FeatureSelectionEvidence evidence = FeatureSelectionChecks.EvidenceFor(trainer, operation);
+            FeatureSelectionChecks.CheckEvidence(evidence, operation, targets, counts);
+            FeatureSelectionChecks.CheckPublished(trainer, evidence);
+            for (int i = 0; i < size; i = i + 1) {
+                JsonValue sample = JsonValue.NewObject();
+                sample.PutInt("operation", operation);
+                sample.PutInt("gridIndex", i);
+                sample.PutDouble("input", FeatureSelectionChecks.Input(i, size));
+                sample.PutDouble("target", targets[i]);
+                sample.PutInt("count", counts[i]);
+                samples.Append(sample);
+            }
+        }
+        List<FeatureSelectionEvidence> completed = trainer.Evidence();
+        JsonValue evidenceJson = JsonValue.NewArray();
+        int fit = 0;
+        int selection = 0;
+        for (int i = 0; i < completed.Count; i = i + 1) {
+            Numeric.Require(completed[i].operation == i, "Trace evidence is not complete and ordered");
+            evidenceJson.Append(FeatureSelectionChecks.EvidenceJson(completed[i]));
+            fit = fit + completed[i].fitSamples;
+            selection = selection + completed[i].selectionSamples;
+        }
+        FeatureSelectionChecks.CheckCounters(trainer, size, fit, selection, 4);
+        JsonValue models = JsonValue.NewArray();
+        for (int mode = 0; mode < 4; mode = mode + 1) {
+            JsonValue model = JsonValue.NewObject();
+            model.PutInt("mode", mode);
+            model.Put("bases", FeatureSelectionChecks.Ints(trainer.Model(mode).BasisSnapshot()));
+            model.Put("coefficients", FeatureSelectionChecks.Doubles(trainer.Model(mode).Snapshot()));
+            models.Append(model);
+        }
+        JsonValue result = JsonValue.NewObject();
+        result.PutInt("schemaVersion", 1);
+        result.PutInt("trainingGridSize", size);
+        result.PutInt("selectionStride", 4);
+        result.Put("finishOrder", FeatureSelectionChecks.Ints(order));
+        result.Put("samples", samples);
+        result.Put("evidence", evidenceJson);
+        result.Put("models", models);
+        result.Put("counters", FeatureSelectionChecks.CounterJson(trainer));
+        return result;
+    }
+
+    public static JsonValue Run(ExperimentConfig config) {
+        Numeric.Require(config.Selection(), "Feature selection checks require protocol 4");
+        FeatureSelectionChecks.BasisCheck();
+        FeatureSelectionChecks.NonlinearCheck();
+        FeatureSelectionChecks.AffineTieCheck();
+        FeatureSelectionChecks.HoldoutSeparationCheck();
+        FeatureSelectionChecks.RejectionCheck();
+        FeatureSelectionChecks.FinishFailureCheck();
+        FeatureSelectionChecks.CapacityCheck();
+        return FeatureSelectionChecks.Trace();
+    }
+}

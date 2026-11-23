@@ -1,0 +1,914 @@
+using System.Collections.Generic;
+using Growth.Core;
+using Growth.Models;
+
+namespace Growth.Application;
+
+public class TaskTextBinding {
+    public ListRequirement selection;
+    public RequirementExpression expression;
+    public int values;
+    public int x = TaskGraphStage.Unbound;
+    public int y = TaskGraphStage.Unbound;
+    public string test = "";
+    public TaskTextBinding condition;
+    public TaskTextBinding whenTrue;
+    public TaskTextBinding whenFalse;
+    public int repeatCount;
+    public TaskTextBinding seed;
+    public TaskTextBinding body;
+    public TaskTextBinding[] block;
+    public string[] blockNames;
+
+    public TaskTextBinding(ListRequirement selection, int input) {
+        this.selection = selection;
+        this.values = input;
+    }
+
+    public TaskTextBinding(RequirementExpression expression, int[] inputs) {
+        this.expression = expression;
+        this.x = inputs[0];
+        this.y = inputs[1];
+        this.values = inputs[2];
+    }
+
+    internal TaskTextBinding(string test, TaskTextBinding condition, TaskTextBinding whenTrue, TaskTextBinding whenFalse) {
+        this.test = test;
+        this.condition = condition;
+        this.whenTrue = whenTrue;
+        this.whenFalse = whenFalse;
+    }
+
+    internal TaskTextBinding(int count, TaskTextBinding seed, TaskTextBinding body) {
+        this.repeatCount = count;
+        this.seed = seed;
+        this.body = body;
+    }
+
+    internal TaskTextBinding(TaskTextBinding[] block, string[] names) {
+        this.block = block;
+        this.blockNames = names;
+    }
+
+    public int ResultType() {
+        if (this.selection != null) { return this.selection.Output() == 0 ? 1 : 0; }
+        if (this.condition != null) { return this.whenTrue.ResultType(); }
+        if (this.seed != null) { return this.seed.ResultType(); }
+        if (this.block != null) { return this.block[this.block.Length - 1].ResultType(); }
+        return this.expression.type;
+    }
+
+    public string Key() { return this.expression == null ? "" : this.expression.key; }
+
+    public TaskGraphStage BuildStage() {
+        if (this.selection != null) { return new TaskGraphStage(this.selection, this.values); }
+        if (this.condition != null) {
+            return new TaskGraphStage(new TaskGraphConditional(this.test, this.condition.BuildStage(),
+            this.whenTrue.BuildStage(), this.whenFalse.BuildStage()));
+        }
+        if (this.seed != null) {
+            return new TaskGraphStage(new TaskGraphRepeat(this.repeatCount, this.seed.BuildStage(), this.body.BuildStage()));
+        }
+        if (this.block != null) {
+            TaskGraphStage[] stages = new TaskGraphStage[this.block.Length];
+            for (int i = 0; i < stages.Length; i = i + 1) { stages[i] = this.block[i].BuildStage(); }
+            return new TaskGraphStage(new TaskGraphBlock(stages));
+        }
+        return new TaskGraphStage(this.expression.BuildProgram(), this.values, this.x, this.y);
+    }
+
+    public bool SameStage(TaskTextBinding other) {
+        if (this.condition != null) {
+            return other.condition != null && this.test == other.test && this.condition.SameStage(other.condition)
+            && this.whenTrue.SameStage(other.whenTrue) && this.whenFalse.SameStage(other.whenFalse);
+        }
+        if (this.seed != null) {
+            return other.seed != null && this.repeatCount == other.repeatCount && this.seed.SameStage(other.seed) && this.body.SameStage(other.body);
+        }
+        if (this.block != null) {
+            if (other.block == null || this.block.Length != other.block.Length) { return false; }
+            for (int i = 0; i < this.block.Length; i = i + 1) {
+                if (!this.block[i].SameStage(other.block[i])) { return false; }
+            }
+            return true;
+        }
+        // The list requirement at a given stage is fixed by the text.
+        return this.values == other.values && this.x == other.x && this.y == other.y && this.Key() == other.Key();
+    }
+}
+
+public class TaskTextPlan {
+    public int status;
+    public int stage;
+    public string detail;
+    public TaskTextBinding[] bindings;
+    public string clarification = "unresolved";
+    public int relatedStage = -1;
+
+    public TaskTextPlan(int status, int stage, string detail) {
+        this.status = status;
+        this.stage = stage;
+        this.detail = detail;
+    }
+}
+
+class TaskTextPath {
+    public TaskTextPath previous;
+    public TaskTextBinding binding;
+    public int divergence;
+
+    public TaskTextPath(TaskTextPath previous, TaskTextBinding binding, int divergence) {
+        this.previous = previous;
+        this.binding = binding;
+        this.divergence = divergence;
+    }
+
+    public void Merge(TaskTextPath other, int index) {
+        if (other.divergence < this.divergence) { this.divergence = other.divergence; }
+        TaskTextPath left = this;
+        TaskTextPath right = other;
+        while (left != right && index >= 0) {
+            if (!left.binding.SameStage(right.binding) && index < this.divergence) { this.divergence = index; }
+            left = left.previous;
+            right = right.previous;
+            index = index - 1;
+        }
+    }
+}
+
+class TaskTextParse {
+    public int[] ports;
+    public RequirementAlternatives alternatives;
+
+    public TaskTextParse(int[] ports, RequirementAlternatives alternatives) {
+        this.ports = ports;
+        this.alternatives = alternatives;
+    }
+
+    public bool Matches(int[] candidate) {
+        for (int i = 0; i < candidate.Length; i = i + 1) {
+            if (this.ports[i] != candidate[i]) { return false; }
+        }
+        return true;
+    }
+}
+
+class TaskTextExpression {
+    public string[] terms;
+    public int[] references;
+    public int sourceCount;
+    public List<TaskTextParse> parses = new List<TaskTextParse>();
+
+    public TaskTextExpression(string[] terms, int[] references, int sourceCount) {
+        this.terms = terms;
+        this.references = references;
+        this.sourceCount = sourceCount;
+    }
+}
+
+class TaskTextBranch {
+    public string name = "";
+    public TaskTextExpression expression;
+    public string test;
+    public TaskTextExpression condition;
+    public TaskTextBranch whenTrue;
+    public TaskTextBranch whenFalse;
+    public int repeatCount;
+    public TaskTextExpression seed;
+    public TaskTextExpression body;
+    public TaskTextExpression[] completedTails;
+    public TaskTextBranch[] block;
+
+    public TaskTextBranch(TaskTextExpression expression) { this.expression = expression; }
+    public TaskTextBranch(TaskTextBranch[] block) { this.block = block; }
+
+    public TaskTextBranch(string test, TaskTextExpression condition, TaskTextBranch whenTrue, TaskTextBranch whenFalse) {
+        this.test = test;
+        this.condition = condition;
+        this.whenTrue = whenTrue;
+        this.whenFalse = whenFalse;
+    }
+
+    public TaskTextBranch(int count, TaskTextExpression seed, TaskTextExpression body) {
+        this.repeatCount = count;
+        this.seed = seed;
+        this.body = body;
+    }
+}
+
+class TaskTextBlockChoices {
+    public TaskTextBranch[] stages;
+    public TaskTextBinding[] selected;
+    public TaskTextBinding[] alternatives;
+    public TaskTextBinding[] results = new TaskTextBinding[4];
+    private string[] names;
+
+    public TaskTextBlockChoices(TaskTextBranch[] stages) {
+        this.stages = stages;
+        this.selected = new TaskTextBinding[stages.Length];
+        this.alternatives = new TaskTextBinding[stages.Length];
+        this.names = new string[stages.Length];
+        for (int i = 0; i < stages.Length; i = i + 1) { this.names[i] = stages[i].name; }
+    }
+
+    public TaskTextBinding Capture(int replace) {
+        TaskTextBinding[] bindings = new TaskTextBinding[this.selected.Length];
+        for (int i = 0; i < bindings.Length; i = i + 1) {
+            bindings[i] = i == replace ? this.alternatives[i] : this.selected[i];
+        }
+        return new TaskTextBinding(bindings, this.names);
+    }
+}
+
+class TaskTextRecovery {
+    public TaskTextPath[] prefix;
+    public int nextTier;
+
+    public TaskTextRecovery(TaskTextPath[] prefix, int nextTier) {
+        this.prefix = prefix;
+        this.nextTier = nextTier;
+    }
+}
+
+public class TaskTextPlanner {
+    private const int LastRecoveryTier = 4;
+    private const int ImplicitResult = -3;
+    private const int MaximumCharts = 32;
+    private const int MaximumTerms = 96;
+    // Outer, block-local and carry type bits occupy distinct positions.
+    private const int LocalTypeStart = TaskGraphProgram.MaximumStages;
+    private const int CarryTypeBit = TaskTextPlanner.LocalTypeStart + TaskGraphStage.MaximumLocalSlots;
+    private TaskTextStage[] text;
+    private int requiredResultType;
+    private TaskTextPath[] paths;
+    private TaskTextRecovery[] recoveries;
+    private TaskTextBranch[] branches;
+    private int index;
+    private int chartBudgetUsed;
+    private int exhaustedAt = -1;
+
+    public TaskTextPlanner(TaskTextStage[] text, int requiredResultType = -1) {
+        this.text = text;
+        this.requiredResultType = requiredResultType;
+        this.paths = new TaskTextPath[]{ new TaskTextPath(null, null, text.Length) };
+        this.recoveries = new TaskTextRecovery[text.Length];
+        this.branches = new TaskTextBranch[text.Length];
+    }
+
+    // Extend through the requested stage, replaying a suffix only after a proven type dead end.
+    public TaskTextPlan Advance(RequirementPredictor predictor) {
+        int target = this.index;
+        int tier = 0;
+        TaskTextPlan deepestFailure = null;
+        while (this.index <= target) {
+            bool retryable;
+            TaskTextPlan failure = this.AdvanceStage(predictor, tier, out retryable);
+            tier = 0;
+            if (failure == null) { continue; }
+            if (!retryable || this.exhaustedAt >= 0) { return failure; }
+            if (deepestFailure == null || failure.stage > deepestFailure.stage) { deepestFailure = failure; }
+            for (int i = this.index - 1; i >= 0; i = i - 1) {
+                TaskTextRecovery recovery = this.recoveries[i];
+                if (recovery == null) { continue; }
+                this.recoveries[i] = null;
+                this.index = i;
+                this.paths = recovery.prefix;
+                tier = recovery.nextTier;
+                break;
+            }
+            if (tier == 0) { return deepestFailure; }
+        }
+        return null;
+    }
+
+    private TaskTextPlan AdvanceStage(RequirementPredictor predictor, int tier, out bool retryable) {
+        retryable = false;
+        TaskTextStage step = this.text[this.index];
+        if (step.error != "") { return new TaskTextPlan(step.errorStatus, this.index, step.error); }
+        if (step.name != "") {
+            int previous = this.Find(step.name);
+            if (previous >= 0) {
+                TaskTextPlan conflict = new TaskTextPlan(2, this.index, "Duplicate result name: " + step.name);
+                conflict.clarification = "conflict";
+                conflict.relatedStage = previous;
+                return conflict;
+            }
+        }
+
+        TaskTextBranch branch = null;
+        ListRequirement selection = null;
+        int listInput = TaskGraphStage.OriginalValues;
+        if (step.selection != null) {
+            if (step.selection.status != 0) {
+                TaskTextPlan issue = new TaskTextPlan(step.selection.status, this.index, step.selection.detail);
+                issue.clarification = step.selection.clarification;
+                return issue;
+            }
+            selection = step.selection.requirement;
+            if (selection.Target() != 0) { return new TaskTextPlan(1, this.index, "Task graph list stage requires Python target"); }
+            if (step.input != "") {
+                string[] words = TaskTextPlanner.ExpressionWords(step.input);
+                if (words == null) { return new TaskTextPlan(1, this.index, "Invalid list input reference"); }
+                int length;
+                listInput = this.Resolve(words, 0, null, false, out length);
+                if (length != words.Length || listInput == TaskGraphStage.Unbound) {
+                    return new TaskTextPlan(1, this.index, "List input requires an earlier list result or the original values");
+                }
+            }
+        } else {
+            branch = this.branches[this.index];
+            if (branch == null) {
+                TaskTextPlan failure = this.ReadStage(step, out branch);
+                if (failure != null) { return failure; }
+                this.branches[this.index] = branch;
+            }
+        }
+
+        // A prefix's output types determine all future binding eligibility. Keep one
+        // representative and the first differing stage for equivalent type sequences.
+        TaskTextPath[] next = new TaskTextPath[this.paths.Length * 2];
+        bool extended;
+        if (selection != null) {
+            extended = this.ExtendSelection(next, selection, listInput);
+        } else if (branch.seed != null) {
+            extended = this.ExtendRepeat(next, branch, predictor);
+        } else {
+            extended = tier == 0 && this.ExtendBranch(next, branch, predictor);
+            TaskTextExpression expression = branch.expression;
+            if (!extended && this.exhaustedAt < 0) {
+                if (branch.condition != null) {
+                    // Keep a fully written conditional ahead of any arm completion.
+                    extended = this.ExtendBranch(next, branch, predictor, -1, true);
+                } else if (expression != null && step.continuation && this.index > 0) {
+                    extended = this.CompleteContinuation(next, expression, predictor, tier == 0 ? 1 : tier);
+                }
+            }
+        }
+        int resultType = this.index + 1 == this.text.Length ? this.requiredResultType : -1;
+        if (resultType >= 0 && this.exhaustedAt < 0) {
+            bool any = false;
+            bool compatible = false;
+            for (int types = 0; types < next.Length; types = types + 1) {
+                if (next[types] == null) { continue; }
+                any = true;
+                if (((types >> this.index) & 1) == resultType) {
+                    compatible = true;
+                    break;
+                }
+            }
+            if (any && !compatible) {
+                retryable = true;
+                TaskTextPlan conflict = new TaskTextPlan(1, this.index, "No complete task graph has the required result type");
+                conflict.clarification = "output-conflict";
+                return conflict;
+            }
+        }
+        if (!extended) {
+            if (this.exhaustedAt >= 0) { return this.BudgetFailure(); }
+            retryable = true;
+            string detail = branch != null && branch.seed != null ? "Repeat requires compatible seed and body expressions of the same type"
+            : "No compatible stage binding extends the preceding stages";
+            return new TaskTextPlan(1, this.index, detail);
+        }
+        this.paths = next;
+        this.index = this.index + 1;
+        return null;
+    }
+
+    public TaskTextPlan Finish() {
+        TaskTextPath unique = null;
+        for (int types = 0; types < this.paths.Length; types = types + 1) {
+            TaskTextPath candidate = this.paths[types];
+            if (candidate == null || (this.requiredResultType >= 0 && candidate.binding.ResultType() != this.requiredResultType)) { continue; }
+            if (unique == null) { unique = candidate; }
+            else { unique.Merge(candidate, this.index - 1); }
+        }
+        if (unique != null && unique.divergence < this.index) {
+            TaskTextPlan ambiguity = new TaskTextPlan(2, unique.divergence, "Multiple complete task graphs satisfy the type and binding constraints");
+            ambiguity.clarification = "ambiguous";
+            return ambiguity;
+        }
+        if (this.exhaustedAt >= 0) { return this.BudgetFailure(); }
+        if (unique == null) { return new TaskTextPlan(1, this.index - 1, "No complete task graph has the required result type"); }
+        TaskTextPlan plan = new TaskTextPlan(0, -1, "");
+        plan.bindings = new TaskTextBinding[this.index];
+        for (int i = this.index - 1; i >= 0; i = i - 1) {
+            plan.bindings[i] = unique.binding;
+            unique = unique.previous;
+        }
+        return plan;
+    }
+
+    private void Add(TaskTextPath[] next, int types, TaskTextBinding binding) {
+        TaskTextPath previous = this.paths[types];
+        TaskTextPath candidate = new TaskTextPath(previous, binding, previous.divergence);
+        int target = types | (binding.ResultType() << this.index);
+        if (next[target] == null) { next[target] = candidate; }
+        else { next[target].Merge(candidate, this.index); }
+    }
+
+    private bool ExtendSelection(TaskTextPath[] next, ListRequirement selection, int reference) {
+        bool extended = false;
+        bool choosesSource = reference == TaskTextPlanner.ImplicitResult;
+        int count = choosesSource ? this.index : 1;
+        for (int types = 0; types < this.paths.Length; types = types + 1) {
+            if (this.paths[types] == null) { continue; }
+            for (int source = 0; source < count; source = source + 1) {
+                int input = choosesSource ? source : reference;
+                if (TaskTextPlanner.TypeOf(input, types) != 1) { continue; }
+                this.Add(next, types, new TaskTextBinding(selection, input));
+                extended = true;
+            }
+        }
+        return extended;
+    }
+
+    private bool ExtendBranch(TaskTextPath[] next, TaskTextBranch branch, RequirementPredictor predictor,
+    int resultType = -1, bool completeArms = false) {
+        bool extended = false;
+        for (int types = 0; types < this.paths.Length; types = types + 1) {
+            if (this.paths[types] == null) { continue; }
+            TaskTextBinding[] bindings = this.BranchBindings(branch, predictor, types, 0, completeArms);
+            for (int i = 0; i < bindings.Length; i = i + 1) {
+                if (bindings[i] == null) { continue; }
+                this.Add(next, types, bindings[i]);
+                extended = extended || resultType < 0 || bindings[i].ResultType() == resultType;
+            }
+        }
+        return extended;
+    }
+
+    private TaskTextPlan ReadStage(TaskTextStage step, out TaskTextBranch branch) {
+        if (step.conditional != null) { return this.ReadConditional(step.conditional, new List<string>(), out branch); }
+        if (step.repeat == null) { return this.ReadPlain(step.expression, null, out branch); }
+        branch = null;
+        TaskTextExpression seed;
+        TaskTextExpression body;
+        TaskTextPlan failure = this.ReadExpression(step.repeat.seed, null, false, out seed);
+        if (failure != null) { return failure; }
+        failure = this.ReadExpression(step.repeat.body, null, true, out body);
+        if (failure != null) { return failure; }
+        branch = new TaskTextBranch(step.repeat.count, seed, body);
+        return null;
+    }
+
+    private TaskTextPlan ReadConditional(TaskTextConditional conditional, List<string> locals, out TaskTextBranch branch) {
+        branch = null;
+        TaskTextExpression condition;
+        TaskTextBranch whenTrue;
+        TaskTextBranch whenFalse;
+        TaskTextPlan failure = this.ReadExpression(conditional.condition, locals, false, out condition);
+        if (failure != null) { return failure; }
+        failure = this.ReadArm(conditional.whenTrue, locals, out whenTrue);
+        if (failure != null) { return failure; }
+        failure = this.ReadArm(conditional.whenFalse, locals, out whenFalse);
+        if (failure != null) { return failure; }
+        branch = new TaskTextBranch(conditional.test, condition, whenTrue, whenFalse);
+        return null;
+    }
+
+    private TaskTextPlan ReadArm(TaskTextArm arm, List<string> locals, out TaskTextBranch branch) {
+        if (arm.conditional != null) { return this.ReadConditional(arm.conditional, locals, out branch); }
+        if (arm.block != null) { return this.ReadBlock(arm.block, locals, out branch); }
+        return this.ReadPlain(arm.expression, locals, out branch);
+    }
+
+    private TaskTextPlan ReadBlock(List<TaskTextArm> steps, List<string> locals, out TaskTextBranch branch) {
+        branch = null;
+        TaskTextBranch[] block = new TaskTextBranch[steps.Count];
+        int scope = locals.Count;
+        try {
+            for (int i = 0; i < steps.Count; i = i + 1) {
+                string name = steps[i].name;
+                if (name != "" && locals.Contains(name)) { return new TaskTextPlan(2, this.index, "Duplicate local result name: " + name); }
+                TaskTextBranch step;
+                TaskTextPlan failure = this.ReadArm(steps[i], locals, out step);
+                if (failure != null) { return failure; }
+                step.name = name;
+                block[i] = step;
+                if (name != "") { locals.Add(name); }
+            }
+        } finally {
+            while (locals.Count > scope) { locals.RemoveAt(locals.Count - 1); }
+        }
+        branch = new TaskTextBranch(block);
+        return null;
+    }
+
+    private TaskTextPlan ReadPlain(string text, List<string> locals, out TaskTextBranch branch) {
+        TaskTextExpression expression;
+        TaskTextPlan failure = this.ReadExpression(text, locals, false, out expression);
+        branch = failure == null ? new TaskTextBranch(expression) : null;
+        return failure;
+    }
+
+    private TaskTextBinding[] BranchBindings(TaskTextBranch branch, RequirementPredictor predictor, int types,
+    int localCount, bool completeArms) {
+        if (branch.expression != null) { return this.ArmBindings(branch, predictor, types, localCount, completeArms); }
+        if (branch.block != null) {
+            TaskTextBlockChoices choices = new TaskTextBlockChoices(branch.block);
+            this.ExtendBlock(choices, predictor, types, localCount, 0, completeArms);
+            return choices.results;
+        }
+
+        TaskTextBinding[] tests = this.ExpressionBindings(branch.condition, predictor, types);
+        TaskTextBinding[] bindings = new TaskTextBinding[4];
+        if (completeArms && tests[0] == null) { return bindings; }
+        TaskTextBinding[] trueBindings = this.BranchBindings(branch.whenTrue, predictor, types, localCount, completeArms);
+        TaskTextBinding[] falseBindings = this.BranchBindings(branch.whenFalse, predictor, types, localCount, completeArms);
+        // The enclosing branch and later stages constrain only the common result type.
+        for (int c = 0; c < 2 && tests[c] != null; c = c + 1) {
+            for (int t = 0; t < trueBindings.Length; t = t + 1) {
+                TaskTextBinding yes = trueBindings[t];
+                if (yes == null) { continue; }
+                int first = yes.ResultType() * 2;
+                for (int f = first; f < first + 2 && falseBindings[f] != null && bindings[first + 1] == null; f = f + 1) {
+                    TaskTextPlanner.KeepBinding(bindings, first, new TaskTextBinding(branch.test, tests[c], yes, falseBindings[f]));
+                }
+            }
+        }
+        return bindings;
+    }
+
+    private TaskTextBinding[] ArmBindings(TaskTextBranch branch, RequirementPredictor predictor, int types,
+    int localCount, bool completeArms) {
+        TaskTextExpression expression = branch.expression;
+        TaskTextBinding[] bindings = this.ExpressionBindings(expression, predictor, types);
+        if (!completeArms || bindings[0] != null || bindings[2] != null || this.exhaustedAt >= 0
+        || this.index + localCount == 0 || !TaskTextPlanner.CanAppendOperand(expression)) { return bindings; }
+        // Only the inserted operand can choose local slots. Written "the result" still refers to an outer stage.
+        int source = TaskTextPlanner.ImplicitResult - expression.sourceCount;
+        TaskTextExpression[] completions = this.TrailingCompletions(branch, expression, source, expression.sourceCount + 1);
+        for (int i = 0; i < completions.Length; i = i + 1) {
+            if (completions[i] == null) { continue; }
+            TaskTextBinding[] candidates = this.ExpressionBindings(completions[i], predictor, types, localCount);
+            for (int slot = 0; slot < candidates.Length; slot = slot + 1) {
+                if (candidates[slot] == null) { continue; }
+                int first = (slot / 2) * 2;
+                if (bindings[first + 1] == null) { TaskTextPlanner.KeepBinding(bindings, first, candidates[slot]); }
+            }
+        }
+        return bindings;
+    }
+
+    private TaskTextExpression[] TrailingCompletions(TaskTextBranch branch, TaskTextExpression expression, int source, int sourceCount) {
+        if (branch.completedTails == null) {
+            int end = expression.terms.Length;
+            TaskTextExpression[] completions = new TaskTextExpression[2];
+            completions[0] = this.Completion(expression, end, "", source, sourceCount);
+            completions[1] = this.Completion(expression, end, "of", source, sourceCount);
+            branch.completedTails = completions;
+        }
+        return branch.completedTails;
+    }
+
+    private bool ExtendRepeat(TaskTextPath[] next, TaskTextBranch repeat, RequirementPredictor predictor) {
+        TaskTextExpression body = repeat.body;
+        bool canComplete;
+        bool extended = this.ExtendRepeatBody(next, repeat, body, predictor, out canComplete);
+        // A written body keeps its precedence even when its result disagrees with the seed.
+        if (!canComplete || this.exhaustedAt >= 0 || !TaskTextPlanner.CanAppendOperand(body)) { return extended; }
+        TaskTextExpression[] completions = this.TrailingCompletions(repeat, body, TaskGraphStage.LoopCarry, body.sourceCount);
+        for (int i = 0; i < completions.Length; i = i + 1) {
+            TaskTextExpression completed = completions[i];
+            if (completed == null) { continue; }
+            extended = this.ExtendRepeatBody(next, repeat, completed, predictor, out canComplete) || extended;
+        }
+        return extended;
+    }
+
+    private bool ExtendRepeatBody(TaskTextPath[] next, TaskTextBranch repeat, TaskTextExpression body,
+    RequirementPredictor predictor, out bool canComplete) {
+        bool hasSeed = false;
+        bool recognized = false;
+        bool extended = false;
+        for (int types = 0; types < this.paths.Length; types = types + 1) {
+            if (this.paths[types] == null) { continue; }
+            TaskTextBinding[] seeds = this.ExpressionBindings(repeat.seed, predictor, types);
+            // A zero count still needs a complete, unambiguous body of the seed's type.
+            for (int first = 0; first < seeds.Length; first = first + 2) {
+                if (seeds[first] == null) { continue; }
+                hasSeed = true;
+                int carryTypes = types | ((first / 2) << TaskTextPlanner.CarryTypeBit);
+                TaskTextBinding[] bodies = this.ExpressionBindings(body, predictor, carryTypes);
+                recognized = recognized || bodies[0] != null || bodies[2] != null;
+                if (bodies[first] == null) { continue; }
+                this.Add(next, types, new TaskTextBinding(repeat.repeatCount, seeds[first], bodies[first]));
+                if (seeds[first + 1] != null) {
+                    this.Add(next, types, new TaskTextBinding(repeat.repeatCount, seeds[first + 1], bodies[first]));
+                } else if (bodies[first + 1] != null) {
+                    this.Add(next, types, new TaskTextBinding(repeat.repeatCount, seeds[first], bodies[first + 1]));
+                }
+                extended = true;
+            }
+        }
+        canComplete = hasSeed && !recognized;
+        return extended;
+    }
+
+    private void ExtendBlock(TaskTextBlockChoices choices, RequirementPredictor predictor, int types, int localCount,
+    int position, bool completeArms) {
+        TaskTextBinding[] candidates = this.BranchBindings(choices.stages[position], predictor, types, localCount, completeArms);
+        for (int first = 0; first < candidates.Length; first = first + 2) {
+            TaskTextBinding candidate = candidates[first];
+            if (candidate == null) { continue; }
+            choices.selected[position] = candidate;
+            choices.alternatives[position] = candidates[first + 1];
+            if (position + 1 < choices.stages.Length) {
+                int extendedTypes = types | (candidate.ResultType() << (TaskTextPlanner.LocalTypeStart + localCount));
+                this.ExtendBlock(choices, predictor, extendedTypes, localCount + 1, position + 1, completeArms);
+            } else if (choices.results[first + 1] == null) {
+                TaskTextPlanner.KeepBinding(choices.results, first, choices.Capture(-1));
+                // A different binding of the same local type has the same valid suffixes.
+                for (int i = 0; i <= position && choices.results[first + 1] == null; i = i + 1) {
+                    if (choices.alternatives[i] != null) { TaskTextPlanner.KeepBinding(choices.results, first, choices.Capture(i)); }
+                }
+            }
+        }
+    }
+
+    private TaskTextBinding[] ExpressionBindings(TaskTextExpression expression, RequirementPredictor predictor, int types,
+    int localCount = 0) {
+        // Two distinct bindings per result type suffice to preserve structural ambiguity.
+        TaskTextBinding[] bindings = new TaskTextBinding[4];
+        int[] sources = new int[expression.sourceCount];
+        int lastSource = sources.Length - 1;
+        int lastChoices = this.index + localCount;
+        int count = lastSource < 0 ? 1 : lastChoices;
+        for (int i = 0; i < lastSource; i = i + 1) { count = count * this.index; }
+        for (int choice = 0; choice < count; choice = choice + 1) {
+            int remaining = choice;
+            for (int i = 0; i < sources.Length; i = i + 1) {
+                int choices = i == lastSource ? lastChoices : this.index;
+                int source = remaining % choices;
+                remaining = remaining / choices;
+                sources[i] = source < this.index ? source : TaskGraphStage.LocalReference(source - this.index);
+            }
+            int[] inputs;
+            int[] ports = TaskTextPlanner.BindPorts(expression.references, sources, types, out inputs);
+            if (ports == null) { continue; }
+            RequirementAlternatives alternatives = this.Parse(expression, ports, predictor);
+            if (alternatives == null || alternatives.exhausted) {
+                if (this.exhaustedAt < 0) { this.exhaustedAt = this.index; }
+                continue;
+            }
+            for (int i = 0; i < alternatives.expressions.Length; i = i + 1) {
+                RequirementExpression candidate = alternatives.expressions[i];
+                int first = candidate.type * 2;
+                if (bindings[first + 1] != null) { continue; }
+                TaskTextPlanner.KeepBinding(bindings, first, new TaskTextBinding(candidate, inputs));
+            }
+        }
+        return bindings;
+    }
+
+    private static void KeepBinding(TaskTextBinding[] bindings, int first, TaskTextBinding binding) {
+        if (bindings[first] == null) { bindings[first] = binding; }
+        else if (!bindings[first].SameStage(binding)) { bindings[first + 1] = binding; }
+    }
+
+    private bool CompleteContinuation(TaskTextPath[] next, TaskTextExpression expression, RequirementPredictor predictor, int firstTier) {
+        bool final = this.index + 1 == this.text.Length;
+        for (int tier = firstTier; tier <= TaskTextPlanner.LastRecoveryTier; tier = tier + 1) {
+            bool extended = this.CompleteTier(next, expression, predictor, tier);
+            if (this.exhaustedAt >= 0) { return extended; }
+            if (!extended) { continue; }
+            if (!final && tier < TaskTextPlanner.LastRecoveryTier) {
+                this.recoveries[this.index] = new TaskTextRecovery(this.paths, tier + 1);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private bool CompleteTier(TaskTextPath[] next, TaskTextExpression expression, RequirementPredictor predictor, int tier) {
+        if (tier >= 3) { return this.CompleteInterior(next, expression, predictor, tier == TaskTextPlanner.LastRecoveryTier); }
+        if (!TaskTextPlanner.CanAppendOperand(expression)) { return false; }
+        int end = expression.terms.Length;
+        if (tier == 1) {
+            bool direct = this.Complete(next, expression, predictor, end, "");
+            return this.Complete(next, expression, predictor, end, "of") || direct;
+        }
+        bool joined = this.Complete(next, expression, predictor, end, "", end, "and");
+        bool joinedWithOf = this.Complete(next, expression, predictor, end, "of", end, "and");
+        return this.Complete(next, expression, predictor, end, "", end, "from") || joined || joinedWithOf;
+    }
+
+    private static bool CanAppendOperand(TaskTextExpression expression) {
+        int end = expression.terms.Length;
+        string last = expression.terms[end - 1];
+        return last != "" && (end != 1 || (last != "compute" && last != "return"));
+    }
+
+    private static bool OperandSeparator(string term) { return term == "and" || term == "from"; }
+
+    private bool CompleteInterior(TaskTextPath[] next, TaskTextExpression expression, RequirementPredictor predictor, bool pair) {
+        string[] terms = expression.terms;
+        bool extended = false;
+        int end = terms.Length;
+        int styles = pair ? 4 : 2;
+        // A written separator fixes a candidate operand boundary. The chart still checks the slot type and grammar.
+        for (int style = 0; style < styles && this.exhaustedAt < 0; style = style + 1) {
+            string firstPrefix = (style & 1) == 0 ? "" : "of";
+            string secondPrefix = (style & 2) == 0 ? "" : "of";
+            for (int first = 1; first < end && this.exhaustedAt < 0; first = first + 1) {
+                if (!TaskTextPlanner.OperandSeparator(terms[first])) { continue; }
+                if (!pair) {
+                    extended = this.Complete(next, expression, predictor, first, firstPrefix) || extended;
+                    continue;
+                }
+                for (int second = first + 1; second <= end && this.exhaustedAt < 0; second = second + 1) {
+                    if (second == end ? terms[end - 1] == "" : !TaskTextPlanner.OperandSeparator(terms[second])) { continue; }
+                    extended = this.Complete(next, expression, predictor, first, firstPrefix, second, secondPrefix) || extended;
+                }
+            }
+        }
+        return extended;
+    }
+
+    private bool Complete(TaskTextPath[] next, TaskTextExpression expression, RequirementPredictor predictor,
+    int first, string firstPrefix, int second = -1, string secondPrefix = "") {
+        // A single omission shares the written "the result" source. A pair adds two choices.
+        bool pair = second >= 0;
+        int source = pair ? TaskTextPlanner.ImplicitResult - expression.sourceCount : TaskTextPlanner.ImplicitResult;
+        int sourceCount = pair ? expression.sourceCount + 2 : 1;
+        TaskTextExpression completed = this.Completion(expression, first, firstPrefix, source, sourceCount, second, secondPrefix);
+        if (completed == null) { return false; }
+        int before = this.chartBudgetUsed;
+        int resultType = this.index + 1 == this.text.Length ? this.requiredResultType : -1;
+        bool extended = this.ExtendBranch(next, new TaskTextBranch(completed), predictor, resultType);
+        // Charge each interior variant even when no port layout is viable, to bound recovery work.
+        if (first < expression.terms.Length && before == this.chartBudgetUsed) { this.chartBudgetUsed = this.chartBudgetUsed + 1; }
+        return extended;
+    }
+
+    private TaskTextExpression Completion(TaskTextExpression expression, int first, string firstPrefix,
+    int source, int sourceCount, int second = -1, string secondPrefix = "") {
+        int length = expression.terms.Length;
+        if (firstPrefix == "of" && expression.terms[first - 1] == "of") { return null; }
+        if (secondPrefix == "of" && expression.terms[second - 1] == "of") { return null; }
+        int total = length + 1 + (firstPrefix != "" ? 1 : 0) + (second >= 0 ? 1 : 0) + (secondPrefix != "" ? 1 : 0);
+        if (total > TaskTextPlanner.MaximumTerms || (first < length && this.chartBudgetUsed >= TaskTextPlanner.MaximumCharts)) {
+            if (this.exhaustedAt < 0) { this.exhaustedAt = this.index; }
+            return null;
+        }
+        string[] terms = new string[total];
+        int[] references = new int[total];
+        int position = 0;
+        for (int i = 0; i <= length; i = i + 1) {
+            if (i == first) { position = TaskTextPlanner.InsertOperand(terms, references, position, firstPrefix, source); }
+            if (i == second) { position = TaskTextPlanner.InsertOperand(terms, references, position, secondPrefix, source - 1); }
+            if (i == length) { break; }
+            terms[position] = expression.terms[i];
+            references[position] = expression.references[i];
+            position = position + 1;
+        }
+        return new TaskTextExpression(terms, references, sourceCount);
+    }
+
+    private static int InsertOperand(string[] terms, int[] references, int position, string prefix, int source) {
+        if (prefix != "") {
+            terms[position] = prefix;
+            references[position] = TaskGraphStage.Unbound;
+            position = position + 1;
+        }
+        terms[position] = "";
+        references[position] = source;
+        return position + 1;
+    }
+
+    private RequirementAlternatives Parse(TaskTextExpression expression, int[] ports, RequirementPredictor predictor) {
+        List<TaskTextParse> parses = expression.parses;
+        for (int i = 0; i < parses.Count; i = i + 1) {
+            TaskTextParse cached = parses[i];
+            if (cached.Matches(ports)) { return cached.alternatives; }
+        }
+        if (this.chartBudgetUsed >= TaskTextPlanner.MaximumCharts) { return null; }
+        this.chartBudgetUsed = this.chartBudgetUsed + 1;
+        RequirementAlternatives alternatives = predictor.PredictBound(expression.terms, ports);
+        parses.Add(new TaskTextParse(ports, alternatives));
+        return alternatives;
+    }
+
+    private TaskTextPlan BudgetFailure() {
+        return new TaskTextPlan(3, this.exhaustedAt, "Task graph search exceeded its parsing budget");
+    }
+
+    private TaskTextPlan ReadExpression(string text, List<string> locals, bool carry, out TaskTextExpression expression) {
+        expression = null;
+        bool implicitResult = false;
+        if (text.Length > 1024) { return new TaskTextPlan(3, this.index, "Expression text exceeds 1024 bytes"); }
+        string[] words = TaskTextPlanner.ExpressionWords(text);
+        if (words == null) { return new TaskTextPlan(1, this.index, "Expected an expression with words and result references"); }
+        List<string> grammar = new List<string>();
+        List<int> operands = new List<int>();
+        for (int i = 0; i < words.Length; ) {
+            int length;
+            int reference = this.Resolve(words, i, locals, carry, out length);
+            if (length > 0) {
+                if (reference == TaskGraphStage.Unbound) { return new TaskTextPlan(1, this.index, "Unknown or forward result reference"); }
+                implicitResult = implicitResult || reference == TaskTextPlanner.ImplicitResult;
+                grammar.Add("");
+                i = i + length;
+            } else {
+                grammar.Add(words[i]);
+                i = i + 1;
+            }
+            operands.Add(reference);
+            if (grammar.Count > TaskTextPlanner.MaximumTerms) { return new TaskTextPlan(3, this.index, "Expression exceeds 96 grammar terms"); }
+        }
+        expression = new TaskTextExpression(grammar.ToArray(), operands.ToArray(), implicitResult ? 1 : 0);
+        return null;
+    }
+
+    private int Resolve(string[] words, int start, List<string> locals, bool carry, out int length) {
+        length = 1;
+        if (words[start] == "values") { return TaskGraphStage.OriginalValues; }
+        if (words[start] == "result") {
+            if (start + 1 == words.Length) { return TaskGraphStage.Unbound; }
+            length = 2;
+            string name = words[start + 1];
+            if (locals != null) {
+                for (int slot = locals.Count - 1; slot >= 0; slot = slot - 1) {
+                    if (locals[slot] == name) { return TaskGraphStage.LocalReference(slot); }
+                }
+            }
+            return this.Find(name);
+        }
+        if (words[start] == "the" && start + 1 < words.Length && words[start + 1] == "result") {
+            length = 2;
+            return TaskTextPlanner.ImplicitResult;
+        }
+        if (words[start] == "the" && start + 2 < words.Length) {
+            if (words[start + 1] == "loop" && words[start + 2] == "result") {
+                length = 3;
+                return carry ? TaskGraphStage.LoopCarry : TaskGraphStage.Unbound;
+            }
+            if (words[start + 1] == "supplied" && words[start + 2] == "list") {
+                length = 3;
+                return TaskGraphStage.OriginalValues;
+            }
+            if (words[start + 1] == "previous" && words[start + 2] == "result") {
+                length = 3;
+                return this.index == 0 ? TaskGraphStage.Unbound : this.index - 1;
+            }
+        }
+        length = 0;
+        return TaskGraphStage.Unbound;
+    }
+
+    private int Find(string name) {
+        for (int i = 0; i < this.index; i = i + 1) {
+            if (this.text[i].name == name) { return i; }
+        }
+        return TaskGraphStage.Unbound;
+    }
+
+    private static int TypeOf(int reference, int types) {
+        if (reference == TaskGraphStage.OriginalValues) { return 1; }
+        int bit = reference;
+        if (reference == TaskGraphStage.LoopCarry) { bit = TaskTextPlanner.CarryTypeBit; }
+        else if (reference <= TaskGraphStage.FirstLocal) { bit = TaskTextPlanner.LocalTypeStart + TaskGraphStage.LocalSlot(reference); }
+        return (types >> bit) & 1;
+    }
+
+    private static int[] BindPorts(int[] references, int[] sources, int types, out int[] inputs) {
+        inputs = new int[]{ TaskGraphStage.Unbound, TaskGraphStage.Unbound, TaskGraphStage.Unbound };
+        int[] ports = new int[references.Length];
+        for (int i = 0; i < references.Length; i = i + 1) {
+            int reference = references[i];
+            if (reference <= TaskTextPlanner.ImplicitResult && reference > TaskGraphStage.LoopCarry) {
+                reference = sources[TaskTextPlanner.ImplicitResult - reference];
+            }
+            ports[i] = -1;
+            if (reference == TaskGraphStage.Unbound) { continue; }
+            bool list = TaskTextPlanner.TypeOf(reference, types) == 1;
+            int start = list ? 2 : 0;
+            int end = list ? 3 : 2;
+            for (int port = start; port < end; port = port + 1) {
+                if (inputs[port] != reference && inputs[port] != TaskGraphStage.Unbound) { continue; }
+                inputs[port] = reference;
+                ports[i] = port;
+                break;
+            }
+            if (ports[i] < 0) { return null; }
+        }
+        return ports;
+    }
+
+    private static string[] ExpressionWords(string text) {
+        if (text == "") { return null; }
+        List<string> words = new List<string>();
+        int start = 0;
+        for (int i = 0; i <= text.Length; i = i + 1) {
+            if (i < text.Length && text[i] != ' ') {
+                int code = text[i] & 255;
+                if (code < 'a' || code > 'z') { return null; }
+                continue;
+            }
+            if (i > start) { words.Add(text.Substring(start, i - start)); }
+            start = i + 1;
+        }
+        return words.ToArray();
+    }
+}

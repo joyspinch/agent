@@ -1,0 +1,41 @@
+namespace Growth.Core;
+
+public class ProgramTextFeatures {
+    private const int HashSlotCount = 256;
+    private const int HashMultiplier = 131;
+    private const int MaximumTextLength = 512;
+
+    public static int Width() { return ProgramTextFeatures.HashSlotCount + 1; }
+
+    public static double[] Encode(string text) {
+        Numeric.Require(text != null, "Program text must not be null");
+        Numeric.Require(text.Length >= 1 && text.Length <= ProgramTextFeatures.MaximumTextLength,
+        "Program text must contain 1..512 bytes");
+        double[] features = new double[ProgramTextFeatures.Width()];
+        features[0] = 1.0;
+        int hash = 0;
+        int wordCount = 0;
+        bool inWord = false;
+        for (int i = 0; i <= text.Length; i = i + 1) {
+            int code = 0;
+            if (i < text.Length) { code = text[i] & 255; }
+            if (code >= 65 && code <= 90) { code = code + 32; }
+            bool isWord = (code >= 97 && code <= 122) || (code >= 48 && code <= 57);
+            if (isWord) {
+                // Reduce each step so even a 512-byte word cannot overflow the hash.
+                hash = (hash * ProgramTextFeatures.HashMultiplier + code) % ProgramTextFeatures.HashSlotCount;
+                inWord = true;
+            } else if (inWord) {
+                features[hash + 1] = features[hash + 1] + 1.0;
+                wordCount = wordCount + 1;
+                hash = 0;
+                inWord = false;
+            }
+        }
+        Numeric.Require(wordCount > 0, "Program text must contain an ASCII word");
+        for (int i = 1; i < features.Length; i = i + 1) {
+            features[i] = features[i] / (double)wordCount;
+        }
+        return features;
+    }
+}
