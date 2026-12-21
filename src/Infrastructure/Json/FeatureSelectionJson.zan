@@ -1,0 +1,53 @@
+using Zan.Json;
+using Growth.Application;
+using Growth.Training;
+
+namespace Growth.Infrastructure;
+
+public class FeatureSelectionJson {
+    private static JsonValue Integers(int[] values) {
+        JsonValue result = JsonValue.NewArray();
+        for (int i = 0; i < values.Length; i = i + 1) {
+            result.Append(JsonValue.NewInt(values[i]));
+        }
+        return result;
+    }
+
+    private static JsonValue Doubles(double[] values) {
+        JsonValue result = JsonValue.NewArray();
+        for (int i = 0; i < values.Length; i = i + 1) {
+            result.AppendDouble(values[i]);
+        }
+        return result;
+    }
+
+    public static JsonValue Serialize(FeatureSelectionReport report) {
+        JsonValue operations = JsonValue.NewArray();
+        for (int i = 0; i < report.operations.Count; i = i + 1) {
+            FeatureSelectionEvidence evidence = report.operations[i];
+            JsonValue operation = JsonValue.NewObject();
+            operation.Put("operation", JsonValue.NewInt(evidence.operation));
+            operation.Put("fitSamples", JsonValue.NewInt(evidence.fitSamples));
+            operation.Put("selectionSamples", JsonValue.NewInt(evidence.selectionSamples));
+            operation.Put("selectedBasis", JsonValue.NewInt(evidence.selectedBasis));
+            operation.Put("gridCounts", FeatureSelectionJson.Integers(evidence.gridCounts));
+            operation.Put("candidateCoefficients", FeatureSelectionJson.Doubles(evidence.candidateCoefficients));
+            operation.Put("selectionMse", FeatureSelectionJson.Doubles(evidence.selectionMse));
+            operation.Put("refitCoefficients", FeatureSelectionJson.Doubles(evidence.refitCoefficients));
+            operation.PutDouble("runnerUpGap", evidence.runnerUpGap);
+            operations.Append(operation);
+        }
+        JsonValue result = JsonValue.NewObject();
+        result.Put("operations", operations);
+        result.Put("observedSamples", JsonValue.NewInt(report.observedSamples));
+        result.Put("fitSamples", JsonValue.NewInt(report.fitSamples));
+        result.Put("selectionSamples", JsonValue.NewInt(report.selectionSamples));
+        result.Put("candidateFitObservations", JsonValue.NewInt(report.candidateFitObservations));
+        result.Put("solveCount", JsonValue.NewInt(report.solveCount));
+        result.Put("selectionPredictions", JsonValue.NewInt(report.selectionPredictions));
+        result.Put("refitPointInsertions", JsonValue.NewInt(report.refitPointInsertions));
+        result.Put("trainerStateNumericPayloadBound", JsonValue.NewInt(report.trainerStateNumericPayloadBound));
+        result.Put("solveTemporaryNumericPayloadBound", JsonValue.NewInt(report.solveTemporaryNumericPayloadBound));
+        return result;
+    }
+}

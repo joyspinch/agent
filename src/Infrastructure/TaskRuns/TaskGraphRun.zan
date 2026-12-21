@@ -1,0 +1,134 @@
+using Zan.Json;
+using Growth.Application;
+using Growth.Core;
+using Growth.Models;
+
+namespace Growth.Infrastructure;
+
+internal class TaskGraphRun {
+    public static JsonValue Solve(string modulesPath, JsonValue request) {
+        RequirementFile.Fields(request, "|schemaVersion|values|stages|", 3);
+        int[] values = ListLearningFile.InputValues(request);
+        JsonValue steps = JsonFields.Field(request, "stages");
+        Numeric.Require(steps.IsArray() && steps.Count() > 0 && steps.Count() <= TaskGraphProgram.MaximumStages,
+        "Task graph requires 1..8 stages");
+
+        TaskModules modules = TaskSnapshotStore.LoadModules(modulesPath);
+        RequirementPredictor predictor = null;
+        RequirementIndexReader reader = null;
+        TaskGraphStage[] stages = new TaskGraphStage[steps.Count()];
+        int failureStage = -1;
+        int status = 0;
+        string detail = "";
+        try {
+            for (int i = 0; i < stages.Length; i = i + 1) {
+                JsonValue step = steps.At(i);
+                string kind = RequirementFile.Text(step, "kind");
+                int stageStatus = 0;
+                string stageDetail = "";
+                if (kind == "list") {
+                    RequirementFile.Fields(step, "|kind|input|text|requirement|", 3);
+                    int input = JsonFields.Integer(step, "input", TaskGraphStage.OriginalValues, i - 1);
+                    JsonValue spec = step.Get("requirement");
+                    ListRequirement selection;
+                    if (spec != null) {
+                        selection = ListLearningFile.PrefixRequirement(spec);
+                    } else {
+                        string text = RequirementFile.Text(step, "text");
+                        Numeric.Require(text.Length > 0, "Missing list stage text");
+                        ListRequirementParse parsed = ListRequirementParser.Parse(text);
+                        stageStatus = parsed.status;
+                        stageDetail = parsed.detail;
+                        selection = parsed.requirement;
+                    }
+                    if (stageStatus == 0) {
+                        stages[i] = new TaskGraphStage(selection, input);
+                    }
+                } else {
+                    Numeric.Require(kind == "expression", "Unknown task graph stage kind");
+                    bool hasValues = step.Get("values") != null;
+                    bool hasX = step.Get("x") != null;
+                    bool hasY = step.Get("y") != null;
+                    RequirementFile.Fields(step, "|kind|text|values|x|y|", 2 + (hasValues ? 1 : 0) + (hasX ? 1 : 0) + (hasY ? 1 : 0));
+                    string text = RequirementFile.Text(step, "text");
+                    int input = hasValues ? JsonFields.Integer(step, "values", TaskGraphStage.OriginalValues, i - 1) : TaskGraphStage.Unbound;
+                    int x = hasX ? JsonFields.Integer(step, "x", 0, i - 1) : TaskGraphStage.Unbound;
+                    int y = hasY ? JsonFields.Integer(step, "y", 0, i - 1) : TaskGraphStage.Unbound;
+                    if (predictor == null) { predictor = modules.OpenPredictor(out reader); }
+                    RequirementPrediction prediction = predictor.Predict(text);
+                    stageStatus = prediction.status;
+                    if (stageStatus == 0) {
+                        stages[i] = new TaskGraphStage(prediction.BuildProgram(), input, x, y);
+                    } else { stageDetail = "Expression could not be resolved uniquely"; }
+                }
+                if (status == 0 && stageStatus != 0) {
+                    status = stageStatus;
+                    failureStage = i;
+                    detail = stageDetail;
+                }
+            }
+        } finally { if (reader != null) { reader.Close(); } }
+
+        if (status != 0) { return TaskGraphRun.Result(status, failureStage, detail); }
+        return TaskGraphRun.Result(0, -1, "", TaskGraphRun.Execute(stages, values, modules));
+    }
+
+    internal static TaskGraphResult Execute(TaskGraphStage[] stages, int[] values, TaskModules modules) {
+        ListKnowledge knowledge = null;
+        ListPrefixMethod method = null;
+        for (int i = 0; i < stages.Length; i = i + 1) {
+            ListRequirement selection = stages[i].Selection();
+            if (selection == null) { continue; }
+            if (knowledge == null) { knowledge = modules.LoadList(); }
+            ListFrequency frequency = selection.Frequency();
+            if (method == null && modules.methodPath != "" && frequency != null && frequency.Scope() == ListCountScope.Prefix) {
+                method = modules.LoadMethod();
+            }
+        }
+        return TaskGraphProgram.Run(stages, values, knowledge, method);
+    }
+
+    internal static void Accept(TaskGraphStage[] stages, TaskModules modules, JsonValue cases, TaskGoalIntent contract = null) {
+        Numeric.Require(cases.IsArray() && cases.Count() > 0 && cases.Count() <= 8, "Expected 1..8 task graph acceptance cases");
+        for (int i = 0; i < cases.Count(); i = i + 1) {
+            JsonValue test = cases.At(i);
+            RequirementFile.Fields(test, "|values|value|", 2);
+            int[] input = ListLearningFile.InputValues(test);
+            JsonValue expected = JsonFields.Field(test, "value");
+            TaskGraphValue actual = TaskGraphRun.Execute(stages, input, modules).value;
+            int type = JsonFields.Integer(expected, "type", 0, 1);
+            TaskGoalSource source = contract == null ? null : TaskGoalContract.AcceptanceSource(contract, i);
+            TaskGoalIssue.Require(type == (actual.items == null ? 0 : 1), contract != null, "unmet", "acceptance",
+            "Task graph acceptance result type mismatch", source);
+            if (type == 0) {
+                RequirementFile.Fields(expected, "|type|scalar|", 2);
+                TaskGoalIssue.Require(JsonFields.Field(expected, "scalar").ToJson() == JsonValue.NewInt(actual.scalar).ToJson(),
+                contract != null, "unmet", "acceptance", "Task graph acceptance scalar mismatch", source);
+            } else {
+                RequirementFile.Fields(expected, "|type|items|", 2);
+                TaskGoalIssue.Require(JsonFields.Field(expected, "items").ToJson() == RequirementFile.Integers(actual.items).ToJson(),
+                contract != null, "unmet", "acceptance", "Task graph acceptance list mismatch", source);
+            }
+        }
+    }
+
+    internal static JsonValue Result(int status, int stage, string detail, TaskGraphResult solved = null,
+    string architecture = "typed-task-graph-v1") {
+        JsonValue result = JsonValue.NewObject();
+        result.PutInt("schemaVersion", 1);
+        result.PutStr("architecture", architecture);
+        result.PutInt("status", status);
+        result.PutInt("stage", stage);
+        result.PutStr("detail", detail);
+        result.PutStr("source", solved == null ? "" : solved.source);
+        if (solved != null) {
+            JsonValue value = JsonValue.NewObject();
+            TaskGraphValue output = solved.value;
+            value.PutInt("type", output.items == null ? 0 : 1);
+            if (output.items == null) { value.PutInt("scalar", output.scalar); }
+            else { value.Put("items", RequirementFile.Integers(output.items)); }
+            result.Put("value", value);
+        }
+        return result;
+    }
+}

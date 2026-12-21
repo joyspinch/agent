@@ -1,0 +1,123 @@
+using System;
+using System.IO;
+using System.Security.Cryptography;
+using System.Text;
+using Growth.Core;
+
+namespace Growth.Infrastructure;
+
+public class RequirementPublicationSignature {
+    private const int MaximumPemBytes = 16384;
+    private string trustedKeys;
+    private string signature;
+
+    public RequirementPublicationSignature(string trustedKeys, string signature) {
+        Numeric.Require(trustedKeys != null && trustedKeys.Trim().Length > 0, "Missing requirement publisher trust file");
+        Numeric.Require(TrustedRsaKeys.IsHex(signature, 512, 1024) && signature == signature.ToLower(),
+        "Expected a lowercase RSA requirement publication signature");
+        this.trustedKeys = trustedKeys;
+        this.signature = signature;
+    }
+
+    internal void Verify(string digest, bool delta = false) {
+        RequirementPublicationSignature.RequireAuthorized(RequirementPublicationSignature.LoadTrustedKeys(this.trustedKeys),
+        digest, this.signature, delta);
+    }
+
+    internal void VerifyAcceptance(string digest, string acceptanceDigest) {
+        Numeric.Require(TrustedRsaKeys.VerifyHex(RequirementPublicationSignature.LoadTrustedKeys(this.trustedKeys),
+        RequirementPublicationSignature.AcceptanceMessage(digest, acceptanceDigest), this.signature),
+        "Requirement acceptance signature did not verify under an authorized publisher key");
+    }
+
+    internal void VerifyHandoff(string digest) {
+        Numeric.Require(TrustedRsaKeys.VerifyHex(RequirementPublicationSignature.LoadTrustedKeys(this.trustedKeys),
+        RequirementPublicationSignature.HandoffMessage(digest), this.signature), "Invalid task learning handoff signature");
+    }
+
+    internal static string HandoffMessage(string digest) {
+        RequirementIndexFormat.ValidateDigest(digest);
+        return "growth-task-learning-handoff-v1\n" + digest + "\n";
+    }
+
+    internal static string LoadTrustedKeys(string path) {
+        string keys = TrustedRsaKeys.FromPemBundle(RequirementPublicationSignature.ReadPem(path));
+        Numeric.Require(keys != "", "Invalid requirement publisher trust bundle");
+        return keys;
+    }
+
+    internal static string ReadPem(string path) {
+        FileStream file = FileStream.OpenRead(path);
+        try {
+            long length = file.Length();
+            Numeric.Require(length > 0 && length <= RequirementPublicationSignature.MaximumPemBytes,
+            "Invalid requirement publisher PEM size");
+            byte[] bytes = new byte[(int)length];
+            Numeric.Require(file.ReadBytes(bytes) == bytes.Length && file.Length() == length, "Incomplete requirement publisher PEM read");
+            for (int i = 0; i < bytes.Length; i = i + 1) {
+                Numeric.Require(bytes[i] > 0 && bytes[i] < 128, "Expected ASCII requirement publisher PEM");
+            }
+            return Encoding.UTF8.GetString(bytes);
+        } finally {
+            file.Close();
+        }
+    }
+
+    internal static string Message(string digest, bool delta) {
+        string domain = delta ? "ZAN-REQUIREMENT-INDEX-V3" : "ZAN-REQUIREMENT-INDEX-V2";
+        return domain + "\nexport=REQUIREMENT-EXPORT-V1\nsha256=" + digest + "\n";
+    }
+
+    internal static string AcceptanceMessage(string digest, string acceptanceDigest) {
+        return "ZAN-REQUIREMENT-ACCEPTANCE-V1\nindex-sha256=" + digest + "\nacceptance-sha256=" + acceptanceDigest + "\n";
+    }
+
+    internal static void RequireAuthorized(string keys, string digest, string signature, bool delta) {
+        Numeric.Require(TrustedRsaKeys.VerifyHex(keys, RequirementPublicationSignature.Message(digest, delta), signature),
+        "Requirement publication signature did not verify under an authorized publisher key");
+    }
+}
+
+internal class RequirementPublicationSigner {
+    private string privateKey;
+    private string authorizedKeys;
+
+    public RequirementPublicationSigner(string privateKey, string authorizedKeys) {
+        Numeric.Require(File.Exists(privateKey), "Missing requirement publisher private key file");
+        this.privateKey = privateKey;
+        this.authorizedKeys = RequirementPublicationSignature.LoadTrustedKeys(authorizedKeys);
+    }
+
+    public string Sign(string digest, bool delta = false) {
+        return this.SignMessage(RequirementPublicationSignature.Message(digest, delta));
+    }
+
+    internal string SignAcceptance(string digest, string acceptanceDigest) {
+        return this.SignMessage(RequirementPublicationSignature.AcceptanceMessage(digest, acceptanceDigest));
+    }
+
+    internal string SignHandoff(string digest) {
+        return this.SignMessage(RequirementPublicationSignature.HandoffMessage(digest));
+    }
+
+    private string SignMessage(string message) {
+        string pem = RequirementPublicationSignature.ReadPem(this.privateKey).Trim();
+        Numeric.Require((pem.StartsWith("-----BEGIN PRIVATE KEY-----") && pem.EndsWith("-----END PRIVATE KEY-----")) ||
+        (pem.StartsWith("-----BEGIN RSA PRIVATE KEY-----") && pem.EndsWith("-----END RSA PRIVATE KEY-----")),
+        "Expected an unencrypted RSA private key PEM");
+        RsaKey? key = RsaKey.FromPrivatePem(pem);
+        if (key == null || !key.HasPrivateKey()) {
+            Numeric.Require(false, "Invalid requirement publisher private key");
+            return "";
+        }
+        string anchor = TrustedRsaKeys.Single(Hex.Encode(key.modulus, key.modulusLength),
+        Hex.Encode(key.publicExponent, key.publicExponentLength));
+        Numeric.Require(anchor != "" && this.authorizedKeys.Split("\n").Contains(anchor), "Requirement publication signing key is not authorized");
+        byte[] raw = key.SignSha256Raw(message);
+        Numeric.Require(raw != null && raw.Length == key.modulusLength, "Could not sign requirement publication");
+        string signature = Convert.ToHexString(raw).ToLower();
+        Numeric.Require(TrustedRsaKeys.VerifyHex(this.authorizedKeys, message, signature),
+        "Requirement publication signature did not verify under an authorized publisher key");
+        return signature;
+    }
+}

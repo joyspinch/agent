@@ -1,0 +1,67 @@
+using System;
+using System.IO;
+using Zan.Json;
+using Growth.Core;
+using Growth.Models;
+
+namespace Growth.Infrastructure;
+
+public class BasisCheckpointFile {
+    private static void CheckParameters(int[] featureKinds, double[] coefficients) {
+        Numeric.Require(featureKinds != null && coefficients != null, "Missing basis checkpoint arrays");
+        Numeric.Require(featureKinds.Length == TransitionSpace.OperationCount && coefficients.Length == TransitionSpace.OperationCount * 3, "Basis checkpoint shape mismatch");
+        for (int i = 0; i < featureKinds.Length; i = i + 1) {
+            Numeric.Require(featureKinds[i] >= 0 && featureKinds[i] < FeatureBasis.Count(), "Invalid checkpoint feature basis");
+        }
+        for (int i = 0; i < coefficients.Length; i = i + 1) {
+            Numeric.Require(Numeric.IsFinite(coefficients[i]) && Math.Abs(coefficients[i]) <= 1000.0, "Checkpoint basis coefficient out of bounds");
+        }
+    }
+
+    public static void Save(BasisTransition model, string path) {
+        int[] featureKinds = model.BasisSnapshot();
+        double[] coefficients = model.Snapshot();
+        BasisCheckpointFile.CheckParameters(featureKinds, coefficients);
+        JsonValue kinds = JsonValue.NewArray();
+        for (int i = 0; i < featureKinds.Length; i = i + 1) {
+            kinds.Append(JsonValue.NewInt(featureKinds[i]));
+        }
+        JsonValue root = JsonValue.NewObject();
+        root.Put("schemaVersion", JsonValue.NewInt(1));
+        root.Put("architecture", JsonValue.NewStr(model.Architecture()));
+        root.Put("featureLibraryVersion", JsonValue.NewInt(1));
+        root.Put("operationCount", JsonValue.NewInt(TransitionSpace.OperationCount));
+        root.Put("featureKinds", kinds);
+        root.Put("coefficients", JsonValue.NewDoubleArray(coefficients));
+        root.Put("trainingResumeSupported", JsonValue.NewBool(false));
+        File.WriteAllText(path, root.ToJson());
+    }
+
+    public static BasisTransition Load(string path) {
+        JsonValue root = JsonValue.Parse(File.ReadAllText(path));
+        Numeric.Require(root.IsObject(), "Basis checkpoint must be an object");
+        Numeric.Require(JsonFields.Integer(root, "schemaVersion", 1, 1) == 1, "Unsupported basis checkpoint schema");
+        JsonValue architecture = JsonFields.Field(root, "architecture");
+        Numeric.Require(architecture.IsString(), "Invalid architecture type");
+        Numeric.Require(architecture.AsString("") == "selected-basis-transition-v1", "Unsupported basis checkpoint architecture");
+        Numeric.Require(JsonFields.Integer(root, "featureLibraryVersion", 1, 1) == 1, "Unsupported feature library version");
+        Numeric.Require(JsonFields.Integer(root, "operationCount", TransitionSpace.OperationCount, TransitionSpace.OperationCount) == TransitionSpace.OperationCount, "Operation count mismatch");
+        JsonValue resume = JsonFields.Field(root, "trainingResumeSupported");
+        Numeric.Require(resume.IsBool() && !resume.AsBool(true), "Basis checkpoints cannot resume training");
+        JsonValue kinds = JsonFields.Array(root, "featureKinds", TransitionSpace.OperationCount);
+        int[] featureKinds = new int[TransitionSpace.OperationCount];
+        for (int i = 0; i < featureKinds.Length; i = i + 1) {
+            double value = JsonFields.ArrayNumber(kinds, i);
+            Numeric.Require(value >= 0.0 && value < FeatureBasis.Count(), "Invalid checkpoint feature basis");
+            int kind = (int)value;
+            Numeric.Require((double)kind == value, "Expected integer feature basis");
+            featureKinds[i] = kind;
+        }
+        double[] coefficients = JsonFields.ReadNumbers(root, "coefficients", TransitionSpace.OperationCount * 3);
+        BasisCheckpointFile.CheckParameters(featureKinds, coefficients);
+        // Finish validating the document before creating and restoring the inference model.
+        BasisTransition model = new BasisTransition(0);
+        model.Restore(featureKinds, coefficients);
+        return model;
+    }
+}

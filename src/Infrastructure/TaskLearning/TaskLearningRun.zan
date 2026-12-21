@@ -1,0 +1,155 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Zan.Json;
+using Growth.Core;
+using Growth.Models;
+using Growth.Training;
+
+namespace Growth.Infrastructure;
+
+public class TaskLearningRun {
+    public static async void Learn(string configPath, string batchPath, string directory, string python,
+    string verifier, string privateKey, string trustedKeys) {
+        Numeric.Require(Directory.Exists(directory) && !File.IsReparsePoint(directory)
+        && Directory.GetFiles(directory).Count == 0 && Directory.GetDirectories(directory).Count == 0,
+        "Task learning requires an empty output directory");
+        TaskSnapshotFiles.RequireRegular(configPath);
+        TaskSnapshotFiles.RequireRegular(batchPath);
+        byte[] settings = TaskSnapshotFiles.Read(configPath, TaskLearningRun.InputBytes);
+        byte[] requests = TaskSnapshotFiles.Read(batchPath, TaskLearningRun.InputBytes);
+        await TaskLearningRun.LearnAttempt(settings, requests, directory, python, verifier, privateKey, trustedKeys);
+    }
+
+    internal const int InputBytes = 262144;
+
+    internal static async void LearnAttempt(byte[] settings, byte[] requests, string directory, string python,
+    string verifier, string privateKey, string trustedKeys, bool retainAcceptance = false, JsonValue[] additions = null) {
+        TaskLearningConfig config = new TaskLearningConfig(TaskSnapshotFiles.Parse(settings), trustedKeys);
+        TaskLearningBatch batch = new TaskLearningBatch(TaskSnapshotFiles.Parse(requests));
+        JsonValue attempt = JsonValue.NewObject();
+        attempt.PutInt("schemaVersion", 1);
+        attempt.PutStr("configSha256", TaskSnapshotFiles.Digest(settings));
+        attempt.PutStr("batchSha256", TaskSnapshotFiles.Digest(requests));
+        attempt.PutStr("parentSha256", config.parentDigest);
+        // Publish the claim before any network call so two writers cannot use the same evidence directory.
+        TaskSnapshotFiles.WriteNewDocument(Path.Combine(directory, "attempt.json"), attempt, retainAcceptance);
+        JsonValue decision = JsonValue.NewObject();
+        decision.PutInt("schemaVersion", 1);
+        decision.PutStr("parentSha256", config.parentDigest);
+        string status;
+        try {
+            status = await TaskLearningRun.Run(config, batch, decision, directory, python, verifier, privateKey, trustedKeys, retainAcceptance, additions);
+        } catch (Exception error) {
+            status = "rejected";
+            decision.PutStr("detail", error.Message);
+        }
+        decision.PutStr("status", status);
+        TaskSnapshotFiles.WriteNewDocument(Path.Combine(directory, "decision.json"), decision, retainAcceptance);
+    }
+
+    private static async string Run(TaskLearningConfig config, TaskLearningBatch batch, JsonValue decision,
+    string directory, string python, string verifier, string privateKey, string trustedKeys, bool retainAcceptance, JsonValue[] additions) {
+        decision.Set("phase", JsonValue.NewStr("discovery"));
+        string parent = config.modules.expressionPath;
+        TaskSnapshotFiles.RequireRegular(parent);
+        RequirementIndexReader reader = RequirementIndexReader.OpenPublished(parent, config.parentDigest, config.modules.expressionSignature);
+        int selected;
+        TaskLearningTopic topic;
+        JsonValue lessons;
+        string agreedClaim = null;
+        byte[] cumulative = null;
+        try {
+            RequirementIndexPredictor baseline = new RequirementIndexPredictor(reader);
+            selected = batch.Discover(reader, baseline, config.topics, decision);
+            if (selected == -1) { return "no-gap"; }
+            if (selected == -2) { return "ambiguous-topic"; }
+            List<string> ancestors = new List<string>();
+            reader.AppendAncestorDigests(ancestors);
+            if (reader.RuleCount() >= RequirementIndexFormat.MaximumPublishedRules
+            || ancestors.Count >= RequirementIndexFormat.MaximumDeltaDepth) { return "capacity"; }
+            topic = config.topics[selected];
+            decision.Set("phase", JsonValue.NewStr("verification"));
+            batch.Freeze(baseline, config.modules, topic, decision);
+            if (additions != null) { cumulative = TaskLearningRun.AppendAcceptance(config.priorAcceptance, additions[selected]); }
+            string instructions = topic.Instructions();
+            if (topic.retrieval != null) {
+                decision.Set("phase", JsonValue.NewStr("retrieval"));
+                JsonValue evidence = await topic.retrieval.Fetch(topic.pattern, topic.type, topic.slots);
+                string path = Path.Combine(directory, TaskLearningRetrieval.EvidenceFile);
+                byte[] bytes = System.Text.Encoding.GetBytes(evidence.ToJson());
+                TaskSnapshotFiles.WriteNewBytes(path, bytes, retainAcceptance);
+                decision.PutStr(TaskLearningRetrieval.EvidenceDigest, TaskSnapshotFiles.Digest(bytes));
+                instructions = TaskLearningRetrieval.Instructions(instructions, evidence);
+                if (evidence.Get("claimKey") != null) { agreedClaim = RequirementFile.Text(evidence, "claimKey"); }
+            }
+            decision.Set("phase", JsonValue.NewStr("coach"));
+            string content = await RequirementCoach.FetchText(config.coach, directory, instructions, 1200, config.transport);
+            decision.Set("phase", JsonValue.NewStr("course"));
+            RequirementExampleLesson[] course = TaskLearningRun.ReadCourse(content, topic, out lessons);
+            TaskSnapshotFiles.WriteNewDocument(Path.Combine(directory, "course.json"), lessons.At(0));
+            RequirementMethodInduction induction = RequirementMethodInducer.Learn(course);
+            decision.PutInt("inductionStatus", induction.outcomes[0].status);
+            Numeric.Require(induction.methods.Length == 1, "Coach lesson did not yield one unambiguous method");
+            batch.RequireBindings(new RequirementIndexPredictor(reader, induction.methods[0]), selected);
+        } finally { reader.Close(); }
+
+        decision.Set("phase", JsonValue.NewStr("publication"));
+        JsonValue extension = config.Extension(topic, lessons);
+        string acceptanceDigest = TaskModules.ReadDigest(extension, "acceptanceSha256");
+        if (retainAcceptance) {
+            if (cumulative == null) {
+                cumulative = TaskLearningJob.ReadPinned(topic.acceptance, TaskSnapshotFiles.DocumentBytes);
+            } else {
+                acceptanceDigest = TaskSnapshotFiles.Digest(cumulative);
+                extension.Set("acceptanceSha256", JsonValue.NewStr(acceptanceDigest));
+            }
+            string stored = Path.GetFullPath(Path.Combine(directory, "acceptance.json"));
+            TaskSnapshotFiles.Write(stored, cumulative);
+            extension.Set("acceptance", JsonValue.NewStr(stored));
+        }
+        RequirementPublicationReceipt receipt = RequirementMethodPublication.Extend(extension,
+        Path.Combine(directory, "index.rgi"), python, verifier, privateKey, trustedKeys, (RequirementPredictor predictor) => {
+            decision.Set("phase", JsonValue.NewStr("verification"));
+            if (agreedClaim != null) { TaskLearningSourceComparison.Verify(predictor, topic, agreedClaim); }
+            batch.Verify(predictor, config.modules, selected, topic);
+            decision.Set("phase", JsonValue.NewStr("publication"));
+        });
+        decision.PutStr("indexSha256", receipt.digest);
+        decision.PutStr("indexSignature", receipt.signature);
+        if (retainAcceptance) { decision.PutStr("acceptanceSha256", acceptanceDigest); }
+        decision.PutStr("acceptanceSignature", receipt.acceptanceSignature);
+        decision.Set("phase", JsonValue.NewStr("complete"));
+        return "published";
+    }
+
+    internal static byte[] AppendAcceptance(JsonValue prior, JsonValue additions) {
+        JsonValue ledger = TaskSnapshotFiles.Parse(TaskLearningJob.ReadPinned(prior, TaskSnapshotFiles.DocumentBytes));
+        JsonValue cases = JsonFields.Field(ledger, "cases");
+        Numeric.Require(cases.Count() + additions.Count() <= RequirementExtensionCases.MaximumCases,
+        "Cumulative learning acceptance exceeds the case budget");
+        for (int i = 0; i < additions.Count(); i = i + 1) { cases.Append(additions.At(i)); }
+        byte[] bytes = System.Text.Encoding.GetBytes(ledger.ToJson());
+        Numeric.Require(bytes.Length <= TaskSnapshotFiles.DocumentBytes, "Cumulative learning acceptance exceeds the byte budget");
+        return bytes;
+    }
+
+    private static RequirementExampleLesson[] ReadCourse(string content, TaskLearningTopic topic, out JsonValue lessons) {
+        try {
+            Numeric.Require(content.Length <= 8192, "Learning course exceeds content budget");
+            JsonValue response = JsonValue.Parse(content);
+            RequirementFile.Fields(response, "|schemaVersion|lessons|", 2);
+            JsonFields.Integer(response, "schemaVersion", 2, 2);
+            lessons = JsonFields.Array(response, "lessons", 1);
+            RequirementExampleLesson[] course = RequirementFile.ReadExampleLessons(lessons);
+            RequirementExampleLesson lesson = course[0];
+            Numeric.Require(lesson.pattern == topic.pattern && lesson.type == topic.type
+            && TaskLearningTopic.SameSlots(lesson.slots, topic.slots), "Coach lesson does not match the selected topic");
+            lesson.Validate();
+            return course;
+        } catch (Exception) {
+            // A rejected envelope can contain arbitrary upstream text. Keep diagnostics local and fixed.
+            throw new InvalidOperationException("Invalid coach course for the selected topic");
+        }
+    }
+}

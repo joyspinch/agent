@@ -1,0 +1,98 @@
+using Zan.Json;
+using Growth.Application;
+using Growth.Core;
+using Growth.Training;
+
+namespace Growth.Infrastructure;
+
+public class FeatureExpansionJson {
+    private static JsonValue Integers(int[] values) {
+        Numeric.Require(values != null, "Missing expansion integer array");
+        JsonValue result = JsonValue.NewArray();
+        for (int i = 0; i < values.Length; i = i + 1) {
+            result.Append(JsonValue.NewInt(values[i]));
+        }
+        return result;
+    }
+
+    private static JsonValue Doubles(double[] values) {
+        Numeric.Require(values != null, "Missing expansion numeric array");
+        JsonValue result = JsonValue.NewArray();
+        for (int i = 0; i < values.Length; i = i + 1) {
+            Numeric.Require(Numeric.IsFinite(values[i]), "Non-finite expansion evidence");
+            result.AppendDouble(values[i]);
+        }
+        return result;
+    }
+
+    private static void CheckEvidence(FeatureExpansionEvidence evidence) {
+        Numeric.Require(evidence != null, "Missing expansion evidence");
+        Numeric.Require(evidence.operation >= 0 && evidence.operation < TransitionSpace.OperationCount, "Invalid expansion evidence operation");
+        Numeric.Require(evidence.candidateCount == 3 || evidence.candidateCount == 6, "Invalid expansion candidate count");
+        Numeric.Require((evidence.expanded == 0 && evidence.candidateCount == 3) || (evidence.expanded == 1 && evidence.candidateCount == 6), "Expansion candidate count mismatch");
+        Numeric.Require(evidence.gridCounts != null, "Missing expansion grid counts");
+        Numeric.Require(evidence.gridCounts.Length >= 8 && evidence.gridCounts.Length <= TransitionSpace.MaximumTrainingGridSize && evidence.gridCounts.Length % 4 == 0, "Invalid expansion grid shape");
+        Numeric.Require(evidence.selectedFeatures != null && evidence.statuses != null && evidence.reasons != null, "Missing expansion decision arrays");
+        Numeric.Require(evidence.selectedFeatures.Length == 2 && evidence.statuses.Length == 2 && evidence.reasons.Length == 2, "Invalid expansion decision shape");
+        Numeric.Require(evidence.candidateCoefficients != null && evidence.selectionMse != null && evidence.selectionMaxError != null, "Missing expansion candidate arrays");
+        Numeric.Require(evidence.candidateCoefficients.Length == 18 && evidence.selectionMse.Length == 6 && evidence.selectionMaxError.Length == 6, "Invalid expansion candidate shape");
+        Numeric.Require(evidence.refitCoefficients != null && evidence.confirmationMse != null && evidence.confirmationMaxError != null, "Missing expansion confirmation arrays");
+        Numeric.Require(evidence.refitCoefficients.Length == 6 && evidence.confirmationMse.Length == 2 && evidence.confirmationMaxError.Length == 2, "Invalid expansion confirmation shape");
+        // Unattempted slots are serialized as fixed zero payload, never as candidate scores.
+        for (int candidate = evidence.candidateCount; candidate < 6; candidate = candidate + 1) {
+            Numeric.Require(evidence.selectionMse[candidate] == 0.0 && evidence.selectionMaxError[candidate] == 0.0, "Unused expansion scores must be zero");
+            for (int index = 0; index < 3; index = index + 1) {
+                Numeric.Require(evidence.candidateCoefficients[candidate * 3 + index] == 0.0, "Unused expansion coefficients must be zero");
+            }
+        }
+    }
+
+    public static JsonValue Evidence(FeatureExpansionEvidence evidence) {
+        FeatureExpansionJson.CheckEvidence(evidence);
+        JsonValue operation = JsonValue.NewObject();
+        operation.Put("operation", JsonValue.NewInt(evidence.operation));
+        operation.Put("fitSamples", JsonValue.NewInt(evidence.fitSamples));
+        operation.Put("selectionSamples", JsonValue.NewInt(evidence.selectionSamples));
+        operation.Put("confirmationSamples", JsonValue.NewInt(evidence.confirmationSamples));
+        operation.Put("candidateCount", JsonValue.NewInt(evidence.candidateCount));
+        operation.Put("expanded", JsonValue.NewInt(evidence.expanded));
+        operation.Put("gridCounts", FeatureExpansionJson.Integers(evidence.gridCounts));
+        operation.Put("selectedFeatures", FeatureExpansionJson.Integers(evidence.selectedFeatures));
+        operation.Put("statuses", FeatureExpansionJson.Integers(evidence.statuses));
+        operation.Put("reasons", FeatureExpansionJson.Integers(evidence.reasons));
+        operation.Put("candidateCoefficients", FeatureExpansionJson.Doubles(evidence.candidateCoefficients));
+        operation.Put("selectionMse", FeatureExpansionJson.Doubles(evidence.selectionMse));
+        operation.Put("selectionMaxError", FeatureExpansionJson.Doubles(evidence.selectionMaxError));
+        operation.Put("refitCoefficients", FeatureExpansionJson.Doubles(evidence.refitCoefficients));
+        operation.Put("confirmationMse", FeatureExpansionJson.Doubles(evidence.confirmationMse));
+        operation.Put("confirmationMaxError", FeatureExpansionJson.Doubles(evidence.confirmationMaxError));
+        return operation;
+    }
+
+    public static JsonValue Serialize(FeatureExpansionReport report) {
+        Numeric.Require(report != null && report.operations != null, "Missing expansion report");
+        Numeric.Require(Numeric.IsFinite(report.maximumMse) && report.maximumMse >= 0.0 && Numeric.IsFinite(report.maximumAbsoluteError) && report.maximumAbsoluteError >= 0.0, "Invalid expansion thresholds");
+        JsonValue operations = JsonValue.NewArray();
+        for (int i = 0; i < report.operations.Count; i = i + 1) {
+            operations.Append(FeatureExpansionJson.Evidence(report.operations[i]));
+        }
+        JsonValue result = JsonValue.NewObject();
+        result.Put("operations", operations);
+        result.Put("observedSamples", JsonValue.NewInt(report.observedSamples));
+        result.Put("fitSamples", JsonValue.NewInt(report.fitSamples));
+        result.Put("selectionSamples", JsonValue.NewInt(report.selectionSamples));
+        result.Put("confirmationSamples", JsonValue.NewInt(report.confirmationSamples));
+        result.Put("candidateFitObservations", JsonValue.NewInt(report.candidateFitObservations));
+        result.Put("candidateFitPointInsertions", JsonValue.NewInt(report.candidateFitPointInsertions));
+        result.Put("solveCount", JsonValue.NewInt(report.solveCount));
+        result.Put("selectionPredictions", JsonValue.NewInt(report.selectionPredictions));
+        result.Put("confirmationPredictions", JsonValue.NewInt(report.confirmationPredictions));
+        result.Put("refitPointInsertions", JsonValue.NewInt(report.refitPointInsertions));
+        result.Put("expansionOperations", JsonValue.NewInt(report.expansionOperations));
+        result.Put("trainerStateNumericPayloadBound", JsonValue.NewInt(report.trainerStateNumericPayloadBound));
+        result.Put("solveTemporaryNumericPayloadBound", JsonValue.NewInt(report.solveTemporaryNumericPayloadBound));
+        result.PutDouble("maximumMse", report.maximumMse);
+        result.PutDouble("maximumAbsoluteError", report.maximumAbsoluteError);
+        return result;
+    }
+}

@@ -1,0 +1,213 @@
+using System;
+using System.Collections.Generic;
+using Zan.Json;
+using Growth.Core;
+
+namespace Growth.Infrastructure;
+
+// Translate written declarations into the same request shape used by the function binder.
+internal class TaskFunctionText {
+    private JsonValue functions = JsonValue.NewArray();
+    private JsonValue entry;
+    private JsonValue body;
+    private JsonValue steps;
+    private int nodes;
+
+    public static JsonValue Parse(JsonValue request) {
+        RequirementFile.Fields(request, "|schemaVersion|text|input|acceptance|", 4);
+        string text = RequirementFile.Text(request, "text");
+        Numeric.Require(text.Length > 0 && text.Length <= 8192, "Task function text must contain 1..8192 bytes");
+        TaskFunctionText parser = new TaskFunctionText();
+        foreach (string line in text.Split("\n")) {
+            string clause = TaskFunctionText.Normalize(line);
+            if (clause != "") { parser.Clause(clause); }
+        }
+        Numeric.Require(parser.body == null && parser.entry != null, "Task function text requires a complete entry declaration");
+        JsonValue program = JsonValue.NewObject();
+        program.PutInt("schemaVersion", 5);
+        program.Put("functions", parser.functions);
+        program.Put("entry", parser.entry);
+        program.Put("input", JsonFields.Field(request, "input"));
+        program.Put("acceptance", JsonFields.Field(request, "acceptance"));
+        return program;
+    }
+
+    private static string Normalize(string line) {
+        List<string> parts = new List<string>();
+        foreach (string part in line.Trim().ToLower().Replace("\t", " ").Split(" ")) {
+            if (part != "") { parts.Add(part); }
+        }
+        return string.Join(" ", parts);
+    }
+
+    private void Clause(string text) {
+        if (this.body == null) {
+            this.Header(text);
+        } else if (text.StartsWith("let ")) {
+            Numeric.Require(this.steps.Count() < 8, "Too many steps in task function text");
+            this.steps.Append(this.Step(text, 0));
+        } else {
+            Numeric.Require(text.StartsWith("return "), "Expected 'let' or 'return' in task function text");
+            this.body.PutStr("output", text.Substring(7).Trim());
+            if (this.body.Get("name") == null) { this.entry = this.body; }
+            else { this.functions.Append(this.body); }
+            this.body = null;
+            this.steps = null;
+        }
+    }
+
+    private void Header(string text) {
+        bool entry = text.StartsWith("entry ");
+        Numeric.Require(entry || text.StartsWith("define "), "Expected 'define' or 'entry' in task function text");
+        Numeric.Require(!entry || this.entry == null, "Duplicate task entry");
+        Numeric.Require(entry || this.functions.Count() < 8, "Too many functions in task function text");
+        int start = entry ? 6 : 7;
+        int open = text.IndexOf("(", start);
+        int close = open < 0 ? -1 : text.IndexOf(")", open + 1);
+        string suffix = close < 0 ? "" : text.Substring(close + 1).Trim();
+        Numeric.Require(open >= start && suffix.StartsWith("-> "), "Expected parameters and a declared result type");
+        JsonValue parameters = JsonValue.NewArray();
+        string items = text.Substring(open + 1, close - open - 1).Trim();
+        if (items != "") {
+            foreach (string item in items.Split(",")) {
+                int colon = item.IndexOf(":");
+                Numeric.Require(colon > 0 && parameters.Count() < 8, "Expected up to eight named and typed parameters");
+                JsonValue field = JsonValue.NewObject();
+                field.PutStr("name", item.Substring(0, colon).Trim());
+                field.PutStr("type", item.Substring(colon + 1).Trim());
+                parameters.Append(field);
+            }
+        }
+        this.body = JsonValue.NewObject();
+        if (!entry) { this.body.PutStr("name", text.Substring(start, open - start).Trim()); }
+        else { Numeric.Require(text.Substring(start, open - start).Trim() == "", "The entry declaration has no name"); }
+        this.steps = JsonValue.NewArray();
+        this.body.Put("steps", this.steps);
+        this.body.Put("parameters", parameters);
+        this.body.PutStr("resultType", suffix.Substring(3).Trim());
+    }
+
+    private JsonValue Step(string text, int depth) {
+        Numeric.Require(text.StartsWith("let "), "Expected a named task step");
+        int split = text.IndexOf(" be ", 4);
+        Numeric.Require(split > 4, "Expected 'let NAME be VALUE'");
+        JsonValue step = JsonValue.NewObject();
+        step.PutStr("name", text.Substring(4, split - 4).Trim());
+        step.Put("value", this.Node(text.Substring(split + 4).Trim(), depth));
+        return step;
+    }
+
+    private JsonValue Node(string text, int depth) {
+        this.nodes = this.nodes + 1;
+        Numeric.Require(text != "" && depth <= 3 && this.nodes <= 96, "Task function text exceeds its construction budget or has an empty value");
+        JsonValue node = JsonValue.NewObject();
+        if (text.StartsWith("use ")) {
+            node.PutStr("kind", "reference");
+            node.PutStr("value", text.Substring(4).Trim());
+        } else if (text.StartsWith("call ")) {
+            TaskFunctionText.Call(node, text);
+        } else if (text.StartsWith("if ")) {
+            this.Conditional(node, text, depth);
+        } else if (text.StartsWith("repeat ")) {
+            this.Repeat(node, text, depth);
+        } else if (text.StartsWith("block ")) {
+            this.Block(node, text, depth);
+        } else {
+            node.PutStr("kind", "expression");
+            int end = text.LastIndexOf(" yielding ");
+            if (end > 0) { node.PutStr("type", text.Substring(end + 10).Trim()); }
+            node.PutStr("text", end > 0 ? text.Substring(0, end) : text);
+        }
+        return node;
+    }
+
+    private static void Call(JsonValue node, string text) {
+        int open = text.IndexOf("(", 5);
+        Numeric.Require(open > 5, "Expected 'call NAME(ARGUMENTS)'");
+        string tail;
+        string items = TaskFunctionText.Parenthesized(text.Substring(open), out tail);
+        Numeric.Require(tail == "", "Unexpected text after task call arguments");
+        JsonValue arguments = JsonValue.NewArray();
+        if (items != "") {
+            foreach (string item in items.Split(",")) { arguments.Append(JsonValue.NewStr(item.Trim())); }
+        }
+        node.PutStr("kind", "call");
+        node.PutStr("function", text.Substring(5, open - 5).Trim());
+        node.Put("arguments", arguments);
+    }
+
+    private void Conditional(JsonValue node, string text, int depth) {
+        string tail;
+        string condition = TaskFunctionText.Parenthesized(text.Substring(3), out tail);
+        int then = tail.IndexOf(" then ");
+        Numeric.Require(tail.StartsWith("is ") && then > 3, "Expected a task condition sign and 'then'");
+        string test = tail.Substring(3, then - 3);
+        string afterTrue;
+        string yes = TaskFunctionText.Parenthesized(tail.Substring(then + 6), out afterTrue);
+        Numeric.Require(afterTrue.StartsWith("otherwise "), "Expected 'otherwise' after the true task branch");
+        string remaining;
+        string no = TaskFunctionText.Parenthesized(afterTrue.Substring(10), out remaining);
+        Numeric.Require(remaining == "", "Unexpected text after the false task branch");
+        node.PutStr("kind", "conditional");
+        node.PutStr("test", test);
+        node.Put("condition", this.Node(condition, depth + 1));
+        node.Put("whenTrue", this.Node(yes, depth + 1));
+        node.Put("whenFalse", this.Node(no, depth + 1));
+    }
+
+    private void Repeat(JsonValue node, string text, int depth) {
+        int from = text.IndexOf(" from ", 7);
+        Numeric.Require(from > 7, "Expected 'repeat N from (SEED) do (BODY)'");
+        int count = 0;
+        for (int i = 7; i < from; i = i + 1) {
+            int digit = (text[i] & 255) - '0';
+            Numeric.Require(digit >= 0 && digit <= 9 && count <= 16, "Invalid task repeat count");
+            count = count * 10 + digit;
+        }
+        Numeric.Require(count <= 16, "Invalid task repeat count");
+        string tail;
+        string seed = TaskFunctionText.Parenthesized(text.Substring(from + 6), out tail);
+        Numeric.Require(tail.StartsWith("do "), "Expected task repeat body after 'do'");
+        string remaining;
+        string body = TaskFunctionText.Parenthesized(tail.Substring(3), out remaining);
+        Numeric.Require(remaining == "", "Unexpected text after the task repeat body");
+        node.PutStr("kind", "repeat");
+        node.PutInt("count", count);
+        node.Put("seed", this.Node(seed, depth + 1));
+        node.Put("body", this.Node(body, depth + 1));
+    }
+
+    private void Block(JsonValue node, string text, int depth) {
+        string tail;
+        string body = TaskFunctionText.Parenthesized(text.Substring(6), out tail);
+        Numeric.Require(tail == "", "Unexpected text after the task block");
+        JsonValue steps = JsonValue.NewArray();
+        int start = 0;
+        int nested = 0;
+        for (int i = 0; i <= body.Length; i = i + 1) {
+            int ch = i < body.Length ? body[i] & 255 : ';';
+            if (ch == '(') { nested = nested + 1; }
+            else if (ch == ')') { nested = nested - 1; }
+            if (ch != ';' || nested != 0) { continue; }
+            Numeric.Require(steps.Count() < 8, "Too many local task steps");
+            steps.Append(this.Step(body.Substring(start, i - start).Trim(), depth + 1));
+            start = i + 1;
+        }
+        node.PutStr("kind", "block");
+        node.Put("steps", steps);
+    }
+
+    private static string Parenthesized(string text, out string tail) {
+        Numeric.Require(text.StartsWith("("), "Expected parentheses around the task value");
+        int level = 1;
+        for (int i = 1; i < text.Length; i = i + 1) {
+            int ch = text[i] & 255;
+            if (ch == '(') { level = level + 1; }
+            else if (ch == ')') { level = level - 1; }
+            if (level != 0) { continue; }
+            tail = text.Substring(i + 1).Trim();
+            return text.Substring(1, i - 1).Trim();
+        }
+        throw new ArgumentException("Unclosed task value parentheses");
+    }
+}

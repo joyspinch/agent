@@ -1,0 +1,99 @@
+using System;
+using System.IO;
+using Zan.Json;
+using System.Text;
+using System.Threading;
+using Growth.Application;
+using Growth.Core;
+
+namespace Growth.Infrastructure;
+
+internal class RecordMethodLibrary {
+    private const string Architecture = "verified-record-method-v1";
+    private string root;
+    private string path;
+    private string key;
+    private string method;
+
+    public RecordMethodLibrary(string directory, JsonValue method) {
+        this.root = Path.GetFullPath(directory);
+        Numeric.Require(Directory.Exists(this.root) && !File.IsReparsePoint(this.root), "Expected a regular record method library directory");
+        this.method = method.ToJson();
+        this.key = TaskSnapshotFiles.Digest(Encoding.GetBytes(RecordMethodLibrary.Architecture + "\n" + this.method));
+        this.path = Path.Combine(this.root, this.key + ".json");
+    }
+
+    public void RequireSeparatePath(string file) {
+        string directory = Path.GetDirectoryName(Path.GetFullPath(file));
+        string library = Path.GetDirectoryName(this.path);
+        #if WINDOWS
+        directory = directory.ToLower();
+        library = library.ToLower();
+        #endif
+        Numeric.Require(directory != library, "Record request and output must be outside the method library directory");
+    }
+
+    public JsonValue Load() {
+        Numeric.Require(!Directory.Exists(this.path) && !File.IsReparsePoint(this.path), "Invalid record method entry path");
+        if (!File.Exists(this.path)) { return null; }
+        JsonValue document = TaskSnapshotFiles.Parse(TaskSnapshotFiles.Read(this.path, TaskSnapshotFiles.DocumentBytes));
+        RequirementFile.Fields(document, "|entry|sha256|", 2);
+        JsonValue entry = JsonFields.Field(document, "entry");
+        Numeric.Require(RequirementFile.Text(document, "sha256") == TaskSnapshotFiles.Digest(Encoding.GetBytes(entry.ToJson())),
+        "Record method entry digest mismatch");
+        RequirementFile.Fields(entry, "|architecture|key|method|verificationCases|timingBatches|timingRounds|hashMicroseconds|scanMicroseconds|strategy|", 9);
+        Numeric.Require(RequirementFile.Text(entry, "architecture") == RecordMethodLibrary.Architecture &&
+        RequirementFile.Text(entry, "key") == this.key && JsonFields.Field(entry, "method").ToJson() == this.method,
+        "Record library entry does not match the requested method");
+        JsonFields.Integer(entry, "verificationCases", RecordMethodSelection.VerificationCases, RecordMethodSelection.VerificationCases);
+        JsonFields.Integer(entry, "timingBatches", RecordMethodSelection.TimingBatches, RecordMethodSelection.TimingBatches);
+        JsonFields.Integer(entry, "timingRounds", RecordMethodSelection.TimingRounds, RecordMethodSelection.TimingRounds);
+        double hash = JsonFields.Number(entry, "hashMicroseconds");
+        double scan = JsonFields.Number(entry, "scanMicroseconds");
+        Numeric.Require(hash >= 0 && scan >= 0 && RequirementFile.Text(entry, "strategy") == (scan < hash ? "scan" : "hash"),
+        "Invalid record method selection evidence");
+        return entry;
+    }
+
+    public JsonValue Establish(JsonValue method, RecordMethodSelection selection, out bool reused) {
+        string lockPath = Path.Combine(this.root, ".record-method.lock");
+        Numeric.Require(!Directory.Exists(lockPath) && !File.IsReparsePoint(lockPath), "Invalid record method lock path");
+        long guard = 0;
+        for (int attempt = 0; attempt < 40; attempt = attempt + 1) {
+            guard = File.TryLock(lockPath);
+            if (guard != 0) { break; }
+            if (attempt < 39) { Thread.Sleep(10); }
+        }
+        Numeric.Require(guard != 0, "Record method library could not be locked");
+        try {
+            string pending = Path.Combine(this.root, ".record-method.pending");
+            Numeric.Require(!Directory.Exists(pending) && !File.IsReparsePoint(pending), "Invalid record method staging path");
+            if (File.Exists(pending)) { File.Delete(pending); }
+            JsonValue existing = this.Load();
+            reused = existing != null;
+            if (reused) { return existing; }
+
+            JsonValue entry = JsonValue.NewObject();
+            entry.PutStr("architecture", RecordMethodLibrary.Architecture);
+            entry.PutStr("key", this.key);
+            entry.Put("method", method);
+            entry.PutInt("verificationCases", RecordMethodSelection.VerificationCases);
+            entry.PutInt("timingBatches", RecordMethodSelection.TimingBatches);
+            entry.PutInt("timingRounds", RecordMethodSelection.TimingRounds);
+            entry.PutDouble("hashMicroseconds", selection.hashMicroseconds);
+            entry.PutDouble("scanMicroseconds", selection.scanMicroseconds);
+            entry.PutStr("strategy", selection.strategy == RecordProgram.Scan ? "scan" : "hash");
+            JsonValue document = JsonValue.NewObject();
+            document.Put("entry", entry);
+            document.PutStr("sha256", TaskSnapshotFiles.Digest(Encoding.GetBytes(entry.ToJson())));
+            try {
+                TaskSnapshotFiles.Write(pending, Encoding.GetBytes(document.ToJson()));
+                Numeric.Require(File.CreateHardLink(this.path, pending), "Could not publish verified record method");
+                TaskSnapshotFiles.SyncDirectory(this.root);
+            } finally {
+                if (File.Exists(pending)) { File.Delete(pending); }
+            }
+            return entry;
+        } finally { File.Unlock(guard); }
+    }
+}

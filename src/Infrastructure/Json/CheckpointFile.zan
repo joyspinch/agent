@@ -1,0 +1,112 @@
+using System;
+using System.IO;
+using Zan.Json;
+using Growth.Application;
+using Growth.Core;
+using Growth.Models;
+using Growth.Training;
+
+namespace Growth.Infrastructure;
+
+public class CheckpointFile {
+    private static int ParameterCount(string architecture, int hiddenSize) {
+        if (architecture == "residual-tanh-transition-v1") {
+            return hiddenSize * 7 + 1;
+        }
+        if (architecture == "local-residual-tanh-transition-v1") {
+            return TransitionSpace.OperationCount * (3 * hiddenSize + 1);
+        }
+        if (architecture == "square-local-residual-tanh-transition-v1") {
+            return TransitionSpace.OperationCount * (4 * hiddenSize + 1);
+        }
+        throw new ArgumentException("Unsupported architecture: " + architecture);
+    }
+
+    private static void CheckParameters(double[] values) {
+        for (int i = 0; i < values.Length; i = i + 1) {
+            Numeric.Require(Numeric.IsFinite(values[i]) && Math.Abs(values[i]) <= 1000.0, "Checkpoint parameter out of bounds");
+        }
+    }
+
+    public static void Save(NeuralModel model, string path, TrainingProgress progress, double[] initialWeights) {
+        string architecture = model.Architecture();
+        int hiddenSize = model.HiddenSize();
+        Numeric.Require(hiddenSize >= 2 && hiddenSize <= 256, "Invalid model width");
+        double[] weights = model.Snapshot();
+        Numeric.Require(weights.Length == CheckpointFile.ParameterCount(architecture, hiddenSize), "Checkpoint parameter shape mismatch");
+        Numeric.Require(initialWeights.Length == weights.Length, "Initial parameter shape mismatch");
+        CheckpointFile.CheckParameters(weights);
+        CheckpointFile.CheckParameters(initialWeights);
+        JsonValue root = JsonValue.NewObject();
+        root.Put("schemaVersion", JsonValue.NewInt(1));
+        root.Put("architecture", JsonValue.NewStr(architecture));
+        root.Put("hiddenSize", JsonValue.NewInt(hiddenSize));
+        root.Put("operationCount", JsonValue.NewInt(TransitionSpace.OperationCount));
+        root.Put("weights", JsonValue.NewDoubleArray(weights));
+        root.Put("optimizerSteps", JsonValue.NewInt(progress.optimizerSteps));
+        root.Put("sampleUpdates", JsonValue.NewInt(progress.sampleUpdates));
+        root.Put("trainingResumeSupported", JsonValue.NewBool(false));
+        root.Put("initialWeights", JsonValue.NewDoubleArray(initialWeights));
+        File.WriteAllText(path, root.ToJson());
+    }
+
+    public static NeuralModel Load(string path) {
+        JsonValue root = JsonValue.Parse(File.ReadAllText(path));
+        Numeric.Require(root.IsObject(), "Checkpoint must be an object");
+        Numeric.Require(JsonFields.Integer(root, "schemaVersion", 1, 1) == 1, "Unsupported checkpoint schema");
+        JsonValue architectureValue = JsonFields.Field(root, "architecture");
+        Numeric.Require(architectureValue.IsString(), "Invalid architecture type");
+        string architecture = architectureValue.AsString("");
+        Numeric.Require(JsonFields.Integer(root, "operationCount", TransitionSpace.OperationCount, TransitionSpace.OperationCount) == TransitionSpace.OperationCount, "Operation count mismatch");
+        int hiddenSize = JsonFields.Integer(root, "hiddenSize", 2, 256);
+        int parameterCount = CheckpointFile.ParameterCount(architecture, hiddenSize);
+        double[] weights = JsonFields.ReadNumbers(root, "weights", parameterCount);
+        CheckpointFile.CheckParameters(weights);
+        NeuralModel model = null;
+        if (architecture == "residual-tanh-transition-v1") {
+            model = new TransitionCell(hiddenSize, 1);
+        } else if (architecture == "local-residual-tanh-transition-v1") {
+            model = new LocalTransitionCell(hiddenSize, 1);
+        } else if (architecture == "square-local-residual-tanh-transition-v1") {
+            model = new LocalTransitionCell(hiddenSize, 1, true);
+        } else {
+            throw new ArgumentException("Unsupported architecture: " + architecture);
+        }
+        // Counts in the file are evidence only; this format cannot resume training state.
+        model.Restore(weights);
+        return model;
+    }
+
+    public static ITransitionPredictor LoadPredictor(string path, ExperimentConfig config) {
+        JsonValue root = JsonValue.Parse(File.ReadAllText(path));
+        Numeric.Require(root.IsObject(), "Checkpoint must be an object");
+        JsonValue architectureValue = JsonFields.Field(root, "architecture");
+        Numeric.Require(architectureValue.IsString(), "Invalid architecture type");
+        string architecture = architectureValue.AsString("");
+        if (architecture == "selected-basis-transition-v1") {
+            Numeric.Require(config.Selection(), "Configuration/model size mismatch: basis checkpoints require protocol 4");
+            return BasisCheckpointFile.Load(path);
+        }
+        if (architecture == "guarded-expansion-transition-v1") {
+            Numeric.Require(config.Expansion(), "Configuration/model size mismatch: expansion checkpoints require protocol 5");
+            return ExpansionCheckpointFile.Load(path);
+        }
+        NeuralModel model = CheckpointFile.Load(path);
+        CheckpointFile.CheckCompatible(model, config);
+        return model;
+    }
+
+    public static void CheckCompatible(NeuralModel model, ExperimentConfig config) {
+        string architecture = model.Architecture();
+        int expectedWidth = config.hiddenSize;
+        if (architecture == "local-residual-tanh-transition-v1") {
+            Numeric.Require(config.Extended(), "Configuration/model size mismatch");
+            expectedWidth = config.localHiddenSize;
+        } else if (architecture == "square-local-residual-tanh-transition-v1") {
+            Numeric.Require(config.Diagnostics(), "Configuration/model size mismatch");
+            expectedWidth = config.squareHiddenSize;
+        }
+        int expectedParameters = CheckpointFile.ParameterCount(architecture, expectedWidth);
+        Numeric.Require(model.HiddenSize() == expectedWidth && model.ParameterCount() == expectedParameters, "Configuration/model size mismatch");
+    }
+}

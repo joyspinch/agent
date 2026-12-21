@@ -1,0 +1,214 @@
+using Zan.Json;
+using Growth.Application;
+using Growth.Core;
+using Growth.Evaluation;
+using Growth.Models;
+
+namespace Growth.Infrastructure;
+
+public class RecordTaskRun {
+    internal const int MaximumRequestBytes = 2097152;
+
+    public static void Solve(string requestPath, string output, string libraryPath = "") {
+        ProgramLearningFile.AssertNewFile(output);
+        JsonValue request = TaskSnapshotFiles.Parse(TaskSnapshotFiles.Read(requestPath, RecordTaskRun.MaximumRequestBytes));
+        JsonValue result = RecordTaskRun.Build(request, requestPath, output, libraryPath);
+        if (JsonFields.Integer(result, "schemaVersion", 1, 2) == 2) { TaskSnapshotFiles.WriteNewDocument(output, result); }
+        else { ProgramLearningFile.WriteNew(output, result.ToJson()); }
+    }
+
+    internal static JsonValue Build(JsonValue request, string requestPath, string output, string libraryPath,
+    string filterName = "", JsonValue lesson = null, bool prepareLesson = false, TaskGoalIntent contract = null) {
+        int version = JsonFields.Integer(request, "schemaVersion", 1, 2);
+        bool verified = version == 2;
+        bool reused = request.Get("method") != null;
+        Numeric.Require(!prepareLesson || (verified && !reused && lesson != null),
+        "Record course witnesses require a constructed schema 2 request and a phrase lesson");
+        int fieldsCount = reused ? 5 : 4;
+        string allowed = reused ? "|schemaVersion|schema|rows|method|binding|" : "|schemaVersion|schema|rows|text|";
+        if (verified) {
+            Numeric.Require(libraryPath != "", "Verified record solve requires --library DIRECTORY");
+            allowed = allowed + "acceptance|policy|";
+            fieldsCount = fieldsCount + 2;
+        }
+        RequirementFile.Fields(request, allowed, fieldsCount);
+        string[] fields;
+        int[] types;
+        RecordTaskRun.ReadSchema(JsonFields.Field(request, "schema"), out fields, out types);
+        RecordPolicyLibrary verifiedLibrary = null;
+        if (verified) {
+            verifiedLibrary = new RecordPolicyLibrary(libraryPath);
+            verifiedLibrary.RequireSeparatePath(requestPath);
+            verifiedLibrary.RequireSeparatePath(output);
+        }
+        RecordMethod method;
+        int[] binding;
+        if (reused) {
+            method = RecordTaskRun.ReadMethod(JsonFields.Field(request, "method"), verified);
+            binding = RecordTaskRun.ReadBinding(request, fields, method.SlotCount());
+        } else {
+            method = RecordRequirementParser.ParseWithFilters(RequirementFile.Text(request, "text"), fields, types, out binding,
+            verified, prepareLesson ? null : verifiedLibrary, contract);
+        }
+        RecordProgram program = new RecordProgram(method, fields, types, binding);
+        if (verifiedLibrary != null) {
+            return RecordVerifiedRun.Build(request, verifiedLibrary, filterName, program, method, fields, types, binding, !reused, lesson, prepareLesson, contract);
+        }
+        int[][] rows = RecordTaskRun.ReadRows(JsonFields.Field(request, "rows"), fields, types, false);
+        JsonValue document = RecordTaskRun.MethodDocument(method);
+        int strategy = RecordProgram.Hash;
+        JsonValue knowledge = null;
+        long[][] groups;
+        if (libraryPath == "") { groups = program.Execute(rows); }
+        else {
+            RecordMethodLibrary library = new RecordMethodLibrary(libraryPath, document);
+            library.RequireSeparatePath(requestPath);
+            library.RequireSeparatePath(output);
+            JsonValue entry = library.Load();
+            bool cached = entry != null;
+            if (!cached) {
+                RecordMethodSelection selection = RecordMethodSelection.Choose(program, method, binding, types);
+                long[][] expected = RecordMethodEvaluation.Reference(method, binding, rows);
+                RecordMethodEvaluation.RequireEqual(expected, program.Execute(rows, RecordProgram.Hash));
+                RecordMethodEvaluation.RequireEqual(expected, program.Execute(rows, RecordProgram.Scan));
+                entry = library.Establish(document, selection, out cached);
+            }
+            strategy = RequirementFile.Text(entry, "strategy") == "scan" ? RecordProgram.Scan : RecordProgram.Hash;
+            groups = program.Execute(rows, strategy);
+            knowledge = JsonValue.NewObject();
+            knowledge.PutBool("reused", cached);
+            knowledge.Put("entry", entry);
+        }
+        return RecordTaskRun.Result(1, document, knowledge, fields, binding, groups, program.Python(strategy));
+    }
+
+    internal static JsonValue Result(int version, JsonValue document, JsonValue knowledge, string[] fields, int[] binding,
+    long[][] groups, string source) {
+        JsonValue result = JsonValue.NewObject();
+        result.PutInt("schemaVersion", version);
+        result.PutStr("architecture", "typed-record-group-v1");
+        result.Put("method", document);
+        if (knowledge != null) { result.Put("knowledge", knowledge); }
+        JsonValue names = JsonValue.NewArray();
+        for (int i = 0; i < binding.Length; i = i + 1) { names.AppendStr(fields[binding[i]]); }
+        result.Put("binding", names);
+        JsonValue values = JsonValue.NewArray();
+        for (int i = 0; i < groups.Length; i = i + 1) {
+            JsonValue group = JsonValue.NewArray();
+            for (int j = 0; j < groups[i].Length; j = j + 1) { group.AppendInt(groups[i][j]); }
+            values.Append(group);
+        }
+        result.Put("groups", values);
+        result.PutStr("source", source);
+        return result;
+    }
+
+    internal static void ReadSchema(JsonValue schema, out string[] fields, out int[] types) {
+        Numeric.Require(schema.IsArray() && schema.Count() > 0 && schema.Count() <= RecordMethod.MaxFields, "Invalid record schema");
+        fields = new string[schema.Count()];
+        types = new int[fields.Length];
+        for (int i = 0; i < fields.Length; i = i + 1) {
+            JsonValue field = schema.At(i);
+            RequirementFile.Fields(field, "|name|type|", 2);
+            fields[i] = RequirementFile.Text(field, "name");
+            string type = RequirementFile.Text(field, "type");
+            Numeric.Require(type == "integer" || type == "boolean", "Unknown record field type");
+            types[i] = type == "integer" ? RecordMethod.Integer : RecordMethod.Boolean;
+        }
+    }
+
+    internal static int[] ReadBinding(JsonValue request, string[] fields, int count) {
+        JsonValue names = JsonFields.Array(request, "binding", count);
+        int[] binding = new int[count];
+        for (int i = 0; i < binding.Length; i = i + 1) {
+            JsonValue name = names.At(i);
+            Numeric.Require(name != null && name.IsString(), "Expected binding field name");
+            binding[i] = RecordProgram.FieldIndex(fields, name.AsString(""));
+        }
+        return binding;
+    }
+
+    internal static int[][] ReadRows(JsonValue values, string[] fields, int[] types, bool exact = true) {
+        Numeric.Require(values.IsArray() && values.Count() <= RecordMethod.MaxRows, "Invalid record row count");
+        int[][] rows = new int[values.Count()][];
+        for (int i = 0; i < rows.Length; i = i + 1) {
+            JsonValue value = values.At(i);
+            Numeric.Require(value != null && value.IsObject() && value.Count() == fields.Length, "Invalid record shape");
+            int[] row = new int[fields.Length];
+            for (int j = 0; j < fields.Length; j = j + 1) {
+                if (types[j] == RecordMethod.Integer) {
+                    row[j] = exact ? JsonFields.ExactInteger(JsonFields.Field(value, fields[j]), -RecordMethod.MaxValue, RecordMethod.MaxValue)
+                    : JsonFields.Integer(value, fields[j], -RecordMethod.MaxValue, RecordMethod.MaxValue);
+                } else {
+                    JsonValue flag = JsonFields.Field(value, fields[j]);
+                    Numeric.Require(flag.IsBool(), "Expected record boolean");
+                    row[j] = flag.AsBool(false) ? 1 : 0;
+                }
+            }
+            rows[i] = row;
+        }
+        return rows;
+    }
+
+    internal static RecordMethod ReadMethod(JsonValue method, bool exact) {
+        RequirementFile.Fields(method, "|schemaVersion|types|group|sum|count|predicate|", 6);
+        int version = RecordTaskRun.ReadInteger(method, "schemaVersion", 1, RecordMethod.LatestVersion, exact);
+        int[] types = RecordTaskRun.ReadIntegers(JsonFields.Field(method, "types"), RecordMethod.MaxFields, 0, 1, exact);
+        int lastOperator = version >= RecordMethod.DivisionVersion ? RecordMethod.Modulo : RecordMethod.Multiply;
+        int maximum = version == 1 ? RecordMethod.OperatorBase - 1 : RecordMethod.OperatorBase + lastOperator;
+        int[] group;
+        int[] sum;
+        if (version >= 3) {
+            group = RecordTaskRun.ReadIntegers(JsonFields.Field(method, "group"), RecordMethod.MaxPredicate, -RecordMethod.MaxValue, maximum, exact);
+            sum = RecordTaskRun.ReadIntegers(JsonFields.Field(method, "sum"), RecordMethod.MaxPredicate, -RecordMethod.MaxValue, maximum, exact);
+        } else {
+            int groupSlot = RecordTaskRun.ReadInteger(method, "group", 0, types.Length - 1, exact);
+            int sumSlot = RecordTaskRun.ReadInteger(method, "sum", -1, types.Length - 1, exact);
+            group = new int[]{ RecordMethod.FirstSlot + groupSlot };
+            sum = sumSlot < 0 ? new int[0] : new int[]{ RecordMethod.FirstSlot + sumSlot };
+        }
+        JsonValue count = JsonFields.Field(method, "count");
+        Numeric.Require(count.IsBool(), "Expected record method count flag");
+        int[] predicate = RecordTaskRun.ReadIntegers(JsonFields.Field(method, "predicate"), RecordMethod.MaxPredicate,
+        -RecordMethod.MaxValue, maximum, exact);
+        return new RecordMethod(types, group, sum, count.AsBool(false), predicate, version);
+    }
+
+    private static int ReadInteger(JsonValue obj, string key, int minimum, int maximum, bool exact) {
+        return exact ? JsonFields.ExactInteger(JsonFields.Field(obj, key), minimum, maximum)
+        : JsonFields.Integer(obj, key, minimum, maximum);
+    }
+
+    private static int[] ReadIntegers(JsonValue array, int limit, int minimum, int maximum, bool exact) {
+        Numeric.Require(array.IsArray() && array.Count() <= limit, "Invalid record method array");
+        int[] values = new int[array.Count()];
+        for (int i = 0; i < values.Length; i = i + 1) {
+            if (exact) {
+                values[i] = JsonFields.ExactInteger(array.At(i), minimum, maximum);
+            } else {
+                double number = JsonFields.ArrayNumber(array, i);
+                Numeric.Require(number >= minimum && number <= maximum && (double)(int)number == number, "Invalid record method integer");
+                values[i] = (int)number;
+            }
+        }
+        return values;
+    }
+
+    internal static JsonValue MethodDocument(RecordMethod method) {
+        JsonValue result = JsonValue.NewObject();
+        result.PutInt("schemaVersion", method.Version());
+        result.Put("types", RequirementFile.Integers(method.Types()));
+        int[] group = method.Group();
+        int[] sum = method.Sum();
+        if (method.Version() >= 3) {
+            result.Put("group", RequirementFile.Integers(group));
+            result.Put("sum", RequirementFile.Integers(sum));
+        } else {
+            result.PutInt("group", group[0] - RecordMethod.FirstSlot);
+            result.PutInt("sum", sum.Length == 0 ? -1 : sum[0] - RecordMethod.FirstSlot);
+        }
+        result.PutBool("count", method.Count());
+        result.Put("predicate", RequirementFile.Integers(method.Predicate()));
+        return result;
+    }
+}

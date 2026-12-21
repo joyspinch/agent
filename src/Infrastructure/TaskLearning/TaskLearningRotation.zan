@@ -1,0 +1,74 @@
+using System;
+using System.IO;
+using Zan.Json;
+using System.Text;
+using Growth.Core;
+
+namespace Growth.Infrastructure;
+
+internal class TaskLearningRotation {
+    public int jobsPerSegment;
+    public int maxSegments;
+
+    public TaskLearningRotation(JsonValue settings) {
+        this.jobsPerSegment = JsonFields.Integer(settings, "jobsPerSegment", 1, TaskLearningQueue.MaximumJobs);
+        this.maxSegments = JsonFields.Integer(settings, "maxSegments", 2, 16);
+    }
+
+    public static string SegmentDirectory(string root, int segment) {
+        return Path.Combine(root, "segment-" + Convert.ToString(segment));
+    }
+
+    public int SegmentCount(string root) {
+        int count = 0;
+        bool previousSealed = true;
+        for (int segment = 1; segment <= this.maxSegments; segment = segment + 1) {
+            string directory = TaskLearningRotation.SegmentDirectory(root, segment);
+            Numeric.Require(!File.Exists(directory) && !File.IsReparsePoint(directory), "Invalid learning segment directory");
+            if (!Directory.Exists(directory)) { continue; }
+            Numeric.Require(count == segment - 1 && previousSealed, "Learning segment follows a missing or unsealed segment");
+            count = segment;
+            previousSealed = TaskLearningRotation.HasSeal(directory);
+        }
+        return count;
+    }
+
+    public static bool HasSeal(string directory) {
+        string path = Path.Combine(directory, "seal.json");
+        Numeric.Require(!Directory.Exists(path) && !File.IsReparsePoint(path), "Invalid learning segment seal path");
+        return File.Exists(path);
+    }
+
+    public JsonValue ReadSeal(string directory, int segment) {
+        JsonValue seal = TaskLearningJob.ReadDocument(Path.Combine(directory, "seal.json"));
+        RequirementFile.Fields(seal, "|schemaVersion|segment|jobs|receiptsSha256|head|", 5);
+        JsonFields.Integer(seal, "schemaVersion", 1, 1);
+        JsonFields.Integer(seal, "segment", segment, segment);
+        JsonFields.Array(seal, "jobs", this.jobsPerSegment);
+        TaskModules.ReadDigest(seal, "receiptsSha256");
+        JsonFields.Field(seal, "head");
+        return seal;
+    }
+
+    public static void Seal(string directory, int segment, JsonValue receipts, JsonValue head, bool complete) {
+        JsonValue jobs = JsonValue.NewArray();
+        for (int i = 0; i < receipts.Count(); i = i + 1) {
+            jobs.Append(JsonValue.NewStr(TaskModules.ReadDigest(receipts.At(i), "batchSha256")));
+        }
+        JsonValue seal = JsonValue.NewObject();
+        seal.PutInt("schemaVersion", 1);
+        seal.PutInt("segment", segment);
+        seal.Put("jobs", jobs);
+        seal.PutStr("receiptsSha256", TaskSnapshotFiles.Digest(Encoding.GetBytes(receipts.ToJson())));
+        seal.Put("head", head);
+        string path = Path.Combine(directory, "seal.json");
+        if (complete) {
+            Numeric.Require(TaskLearningJob.ReadDocument(path).ToJson() == seal.ToJson(),
+            "Learning segment seal differs from the verified receipts");
+        } else {
+            TaskSnapshotFiles.SyncDirectory(directory);
+            TaskSnapshotFiles.WriteNewDocument(path, seal, true);
+            TaskSnapshotFiles.SyncDirectory(directory);
+        }
+    }
+}

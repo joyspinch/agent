@@ -1,0 +1,68 @@
+using System;
+using Zan.Json;
+using Growth.Core;
+
+namespace Growth.Infrastructure;
+
+public class JsonFields {
+    public static JsonValue Field(JsonValue obj, string key) {
+        JsonValue value = obj.Get(key);
+        if (value == null) {
+            throw new ArgumentException("Missing field: " + key);
+        }
+        return value;
+    }
+
+    public static double Number(JsonValue obj, string key) {
+        JsonValue value = JsonFields.Field(obj, key);
+        Numeric.Require(value.IsNumber(), "Expected number: " + key);
+        double result = value.AsDouble(0.0);
+        Numeric.Require(Numeric.IsFinite(result), "Non-finite number: " + key);
+        return result;
+    }
+
+    public static int Integer(JsonValue obj, string key, int minimum, int maximum) {
+        double value = JsonFields.Number(obj, key);
+        Numeric.Require(value >= minimum && value <= maximum, "Integer out of range: " + key);
+        int result = (int)value;
+        Numeric.Require((double)result == value, "Expected integer: " + key);
+        return result;
+    }
+
+    internal static int ExactInteger(JsonValue obj, string key, int minimum, int maximum) {
+        return JsonFields.ExactInteger(JsonFields.Field(obj, key), minimum, maximum);
+    }
+
+    internal static int ExactInteger(JsonValue value, int minimum, int maximum) {
+        Numeric.Require(value != null && value.IsNumber(), "Expected a JSON integer");
+        long integer = value.AsLong(0L);
+        Numeric.Require(value.ToJson() == JsonValue.NewInt(integer).ToJson(), "Expected a canonical JSON integer");
+        Numeric.Require(integer >= minimum && integer <= maximum, "JSON integer out of range");
+        return (int)integer;
+    }
+
+    public static JsonValue Array(JsonValue obj, string key, int count) {
+        JsonValue value = JsonFields.Field(obj, key);
+        Numeric.Require(value.IsArray() && value.Count() == count, "Invalid array length: " + key);
+        return value;
+    }
+
+    public static double ArrayNumber(JsonValue array, int index) {
+        Numeric.Require(array.IsArray() && index >= 0 && index < array.Count(), "Invalid numeric array index");
+        JsonValue value = array.At(index);
+        Numeric.Require(value != null, "Null array item");
+        Numeric.Require(value.IsNumber(), "Expected numeric array item");
+        double result = value.AsDouble(0.0);
+        Numeric.Require(Numeric.IsFinite(result), "Non-finite array item");
+        return result;
+    }
+
+    public static double[] ReadNumbers(JsonValue obj, string key, int count) {
+        JsonValue values = JsonFields.Array(obj, key, count);
+        double[] result = new double[count];
+        for (int i = 0; i < count; i = i + 1) {
+            result[i] = JsonFields.ArrayNumber(values, i);
+        }
+        return result;
+    }
+}

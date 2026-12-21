@@ -1,0 +1,209 @@
+using Zan.Json;
+using System.Text;
+using Growth.Application;
+using Growth.Core;
+using Growth.Evaluation;
+using Growth.Models;
+
+namespace Growth.Infrastructure;
+
+internal class RecordVerifiedRun {
+    public static JsonValue Build(JsonValue request, RecordPolicyLibrary library, string filterName,
+    RecordProgram originalProgram, RecordMethod original, string[] fields, int[] types, int[] binding, bool constructed, JsonValue teaching,
+    bool prepareLesson, TaskGoalIntent contract) {
+        int[] canonicalBinding;
+        RecordMethod normalized = RecordMethodExtraction.Normalize(original, binding, out canonicalBinding);
+        RecordMethod method = constructed && filterName == "" && teaching == null ? library.ReuseFilters(normalized) : normalized;
+        if (method != normalized) {
+            int[] rebound;
+            method = RecordMethodExtraction.Normalize(method, canonicalBinding, out rebound);
+            canonicalBinding = rebound;
+        }
+        RecordFilter publishedFilter = filterName == "" ? null : RecordMethodExtraction.Filter(method);
+        RecordProgram candidate = new RecordProgram(method, fields, types, canonicalBinding);
+        int[][] rows = RecordTaskRun.ReadRows(JsonFields.Field(request, "rows"), fields, types);
+        int[][][] workloads;
+        int[] weights;
+        bool enforceRuntimeLimits;
+        JsonValue policy = RecordVerifiedRun.Policy(JsonFields.Field(request, "policy"), fields, types, canonicalBinding,
+        out workloads, out weights, out enforceRuntimeLimits);
+        int maxHashEntries = JsonFields.Integer(policy, "maxHashEntries", 0, RecordMethod.MaxRows);
+        int maxScanComparisons = JsonFields.Integer(policy, "maxScanComparisons", 0, RecordWorkloadSelection.MaximumComparisons);
+        JsonValue processLimit = JsonFields.Field(request, "policy").Get("maxObservedWorkingSetBytes");
+        int maxPeakWorkingSetBytes = processLimit == null ? 0 : JsonFields.ExactInteger(processLimit, 1, 2147483647);
+        if (maxPeakWorkingSetBytes > 0) {
+            Numeric.Require(!prepareLesson && teaching == null && filterName == "",
+            "Observed working-set selection cannot publish a record lesson or filter");
+            RecordProcessMeasurement.RequireAvailable();
+        }
+        int hashPrefix = RecordWorkloadSelection.HashPrefix(maxHashEntries);
+        RecordGroupingWork[] limits = new RecordGroupingWork[RecordWorkloadSelection.CandidateCount(hashPrefix)];
+        for (int i = 0; i < limits.Length; i = i + 1) { limits[i] = new RecordGroupingWork(); }
+        RecordVerifiedRun.Accept(JsonFields.Field(request, "acceptance"), originalProgram, original, candidate, fields, types,
+        binding, hashPrefix, enforceRuntimeLimits ? limits : null, contract);
+        long[][] expected = RecordMethodEvaluation.Reference(original, binding, rows);
+        RecordMethodEvaluation.RequireEqual(expected, originalProgram.Execute(rows));
+        long[][][] groups = new long[limits.Length][][];
+        for (int strategy = 0; strategy < limits.Length; strategy = strategy + 1) {
+            RecordGroupingWork work = new RecordGroupingWork();
+            int prefix = strategy == RecordProgram.Hybrid ? hashPrefix : 0;
+            groups[strategy] = candidate.Execute(rows, strategy, work, prefix);
+            RecordMethodEvaluation.RequireEqual(expected, groups[strategy]);
+            limits[strategy].Include(work);
+        }
+        JsonValue document = RecordTaskRun.MethodDocument(method);
+        if (maxPeakWorkingSetBytes > 0) {
+            RecordWorkloadSelection.VerifyCases(originalProgram, original, candidate, method, binding, canonicalBinding, types, hashPrefix);
+            for (int i = 0; i < workloads.Length; i = i + 1) {
+                RecordWorkloadSelection.Verify(originalProgram, original, candidate, binding, workloads[i], hashPrefix);
+            }
+            int measuredStrategy;
+            JsonValue performance = RecordProcessMeasurement.Measure(request, document, fields, canonicalBinding, weights,
+            maxHashEntries, maxScanComparisons, hashPrefix, limits, maxPeakWorkingSetBytes, out measuredStrategy);
+            int measuredPrefix = measuredStrategy == RecordProgram.Hybrid ? hashPrefix : 0;
+            string measuredSource = candidate.Python(measuredStrategy, measuredPrefix, enforceRuntimeLimits ? maxHashEntries : -1,
+            enforceRuntimeLimits ? maxScanComparisons : -1);
+            JsonValue result = RecordTaskRun.Result(2, document, null, fields, canonicalBinding, groups[measuredStrategy], measuredSource);
+            result.PutStr("strategy", RecordWorkloadSelection.StrategyName(measuredStrategy));
+            result.Put("performance", performance);
+            return result;
+        }
+        string[] reusedFilters = library.ReusedFilters();
+        RecordMethod witness = constructed && reusedFilters.Length == 0 && method.Postfix().Length > 0 ? method : null;
+        RecordFilterLesson lesson = null;
+        if (teaching != null) {
+            Numeric.Require(witness != null, "Record phrase lesson requires an independently constructed predicate");
+            lesson = RecordFilterLesson.Teach(teaching, witness, fields, canonicalBinding);
+        }
+        library.Configure(document, policy, fields.Length, filterName, publishedFilter, witness, lesson);
+        RecordProfileMeasurement[][] profiles;
+        JsonValue entry = library.Load(out profiles);
+        bool reused = entry != null;
+        int reusedProfiles = 0;
+        JsonValue evidence = null;
+        RecordWorkloadSelection selection;
+        if (reused) {
+            selection = library.Selection(entry);
+        } else {
+            RecordWorkloadSelection.VerifyCases(originalProgram, original, candidate, method, binding, canonicalBinding, types, hashPrefix);
+            for (int i = 0; i < workloads.Length; i = i + 1) {
+                RecordProfileMeasurement[] cached = profiles[i];
+                if (cached != null) { reusedProfiles = reusedProfiles + 1; }
+                profiles[i] = RecordWorkloadSelection.MeasureProfile(original, candidate, binding, workloads[i], hashPrefix, cached);
+            }
+            selection = RecordWorkloadSelection.Summarize(profiles, weights, hashPrefix);
+            evidence = RecordPolicyLibrary.Evidence(selection, maxHashEntries, maxScanComparisons, hashPrefix);
+        }
+        int chosen = RecordVerifiedRun.Choose(selection, maxHashEntries, maxScanComparisons, limits, enforceRuntimeLimits);
+        if (prepareLesson) { return reused ? entry : library.NewEntry(evidence, profiles); }
+        if (!reused || library.NeedsWitness(entry)) {
+            entry = library.Establish(evidence, profiles, entry, out reused);
+            if (reused) {
+                chosen = RecordVerifiedRun.Choose(library.Selection(entry), maxHashEntries, maxScanComparisons, limits, enforceRuntimeLimits);
+            }
+        }
+        JsonValue knowledge = JsonValue.NewObject();
+        knowledge.PutBool("reused", reused);
+        knowledge.Put("entry", entry);
+        if (!reused && reusedProfiles > 0) { knowledge.PutInt("reusedProfiles", reusedProfiles); }
+        JsonValue learned = library.LearnedFilters();
+        if (learned != null && learned.Count() > 0) { knowledge.Put("learnedFilters", learned); }
+        if (reusedFilters.Length > 0) {
+            JsonValue names = JsonValue.NewArray();
+            for (int i = 0; i < reusedFilters.Length; i = i + 1) { names.AppendStr(reusedFilters[i]); }
+            knowledge.Put("reusedFilters", names);
+        }
+        int exportPrefix = chosen == RecordProgram.Hybrid ? hashPrefix : 0;
+        string source = candidate.Python(chosen, exportPrefix, enforceRuntimeLimits ? maxHashEntries : -1,
+        enforceRuntimeLimits ? maxScanComparisons : -1);
+        JsonValue result = RecordTaskRun.Result(2, document, knowledge, fields, canonicalBinding, groups[chosen], source);
+        result.PutStr("strategy", RecordWorkloadSelection.StrategyName(chosen));
+        return result;
+    }
+
+    private static void Accept(JsonValue cases, RecordProgram originalProgram, RecordMethod original, RecordProgram candidate,
+    string[] fields, int[] types, int[] binding, int hashPrefix, RecordGroupingWork[] peaks, TaskGoalIntent contract) {
+        Numeric.Require(cases.IsArray() && cases.Count() > 0 && cases.Count() <= 8, "Expected 1..8 record acceptance cases");
+        for (int i = 0; i < cases.Count(); i = i + 1) {
+            JsonValue test = cases.At(i);
+            RequirementFile.Fields(test, "|rows|groups|", 2);
+            int[][] rows = RecordTaskRun.ReadRows(JsonFields.Field(test, "rows"), fields, types);
+            long[][] actual = RecordWorkloadSelection.Verify(originalProgram, original, candidate, binding, rows, hashPrefix, peaks);
+            JsonValue expected = JsonFields.Field(test, "groups");
+            TaskGoalSource source = contract == null ? null : TaskGoalContract.AcceptanceSource(contract, i);
+            TaskGoalIssue.Require(expected.IsArray() && expected.Count() == actual.Length, contract != null, "unmet", "acceptance",
+            "Record acceptance group count mismatch", source);
+            for (int group = 0; group < actual.Length; group = group + 1) {
+                JsonValue values = expected.At(group);
+                TaskGoalIssue.Require(values != null && values.IsArray() && values.Count() == actual[group].Length,
+                contract != null, "unmet", "acceptance", "Record acceptance group width mismatch", source);
+                for (int column = 0; column < actual[group].Length; column = column + 1) {
+                    JsonValue value = values.At(column);
+                    TaskGoalIssue.Require(value != null && value.IsNumber() && value.ToJson() == JsonValue.NewInt(actual[group][column]).ToJson(),
+                    contract != null, "unmet", "acceptance", "Record acceptance value mismatch", source);
+                }
+            }
+        }
+    }
+
+    private static JsonValue Policy(JsonValue policy, string[] fields, int[] types, int[] binding,
+    out int[][][] workloads, out int[] weights, out bool enforceRuntimeLimits) {
+        JsonValue enforcement = policy.Get("enforceRuntimeLimits");
+        JsonValue workingSet = policy.Get("maxObservedWorkingSetBytes");
+        RequirementFile.Fields(policy, "|runtimeId|maxHashEntries|maxScanComparisons|workloads|enforceRuntimeLimits|maxObservedWorkingSetBytes|",
+        4 + (enforcement == null ? 0 : 1) + (workingSet == null ? 0 : 1));
+        Numeric.Require(enforcement == null || enforcement.IsBool(), "Expected Boolean enforceRuntimeLimits");
+        enforceRuntimeLimits = enforcement != null && enforcement.AsBool(false);
+        string runtime = RequirementFile.Text(policy, "runtimeId");
+        RecordPolicyLibrary.RequireRuntimeId(runtime);
+        int maxHashEntries = JsonFields.ExactInteger(policy, "maxHashEntries", 0, RecordMethod.MaxRows);
+        int maxScanComparisons = JsonFields.ExactInteger(policy, "maxScanComparisons", 0, RecordWorkloadSelection.MaximumComparisons);
+        JsonValue profiles = JsonFields.Field(policy, "workloads");
+        Numeric.Require(profiles.IsArray() && profiles.Count() > 0 && profiles.Count() <= RecordWorkloadSelection.MaximumProfiles,
+        "Expected 1..4 record workload profiles");
+        workloads = new int[profiles.Count()][][];
+        weights = new int[profiles.Count()];
+        JsonValue summaries = JsonValue.NewArray();
+        for (int i = 0; i < workloads.Length; i = i + 1) {
+            JsonValue profile = profiles.At(i);
+            RequirementFile.Fields(profile, "|rows|weight|", 2);
+            int weight = JsonFields.ExactInteger(profile, "weight", 1, 100);
+            int[][] rows = RecordTaskRun.ReadRows(JsonFields.Field(profile, "rows"), fields, types);
+            Numeric.Require(rows.Length > 0, "Record workload must contain at least one row");
+            workloads[i] = rows;
+            weights[i] = weight;
+            JsonValue projected = JsonValue.NewArray();
+            for (int row = 0; row < rows.Length; row = row + 1) {
+                JsonValue slots = JsonValue.NewArray();
+                for (int slot = 0; slot < binding.Length; slot = slot + 1) { slots.AppendInt(rows[row][binding[slot]]); }
+                projected.Append(slots);
+            }
+            JsonValue summary = JsonValue.NewObject();
+            summary.PutInt("rows", rows.Length);
+            summary.PutInt("weight", weight);
+            summary.PutStr("sha256", TaskSnapshotFiles.Digest(Encoding.GetBytes(projected.ToJson())));
+            summaries.Append(summary);
+        }
+        int booleanFieldCount = 0;
+        for (int i = 0; i < types.Length; i = i + 1) {
+            if (types[i] == RecordMethod.Boolean) { booleanFieldCount = booleanFieldCount + 1; }
+        }
+        JsonValue normalized = JsonValue.NewObject();
+        normalized.PutStr("runtimeId", runtime);
+        normalized.PutInt("benchmarkVersion", RecordWorkloadSelection.BenchmarkVersion);
+        normalized.PutInt("booleanFieldCount", booleanFieldCount);
+        normalized.PutInt("maxHashEntries", maxHashEntries);
+        normalized.PutInt("maxScanComparisons", maxScanComparisons);
+        normalized.Put("workloads", summaries);
+        return normalized;
+    }
+
+    private static int Choose(RecordWorkloadSelection selection, int maxHashEntries, int maxScanComparisons,
+    RecordGroupingWork[] peaks, bool enforceRuntimeLimits) {
+        int chosen = selection.Choose(maxHashEntries, maxScanComparisons, peaks);
+        Numeric.Require(chosen != RecordWorkloadSelection.NoFit, enforceRuntimeLimits
+        ? "No verified record grouping strategy meets the sample and acceptance resource limits"
+        : "No verified record grouping strategy meets the sample resource limits");
+        return chosen;
+    }
+}
