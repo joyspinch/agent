@@ -8,8 +8,7 @@ namespace Growth.Infrastructure;
 internal class TaskGoalRun {
     public static JsonValue Solve(string modulesPath, JsonValue request, string requestPath, string output,
     string libraryPath, out string module) {
-        JsonValue language = request.Get("goalLanguage");
-        bool report = language != null && language.IsString() && language.AsString("") == "intent-v2";
+        bool report = request["goalLanguage"].Str() == "intent-v2";
         try {
             return TaskGoalRun.Build(modulesPath, request, requestPath, output, libraryPath, report, out module);
         } catch (TaskGoalIssue issue) {
@@ -20,8 +19,8 @@ internal class TaskGoalRun {
 
     private static JsonValue Build(string modulesPath, JsonValue request, string requestPath, string output,
     string libraryPath, bool report, out string module) {
-        TaskGoalIssue.Require(request.Get("input") != null, report, "missing", "input", "Missing field: input", new TaskGoalSource("/input"));
-        TaskGoalIssue.Require(request.Get("text") != null, report, "missing", "goal", "Missing field: text", new TaskGoalSource("/text"));
+        TaskGoalIssue.Require(request.Has("input"), report, "missing", "input", "Missing field: input", new TaskGoalSource("/input"));
+        TaskGoalIssue.Require(request.Has("text"), report, "missing", "goal", "Missing field: text", new TaskGoalSource("/text"));
         JsonValue input = JsonFields.Field(request, "input");
         string text = RequirementFile.Text(request, "text");
         JsonValue acceptance = request.Get("acceptance");
@@ -32,17 +31,17 @@ internal class TaskGoalRun {
             fields = fields + "acceptance|";
             count = count + 1;
         }
-        bool hasValues = input.Get("values") != null;
+        bool hasValues = input.Has("values");
         bool isRecord = !hasValues;
         int resultType = TaskGoalIntent.Unspecified;
-        if (request.Get("goalLanguage") != null) {
+        if (request.Has("goalLanguage")) {
             Numeric.Require(report || RequirementFile.Text(request, "goalLanguage") == "intent-v1", "Unknown task goal language");
             fields = fields + "goalLanguage|";
             count = count + 1;
             intent = TaskGoalIntent.Parse(text, report);
             isRecord = intent.records;
-            bool hasSchema = input.Get("schema") != null;
-            bool hasRecordInput = hasSchema || input.Get("rows") != null;
+            bool hasSchema = input.Has("schema");
+            bool hasRecordInput = hasSchema || input.Has("rows");
             TaskGoalSource recordInput = new TaskGoalSource(hasSchema ? "/input/schema" : "/input/rows");
             TaskGoalSource listInput = new TaskGoalSource("/input/values");
             TaskGoalIssue.Require(!report || hasValues || hasRecordInput, report, "missing", "input",
@@ -54,7 +53,7 @@ internal class TaskGoalRun {
             text = intent.text;
             resultType = intent.resultType;
         }
-        bool publishesFilter = isRecord && request.Get("publishFilter") != null;
+        bool publishesFilter = isRecord && request.Has("publishFilter");
         if (publishesFilter) {
             fields = fields + "publishFilter|";
             count = count + 1;
@@ -66,9 +65,9 @@ internal class TaskGoalRun {
             count = count + 1;
         }
         if (report && isRecord) {
-            TaskGoalIssue.Require(input.Get("schema") != null, true, "missing", "input", "Missing record input schema", new TaskGoalSource("/input/schema"));
-            TaskGoalIssue.Require(input.Get("rows") != null, true, "missing", "input", "Missing record input rows", new TaskGoalSource("/input/rows"));
-            TaskGoalIssue.Require(request.Get("policy") != null, true, "missing", "policy", "Missing record policy", new TaskGoalSource("/policy"));
+            TaskGoalIssue.Require(input.Has("schema"), true, "missing", "input", "Missing record input schema", new TaskGoalSource("/input/schema"));
+            TaskGoalIssue.Require(input.Has("rows"), true, "missing", "input", "Missing record input rows", new TaskGoalSource("/input/rows"));
+            TaskGoalIssue.Require(request.Has("policy"), true, "missing", "policy", "Missing record policy", new TaskGoalSource("/policy"));
         }
         RequirementFile.Fields(request, isRecord ? fields + "policy|" : fields, count + (isRecord ? 1 : 0));
         if (intent != null && intent.ExampleCount() > 0) {

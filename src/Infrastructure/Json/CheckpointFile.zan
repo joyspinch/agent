@@ -38,15 +38,15 @@ public class CheckpointFile {
         CheckpointFile.CheckParameters(weights);
         CheckpointFile.CheckParameters(initialWeights);
         JsonValue root = JsonValue.NewObject();
-        root.Put("schemaVersion", JsonValue.NewInt(1));
-        root.Put("architecture", JsonValue.NewStr(architecture));
-        root.Put("hiddenSize", JsonValue.NewInt(hiddenSize));
-        root.Put("operationCount", JsonValue.NewInt(TransitionSpace.OperationCount));
-        root.Put("weights", JsonValue.NewDoubleArray(weights));
-        root.Put("optimizerSteps", JsonValue.NewInt(progress.optimizerSteps));
-        root.Put("sampleUpdates", JsonValue.NewInt(progress.sampleUpdates));
-        root.Put("trainingResumeSupported", JsonValue.NewBool(false));
-        root.Put("initialWeights", JsonValue.NewDoubleArray(initialWeights));
+        root["schemaVersion"] = 1;
+        root["architecture"] = architecture;
+        root["hiddenSize"] = hiddenSize;
+        root["operationCount"] = TransitionSpace.OperationCount;
+        root["weights"] = JsonValue.NewDoubleArray(weights);
+        root["optimizerSteps"] = progress.optimizerSteps;
+        root["sampleUpdates"] = progress.sampleUpdates;
+        root["trainingResumeSupported"] = false;
+        root["initialWeights"] = JsonValue.NewDoubleArray(initialWeights);
         File.WriteAllText(path, root.ToJson());
     }
 
