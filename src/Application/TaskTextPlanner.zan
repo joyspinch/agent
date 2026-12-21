@@ -452,7 +452,7 @@ public class TaskTextPlanner {
         return null;
     }
 
-    private TaskTextPlan ReadConditional(TaskTextConditional conditional, List<string> locals, out TaskTextBranch branch) {
+    private TaskTextPlan ReadConditional(TaskTextArm conditional, List<string> locals, out TaskTextBranch branch) {
         branch = null;
         TaskTextExpression condition;
         TaskTextBranch whenTrue;
@@ -468,7 +468,7 @@ public class TaskTextPlanner {
     }
 
     private TaskTextPlan ReadArm(TaskTextArm arm, List<string> locals, out TaskTextBranch branch) {
-        if (arm.conditional != null) { return this.ReadConditional(arm.conditional, locals, out branch); }
+        if (arm.isConditional) { return this.ReadConditional(arm, locals, out branch); }
         if (arm.block != null) { return this.ReadBlock(arm.block, locals, out branch); }
         return this.ReadPlain(arm.expression, locals, out branch);
     }

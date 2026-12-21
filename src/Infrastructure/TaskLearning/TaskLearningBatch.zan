@@ -67,14 +67,14 @@ internal class TaskLearningBatch {
             }
             return;
         }
-        if (arm.conditional != null) {
-            TaskLearningBatch.CollectConditional(arm.conditional, expressions);
+        if (arm.isConditional) {
+            TaskLearningBatch.CollectConditional(arm, expressions);
             return;
         }
         if (arm.expression != null && arm.expression != "") { expressions.Add(arm.expression); }
     }
 
-    private static void CollectConditional(TaskTextConditional conditional, List<string> expressions) {
+    private static void CollectConditional(TaskTextArm conditional, List<string> expressions) {
         if (conditional == null) { return; }
         if (conditional.condition != null && conditional.condition != "") { expressions.Add(conditional.condition); }
         TaskLearningBatch.CollectArm(conditional.whenTrue, expressions);

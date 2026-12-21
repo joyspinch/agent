@@ -1,3 +1,4 @@
+using Growth.Infrastructure;
 using System;
 using System.Collections.Generic;
 using Growth.Core;
@@ -10,9 +11,9 @@ namespace Growth.Application;
 
 public class Experiment {
     private ExperimentConfig config;
-    private IArtifactStore artifacts;
+    private JsonArtifactStore artifacts;
 
-    public Experiment(ExperimentConfig config, IArtifactStore artifacts) {
+    public Experiment(ExperimentConfig config, JsonArtifactStore artifacts) {
         config.Validate();
         this.config = config;
         this.artifacts = artifacts;

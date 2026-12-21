@@ -9,7 +9,7 @@ using Growth.Core;
 
 namespace Growth.Infrastructure;
 
-internal class RecordPolicyLibrary : IRecordFilterSource {
+internal class RecordPolicyLibrary {
     private const int Capacity = 16;
     private const int MaximumBytes = 524288;
     private const string Architecture = "verified-record-catalog-v1";

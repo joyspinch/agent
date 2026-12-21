@@ -1,3 +1,4 @@
+using Growth.Infrastructure;
 using System.Collections.Generic;
 using Growth.Core;
 
@@ -13,9 +14,9 @@ public class RecordRequirementParser {
     private int signedLiterals;
     private List<int> slots = new List<int>();
     private List<int> types = new List<int>();
-    private IRecordFilterSource filters;
+    private RecordPolicyLibrary filters;
 
-    private RecordRequirementParser(string[] words, string[] fields, int[] fieldTypes, bool goalLanguage, IRecordFilterSource filters) {
+    private RecordRequirementParser(string[] words, string[] fields, int[] fieldTypes, bool goalLanguage, RecordPolicyLibrary filters) {
         this.words = words;
         this.fields = fields;
         this.fieldTypes = fieldTypes;
@@ -28,7 +29,7 @@ public class RecordRequirementParser {
     }
 
     public static RecordMethod ParseWithFilters(string text, string[] fields, int[] types, out int[] binding,
-    bool goalLanguage, IRecordFilterSource filters, TaskGoalIntent contract = null) {
+    bool goalLanguage, RecordPolicyLibrary filters, TaskGoalIntent contract = null) {
         string[] tokens = RecordRequirementParser.Tokens(text, goalLanguage);
         RecordRequirementParser parser = new RecordRequirementParser(tokens, fields, types, goalLanguage, filters);
         RecordMethod method = parser.ParseMethod(contract);

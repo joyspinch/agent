@@ -3,7 +3,7 @@ using Growth.Core;
 
 namespace Growth.Models;
 
-public class ProgramStudent : IProgramBuilder {
+public class ProgramStudent {
     private const double MaximumCoefficient = 1000.0;
 
     private double[] weights;

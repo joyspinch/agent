@@ -11,7 +11,7 @@ public class TaskGraphStage {
     public const int FirstParameter = -3;
     public const int LoopCarry = -16;
     internal const int FirstLocal = -17;
-    internal const int MaximumLocalSlots = (TaskTextArm.MaximumBlockStages - 1) * TaskTextConditional.MaximumDepth;
+    internal const int MaximumLocalSlots = (TaskTextArm.MaximumBlockStages - 1) * TaskTextArm.MaximumConditionalDepth;
 
     internal ListRequirement selection;
     internal StructuredProgram expression;

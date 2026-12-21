@@ -56,7 +56,7 @@ public class TaskLearningRun {
         RequirementIndexReader reader = RequirementIndexReader.OpenPublished(parent, config.parentDigest, config.modules.expressionSignature);
         int selected;
         TaskLearningTopic topic;
-        JsonValue lessons;
+        JsonValue lessons = null;
         string agreedClaim = null;
         byte[] cumulative = null;
         try {

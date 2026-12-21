@@ -5,6 +5,7 @@ using Growth.Training;
 
 namespace Growth.Infrastructure;
 
+[ThreadSafe]
 public class ListPolicyWorker {
     private const int WaitMilliseconds = 5000;
 

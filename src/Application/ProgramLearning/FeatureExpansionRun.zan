@@ -1,3 +1,4 @@
+using Growth.Infrastructure;
 using System;
 using System.Collections.Generic;
 using Growth.Core;
@@ -10,11 +11,11 @@ namespace Growth.Application;
 
 public class FeatureExpansionRun {
     private FeatureExpansionTrainer trainer;
-    private IArtifactStore artifacts;
+    private JsonArtifactStore artifacts;
     private double maximumMse;
     private double maximumAbsoluteError;
 
-    public FeatureExpansionRun(int trainingGridSize, double maximumMse, double maximumAbsoluteError, IArtifactStore artifacts) {
+    public FeatureExpansionRun(int trainingGridSize, double maximumMse, double maximumAbsoluteError, JsonArtifactStore artifacts) {
         this.trainer = new FeatureExpansionTrainer(trainingGridSize, maximumMse, maximumAbsoluteError);
         this.maximumMse = maximumMse;
         this.maximumAbsoluteError = maximumAbsoluteError;

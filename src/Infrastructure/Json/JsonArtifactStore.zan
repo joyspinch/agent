@@ -7,7 +7,7 @@ using Growth.Training;
 
 namespace Growth.Infrastructure;
 
-public class JsonArtifactStore : IArtifactStore {
+public class JsonArtifactStore {
     public void Prepare(string directory) {
         Directory.CreateDirectory(directory);
     }

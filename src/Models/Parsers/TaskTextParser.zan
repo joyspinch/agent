@@ -9,7 +9,7 @@ public class TaskTextStage {
     public string expression = "";
     public bool continuation;
     public ListRequirementParse selection;
-    public TaskTextConditional conditional;
+    public TaskTextArm conditional;
     public TaskTextRepeat repeat;
     public int errorStatus = 1;
     public string error = "";
@@ -19,14 +19,25 @@ public class TaskTextStage {
 
 public class TaskTextArm {
     public const int MaximumBlockStages = 8;
+    public const int MaximumConditionalDepth = 3;
     public string name = "";
     public string expression;
-    public TaskTextConditional conditional;
+    public bool isConditional;
+    public string test;
+    public string condition;
+    public TaskTextArm whenTrue;
+    public TaskTextArm whenFalse;
     // Keep the parsed children in their original collection and transfer it to the arm.
     public List<TaskTextArm> block;
 
     internal TaskTextArm(string expression) { this.expression = expression; }
-    internal TaskTextArm(TaskTextConditional conditional) { this.conditional = conditional; }
+    internal TaskTextArm(string test, string condition, TaskTextArm whenTrue, TaskTextArm whenFalse) {
+        this.isConditional = true;
+        this.test = test;
+        this.condition = condition;
+        this.whenTrue = whenTrue;
+        this.whenFalse = whenFalse;
+    }
     internal TaskTextArm(List<TaskTextArm> block) { this.block = block; }
 }
 
@@ -40,21 +51,6 @@ public class TaskTextRepeat {
         this.count = count;
         this.seed = seed;
         this.body = body;
-    }
-}
-
-public class TaskTextConditional {
-    public const int MaximumDepth = 3;
-    public string test;
-    public string condition;
-    public TaskTextArm whenTrue;
-    public TaskTextArm whenFalse;
-
-    internal TaskTextConditional(string test, string condition, TaskTextArm whenTrue, TaskTextArm whenFalse) {
-        this.test = test;
-        this.condition = condition;
-        this.whenTrue = whenTrue;
-        this.whenFalse = whenFalse;
     }
 }
 
@@ -238,8 +234,8 @@ public class TaskTextParser {
         return new TaskTextRepeat(count, seed, body);
     }
 
-    private static TaskTextConditional Conditional(string clause, int depth, TaskTextStage stage) {
-        if (depth > TaskTextConditional.MaximumDepth) {
+    private static TaskTextArm Conditional(string clause, int depth, TaskTextStage stage) {
+        if (depth > TaskTextArm.MaximumConditionalDepth) {
             stage.errorStatus = 3;
             stage.error = "Task conditional exceeds three levels";
             return null;
@@ -272,7 +268,7 @@ public class TaskTextParser {
             if (yes == null) { return null; }
             TaskTextArm no = TaskTextParser.Arm(whenFalse.Substring(10), depth, stage);
             if (no == null) { return null; }
-            return new TaskTextConditional(tests[i], predicate.Substring(0, predicate.Length - suffix.Length), yes, no);
+            return new TaskTextArm(tests[i], predicate.Substring(0, predicate.Length - suffix.Length), yes, no);
         }
         return null;
     }
@@ -328,8 +324,8 @@ public class TaskTextParser {
 
     private static TaskTextArm NestedConditional(string clause, int depth, TaskTextStage stage) {
         if (!clause.StartsWith("if ")) { return null; }
-        TaskTextConditional conditional = TaskTextParser.Conditional(clause, depth + 1, stage);
-        return conditional == null ? null : new TaskTextArm(conditional);
+        TaskTextArm conditional = TaskTextParser.Conditional(clause, depth + 1, stage);
+        return conditional;
     }
 
     private void Flush() {

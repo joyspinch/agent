@@ -47,7 +47,7 @@ public class TaskGraphFunction {
 }
 
 public class TaskGraphCall {
-    public readonly TaskGraphFunction function;
+    public readonly weak TaskGraphFunction function;
     private int[] arguments;
 
     public TaskGraphCall(TaskGraphFunction function, int[] arguments) {

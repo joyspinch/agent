@@ -1,5 +1,0 @@
-namespace Growth.Core;
-
-public interface IProgramBuilder {
-    StructuredProgram Build(ProgramGraph graph);
-}

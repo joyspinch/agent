@@ -1,3 +1,4 @@
+using Growth.Infrastructure;
 using System.Collections.Generic;
 using Growth.Core;
 using Growth.Models;
@@ -9,9 +10,9 @@ namespace Growth.Application;
 
 public class FeatureSelectionRun {
     private FeatureSelectionTrainer trainer;
-    private IArtifactStore artifacts;
+    private JsonArtifactStore artifacts;
 
-    public FeatureSelectionRun(int trainingGridSize, IArtifactStore artifacts) {
+    public FeatureSelectionRun(int trainingGridSize, JsonArtifactStore artifacts) {
         this.trainer = new FeatureSelectionTrainer(trainingGridSize);
         this.artifacts = artifacts;
     }
