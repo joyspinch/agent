@@ -3,3 +3,4 @@
 /zan_leaks.log
 __pycache__/
 *.pyc
+*.DS_Store
